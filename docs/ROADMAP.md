@@ -4,20 +4,20 @@ Each phase builds on the previous one. Safety and correctness come before speed 
 
 ## Phase 0: Shared harness
 
-- [ ] Deterministic fixture generator (`bench/generate-fixtures`) covering build artifacts, git states, symlinks, protected paths, and caches.
-- [ ] Black-box contract tests (`bench/contract-tests`) for the CLI, JSON schema, and safety invariants in [SPEC.md](SPEC.md).
-- [ ] `hyperfine` benchmark harness (`bench/bench.sh`) with cold and warm cache modes.
+- [x] Deterministic fixture generator (`bench/generate-fixtures`) covering build artifacts, git states, symlinks, protected paths, and caches.
+- [x] Black-box contract tests (`bench/contract-tests`) for the CLI, JSON schema, and safety invariants in [SPEC.md](SPEC.md).
+- [x] `hyperfine` benchmark harness (`bench/bench.sh`) with cold and warm cache modes. (Cold mode needs passwordless `sudo purge`; see BENCHMARKS.md.)
 
 **Done when:** the harness can generate fixtures and run contract tests against any `scour` binary.
 
 ## Phase 1: Optimized Swift + C++ v1 baseline
 
-- [ ] C++20 walker using `getattrlistbulk` and a bounded thread pool.
-- [ ] Swift 6 CLI: `scan`, `clean` (dry run by default, `--apply` to delete), `doctor`, flags, config, JSON output.
-- [ ] Git safety guards and protected paths.
-- [ ] Categories: build artifacts, git/agent hygiene, package caches.
-- [ ] Pass all contract tests on fixtures.
-- [ ] Record M-series baseline timings in `docs/BENCHMARKS.md`.
+- [x] C++20 walker using `getattrlistbulk` and a bounded thread pool.
+- [x] Swift 6 CLI: `scan`, `clean` (dry run by default, `--apply` to delete), `doctor`, flags, config, JSON output.
+- [x] Git safety guards and protected paths.
+- [x] Categories: build artifacts, git/agent hygiene, package caches.
+- [x] Pass all contract tests on fixtures.
+- [x] Record M-series baseline timings in `docs/BENCHMARKS.md`.
 - [ ] Use it as a daily driver and judge the real experience.
 
 **Done when:** v1 passes the contract tests, has recorded baseline timings, and is safe to run on the real `~/Developer`.

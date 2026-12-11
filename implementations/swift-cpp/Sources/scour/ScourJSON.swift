@@ -1,0 +1,102 @@
+import Foundation
+
+enum JSONOut {
+    static func escape(_ s: String) -> String {
+        var out = "\""
+        for scalar in s.unicodeScalars {
+            switch scalar.value {
+            case 0x22: out += "\\\""
+            case 0x5C: out += "\\\\"
+            case 0x0A: out += "\\n"
+            case 0x0D: out += "\\r"
+            case 0x09: out += "\\t"
+            case 0x00..<0x20: out += String(format: "\\u%04x", scalar.value)
+            default: out.unicodeScalars.append(scalar)
+            }
+        }
+        out += "\""
+        return out
+    }
+
+    static func nowRFC3339() -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        fmt.dateFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'"
+        return fmt.string(from: Date())
+    }
+
+    static func scanJSON(
+        command: String, mode: String, roots: [String], categories: [Category],
+        olderThanDays: Int, items: [Item], errors: [ScourErrorEntry]
+    ) -> String {
+        var total: UInt64 = 0
+        var reclaimable: UInt64 = 0
+        var skipped: UInt64 = 0
+        var freed: UInt64 = 0
+        var byCat: [String: (count: Int, bytes: UInt64)] = [:]
+        for item in items {
+            total += item.bytes
+            if item.safe { reclaimable += item.bytes } else { skipped += item.bytes }
+            if item.deleted == true { freed += item.bytes }
+            var entry = byCat[item.category.rawValue] ?? (0, 0)
+            entry.count += 1
+            entry.bytes += item.bytes
+            byCat[item.category.rawValue] = entry
+        }
+        var lines: [String] = []
+        lines.append("{")
+        lines.append("  \"schema_version\": 1,")
+        lines.append("  \"tool\": { \"name\": \"scour\", \"version\": \"0.1.0\", \"implementation\": \"swift-cpp\" },")
+        lines.append("  \"command\": \(escape(command)),")
+        lines.append("  \"mode\": \(escape(mode)),")
+        lines.append("  \"generated_at\": \(escape(nowRFC3339())),")
+        lines.append("  \"roots\": [\(roots.map(escape).joined(separator: ", "))],")
+        lines.append("  \"filters\": { \"categories\": [\(categories.map { escape($0.rawValue) }.joined(separator: ", "))], \"older_than_days\": \(olderThanDays) },")
+        lines.append("  \"summary\": {")
+        lines.append("    \"item_count\": \(items.count),")
+        lines.append("    \"total_bytes\": \(total),")
+        lines.append("    \"reclaimable_bytes\": \(reclaimable),")
+        lines.append("    \"skipped_bytes\": \(skipped),")
+        lines.append("    \"freed_bytes\": \(freed),")
+        let byCatParts = byCat.keys.sorted().map { key -> String in
+            let e = byCat[key]!
+            return "\(escape(key)): { \"item_count\": \(e.count), \"bytes\": \(e.bytes) }"
+        }
+        lines.append("    \"by_category\": { \(byCatParts.joined(separator: ", ")) }")
+        lines.append("  },")
+        lines.append("  \"items\": [")
+        for (idx, item) in items.enumerated() {
+            var s = "    { \"path\": \(escape(item.path)), \"category\": \(escape(item.category.rawValue)), \"bytes\": \(item.bytes), \"file_count\": \(item.fileCount), \"age_days\": \(item.ageDays), \"safe\": \(item.safe), \"reason\": \(escape(item.reason))"
+            if let deleted = item.deleted { s += ", \"deleted\": \(deleted)" }
+            s += " }"
+            if idx < items.count - 1 { s += "," }
+            lines.append(s)
+        }
+        lines.append("  ],")
+        let errParts = errors.map { e in "{\"path\": \(escape(e.path)), \"message\": \(escape(e.message))}" }
+        lines.append("  \"errors\": [\(errParts.joined(separator: ", "))]")
+        lines.append("}")
+        return lines.joined(separator: "\n")
+    }
+
+    static func doctorJSON(checks: [(name: String, status: String, detail: String)], errors: [ScourErrorEntry]) -> String {
+        var lines: [String] = []
+        lines.append("{")
+        lines.append("  \"schema_version\": 1,")
+        lines.append("  \"tool\": { \"name\": \"scour\", \"version\": \"0.1.0\", \"implementation\": \"swift-cpp\" },")
+        lines.append("  \"command\": \"doctor\",")
+        lines.append("  \"generated_at\": \(escape(nowRFC3339())),")
+        lines.append("  \"checks\": [")
+        for (idx, c) in checks.enumerated() {
+            var s = "    { \"name\": \(escape(c.name)), \"status\": \(escape(c.status)), \"detail\": \(escape(c.detail)) }"
+            if idx < checks.count - 1 { s += "," }
+            lines.append(s)
+        }
+        lines.append("  ],")
+        let errParts = errors.map { e in "{\"path\": \(escape(e.path)), \"message\": \(escape(e.message))}" }
+        lines.append("  \"errors\": [\(errParts.joined(separator: ", "))]")
+        lines.append("}")
+        return lines.joined(separator: "\n")
+    }
+}

@@ -4,7 +4,7 @@
 
 General-purpose cleaners like Mole cover a lot of ground (app uninstallers, browser caches, system tweaks). scour deliberately does less: it focuses on **dev workloads**, understands git state, and is built to be fast enough that scanning before cleaning is something you actually do.
 
-> **Status: planning.** This repo currently holds the spec, architecture, and roadmap. No implementation code yet.
+> **Status: Phase 0 & 1 implemented.** The shared fixture/contract-test/benchmark harness (`bench/`) and the Swift + C++ v1 baseline (`implementations/swift-cpp/`) are in place; see `docs/BENCHMARKS.md` for timings and `bench/contract-tests` for the safety proof. The Blood v2 rewrite (Phase 2) is blocked on the Blood compiler release.
 
 ## Why two implementations in one repo
 
