@@ -1,0 +1,44 @@
+# scour Roadmap
+
+Each phase builds on the previous one. Safety and correctness come before speed claims.
+
+## Phase 0: Shared harness
+
+- [ ] Deterministic fixture generator (`bench/generate-fixtures`) covering build artifacts, git states, symlinks, protected paths, and caches.
+- [ ] Black-box contract tests (`bench/contract-tests`) for the CLI, JSON schema, and safety invariants in [SPEC.md](SPEC.md).
+- [ ] `hyperfine` benchmark harness (`bench/bench.sh`) with cold and warm cache modes.
+
+**Done when:** the harness can generate fixtures and run contract tests against any `scour` binary.
+
+## Phase 1: Optimized Swift + C++ v1 baseline
+
+- [ ] C++20 walker using `getattrlistbulk` and a bounded thread pool.
+- [ ] Swift 6 CLI: `scan`, `clean` (dry run by default, `--apply` to delete), `doctor`, flags, config, JSON output.
+- [ ] Git safety guards and protected paths.
+- [ ] Categories: build artifacts, git/agent hygiene, package caches.
+- [ ] Pass all contract tests on fixtures.
+- [ ] Record M-series baseline timings in `docs/BENCHMARKS.md`.
+- [ ] Use it as a daily driver and judge the real experience.
+
+**Done when:** v1 passes the contract tests, has recorded baseline timings, and is safe to run on the real `~/Developer`.
+
+### Phase 1.5 (optional)
+
+- [ ] CoreSimulator pruning via `xcrun simctl`, opt-in, without counting `CoreDevice/DeviceFS` virtual sizes.
+
+## Phase 2: Blood v2 port
+
+*Waiting on the Blood compiler and standard library release.*
+
+- [ ] Port scour to Blood in `implementations/blood/` against the same contract.
+- [ ] Pass the same contract tests on the same fixtures.
+- [ ] Head-to-head benchmark against v1: scan time (cold/warm), peak RSS, binary size, cold start, ergonomics.
+- [ ] Write the comparison report in `docs/BENCHMARKS.md`.
+
+**Done when:** v2 passes the contract tests and the head-to-head report is recorded.
+
+## Phase 3: Polish
+
+- [ ] Homebrew tap formula.
+- [ ] Shell completions and man page.
+- [ ] Optional scheduled scan report (e.g. a weekly summary of reclaimable space; report only, never auto-delete).
