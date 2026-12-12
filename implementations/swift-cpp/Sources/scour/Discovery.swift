@@ -73,6 +73,9 @@ struct Discovery {
     var candidates: [Candidate] = []
     var errors: [ScourErrorEntry] = []
     var repoRoots: [String] = []
+    /// Optional per-directory heartbeat during `scanRoot` (used by the
+    /// `--progress` stream; the receiver throttles and coarsens).
+    var onDirectory: ((String) -> Void)? = nil
 
     mutating func add(path: String, category: Category) {
         if candidates.contains(where: { $0.path == path }) { return }
@@ -95,6 +98,7 @@ struct Discovery {
         var stack: [String] = [root]
         var seenRepos = Set<String>()
         while let dir = stack.popLast() {
+            onDirectory?(dir)
             let entries: [String]
             do {
                 entries = try FileManager.default.contentsOfDirectory(atPath: dir)

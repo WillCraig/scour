@@ -512,6 +512,383 @@ def phase_apply(s: Scour):
           f"freed={freed} sum={deleted_sum} n={n_deleted}")
 
 
+KNOWN_EVENTS = {"progress", "error", "done", "clean_completed",
+                "item_delete_started", "item_deleted", "item_delete_failed",
+                "item_skipped_unsafe"}
+KNOWN_PHASES = {"discover", "size", "git-check", "delete", "done"}
+
+
+def parse_ndjson(s, r, label):
+    """Parse an NDJSON stderr stream; every non-empty line must be JSON."""
+    events = []
+    for line in r.stderr.splitlines():
+        if not line.strip():
+            continue
+        try:
+            events.append(json.loads(line))
+        except ValueError as e:
+            check(False, f"{label}: stderr line is NDJSON ({line[:80]!r})", str(e))
+            return events
+    return events
+
+
+def check_event_envelope(s, events, command, mode, label):
+    for e in events:
+        check(e.get("schema_version") == 1, f"{label}: event schema_version 1", str(e.get("schema_version")))
+        check(e.get("event") in KNOWN_EVENTS, f"{label}: known event {e.get('event')}")
+        check(e.get("command") == command, f"{label}: event command == {command}", str(e.get("command")))
+        check(e.get("mode") == mode, f"{label}: event mode == {mode}", str(e.get("mode")))
+        check(e.get("phase") in KNOWN_PHASES, f"{label}: known phase {e.get('phase')}")
+        check(isinstance(e.get("items_scanned"), int) and e["items_scanned"] >= 0,
+              f"{label}: items_scanned present")
+        check(isinstance(e.get("bytes_found"), int) and e["bytes_found"] >= 0,
+              f"{label}: bytes_found present")
+        cp = e.get("current_path", "missing")
+        check(cp is None or (isinstance(cp, str) and os.path.isabs(cp)),
+              f"{label}: current_path coarse/abs-or-null", str(cp))
+        if isinstance(cp, str):
+            import re as _re
+            check(not _re.fullmatch(r"s\d{3}", os.path.basename(cp)),
+                  f"{label}: current_path is coarse (not a walker shard dir)", cp)
+        pct = e.get("percent", "missing")
+        check(pct is None or (isinstance(pct, (int, float)) and 0 <= pct <= 100),
+              f"{label}: percent null-or-0..100 (never fabricated)", str(pct))
+    mono_i = all(events[i]["items_scanned"] <= events[i + 1]["items_scanned"]
+                 for i in range(len(events) - 1))
+    mono_b = all(events[i]["bytes_found"] <= events[i + 1]["bytes_found"]
+                 for i in range(len(events) - 1))
+    check(mono_i, f"{label}: items_scanned monotonic")
+    check(mono_b, f"{label}: bytes_found monotonic")
+
+
+def check_terminal(s, events, data, event_name, label):
+    check(len(events) > 0, f"{label}: progress events emitted", f"stderr was empty")
+    if not events or not data:
+        return None
+    term = events[-1]
+    check(term.get("event") == event_name, f"{label}: terminal event is {event_name}", str(term.get("event")))
+    check(term.get("phase") == "done", f"{label}: terminal phase done")
+    check(term.get("percent") == 100, f"{label}: terminal percent 100", str(term.get("percent")))
+    summ = data.get("summary", {})
+    check(term.get("item_count") == summ.get("item_count"), f"{label}: terminal item_count == summary")
+    check(term.get("total_bytes") == summ.get("total_bytes"), f"{label}: terminal total_bytes == summary")
+    check(term.get("reclaimable_bytes") == summ.get("reclaimable_bytes"),
+          f"{label}: terminal reclaimable_bytes == summary")
+    check(term.get("skipped_bytes") == summ.get("skipped_bytes"), f"{label}: terminal skipped_bytes == summary")
+    check(term.get("freed_bytes") == summ.get("freed_bytes"), f"{label}: terminal freed_bytes == summary")
+    check(term.get("bytes_found") == summ.get("total_bytes"), f"{label}: terminal bytes_found == total_bytes")
+    return term
+
+
+def event_paths(s, events, name):
+    return [s.rel(e["path"]) for e in events if e.get("event") == name and e.get("path")]
+
+
+def has_event_path(s, events, name, suffix):
+    suffix = s.rel(suffix)
+    return any(p.endswith(suffix) for p in event_paths(s, events, name))
+
+
+def phase_progress(s: Scour):
+    print("== S1 progress stream (`--progress` NDJSON on stderr) ==")
+    r, data = s.run("scan", "--json", "--progress")
+    check(r.returncode == 0, "scan --json --progress exits 0", f"rc={r.returncode} err={r.stderr[:200]!r}")
+    check(data is not None, "scan --json --progress: stdout still one JSON doc")
+    events = parse_ndjson(s, r, "scan progress")
+    check(len(events) >= 4, "scan progress: multiple events emitted", f"got {len(events)}")
+    check_event_envelope(s, events, "scan", "report", "scan progress")
+    term = check_terminal(s, events, data, "done", "scan progress")
+    if term is not None:
+        check(term.get("items_scanned") == data["summary"]["item_count"],
+              "scan progress: terminal items_scanned == item_count (no filtering)",
+              f"{term.get('items_scanned')} vs {data['summary']['item_count']}")
+    check(any(e["phase"] == "size" for e in events), "scan progress: size phase present")
+    check(any(e["phase"] == "discover" for e in events), "scan progress: discover phase present")
+    # Walker in-flight events (when emitted) carry partial totals.
+    for e in events:
+        if "current_bytes" in e:
+            check(isinstance(e["current_bytes"], int) and e["current_bytes"] >= 0,
+                  "scan progress: walker current_bytes valid")
+            check(isinstance(e.get("current_files"), int), "scan progress: walker current_files valid")
+
+    print("== S1 no --progress: silence + identical behaviour ==")
+    r2, data2 = s.run("scan", "--json")
+    check(r2.returncode == r.returncode, "no-progress: same exit code as progress run")
+    check(r2.stderr.strip() == "", "no-progress: zero stderr/event output", repr(r2.stderr[:200]))
+    if data and data2:
+        key = lambda it: (it["path"], it["category"], it["safe"], it["bytes"])
+        check([key(i) for i in data["items"]] == [key(i) for i in data2["items"]],
+              "no-progress: items identical to progress run")
+
+    print("== S1 progress with human output + dry-run clean ==")
+    r, _ = s.run("scan", "--progress", expect_json=False)
+    check(r.returncode == 0 and r.stdout.startswith("scour scan"),
+          "human scan --progress: human stdout intact", r.stdout[:80])
+    events = parse_ndjson(s, r, "human scan progress")
+    check(events and events[-1].get("event") == "done", "human scan --progress: events still emitted")
+    r, data = s.run("clean", "--json", "--progress")
+    check(r.returncode == 0 and data and data.get("mode") == "dry-run",
+          "clean dry-run --progress exits 0, mode dry-run", f"rc={r.returncode}")
+    events = parse_ndjson(s, r, "clean dry-run progress")
+    check_event_envelope(s, events, "clean", "dry-run", "clean dry-run progress")
+    check_terminal(s, events, data, "done", "clean dry-run progress")
+    check(all(e["event"] not in ("item_deleted", "item_delete_started") for e in events),
+          "clean dry-run: no deletion events")
+
+    print("== S1 errors appear as events and in errors[] ==")
+    r, dnone = s.run("scan", "--json", "--progress", "/nonexistent-scour-root-xyz", auto_root=False)
+    check(r.returncode == 1 and dnone is not None and len(dnone.get("errors", [])) >= 1,
+          "nonexistent root with --progress: exit 1 + errors[]")
+    events = parse_ndjson(s, r, "error scan progress")
+    check(any(e.get("event") == "error" and e.get("path") == "/nonexistent-scour-root-xyz"
+              for e in events),
+          "error event for nonexistent root", str(events[:3]))
+    check_terminal(s, events, dnone, "done", "error scan progress")
+
+    print("== S1 flag placement ==")
+    r, _ = s.run("doctor", "--json", "--progress")
+    check(r.returncode == 2, "doctor --progress exits 2", f"rc={r.returncode}")
+    r, _ = s.run("scan", "--json", "--selection-file", "sel.json")
+    check(r.returncode == 2, "scan --selection-file exits 2", f"rc={r.returncode}")
+    r, _ = s.run("scan", "--json", "--path", "/tmp/x")
+    check(r.returncode == 2, "scan --path exits 2", f"rc={r.returncode}")
+    r, _ = s.run("--help", expect_json=False)
+    check("--progress" in r.stdout and "--selection-file" in r.stdout,
+          "help documents --progress and --selection-file")
+
+
+def phase_selection(s: Scour):
+    print("== S2 selection: dry-run preview of exactly the selection ==")
+    sel_path = os.path.join(s.fixture, "selection-rich.json")
+    rich_paths = [
+        s.p("Developer/clean-swift/.build"),          # safe
+        s.p("Developer/node-app/node_modules"),       # safe
+        s.p("Developer/dirty-swift/.build"),          # dirty unsafe
+        s.p("Developer/measure/.build"),              # protected
+        s.p("Developer/repos-unpushed/.build"),       # unpushed
+        s.p("Developer/repos-stash/.build"),          # stashed
+        s.p("Developer/linked-node-app/node_modules"),  # symlink unsafe
+        s.p("Developer/results/ZeroMtime.xcresult"),  # unknown age unsafe
+        "/definitely/not/scour-item",                 # unknown
+        s.root,                                       # top-level: never an item
+        s.p("Developer/rust-no-marker/target"),       # markerless: not a candidate
+    ]
+    with open(sel_path, "w") as fh:
+        json.dump({"schema_version": 1, "paths": rich_paths, "categories": ["rust-target"]}, fh)
+
+    r, data = s.run("clean", "--json", "--selection-file", sel_path)
+    check(r.returncode == 1, "selection dry-run with refusals exits 1", f"rc={r.returncode}")
+    if data:
+        schema_checks(s, data, "clean")
+        check(data.get("mode") == "dry-run", "selection dry-run mode == dry-run")
+        check(data.get("summary", {}).get("freed_bytes") == 0, "selection dry-run freed == 0")
+        check(all("deleted" not in i for i in data["items"]), "selection dry-run: no deleted fields")
+        sel_echo = data.get("filters", {}).get("selection", {})
+        check(sel_echo.get("categories") == ["rust-target"], "filters.selection echoes categories", str(sel_echo))
+        check(s.p("Developer/clean-swift/.build") in sel_echo.get("paths", []),
+              "filters.selection echoes paths")
+        it = s.by_suffix(data["items"], "Developer/clean-swift/.build")
+        check(it is not None and it.get("selected") is True and it["safe"] is True,
+              "dry-run: safe path-selected item selected+safe", str(it))
+        it = s.by_suffix(data["items"], "Developer/dirty-swift/.build")
+        check(it is not None and it.get("selected") is True and it["safe"] is False,
+              "dry-run: dirty path-selected item selected but unsafe (locked)", str(it))
+        it = s.by_suffix(data["items"], "Developer/rust-app/target")
+        check(it is not None and it.get("selected") is True and it["safe"] is True,
+              "dry-run: category expansion selects safe rust target", str(it))
+        it = s.by_suffix(data["items"], "Developer/fresh-rust/target")
+        check(it is not None and it.get("selected") is False,
+              "dry-run: category-only unsafe (fresh) NOT selected", str(it))
+        it = s.by_suffix(data["items"], "Developer/next-app/.next")
+        check(it is not None and it.get("selected") is False and it["safe"] is True,
+              "dry-run: unselected safe item not selected", str(it))
+        err_paths = [s.rel(e["path"]) for e in data.get("errors", [])]
+        for suffix in ["Developer/dirty-swift/.build", "Developer/measure/.build",
+                       "Developer/repos-unpushed/.build", "Developer/repos-stash/.build",
+                       "Developer/linked-node-app/node_modules",
+                       "Developer/results/ZeroMtime.xcresult",
+                       "/definitely/not/scour-item",
+                       "Developer/rust-no-marker/target"]:
+            check(any(p.endswith(s.rel(suffix)) for p in err_paths),
+                  f"dry-run refusal reported in errors[]: {suffix}", str(err_paths))
+        check(any(p == s.rel(s.root) for p in err_paths),
+              "dry-run refusal: top-level root path reported", str(err_paths))
+    for p in rich_paths:
+        if os.path.lexists(p):
+            check(True, f"selection dry-run deleted nothing: {p}")
+        elif p.startswith("/definitely"):
+            check(True, "selection dry-run: unknown path n/a")
+        else:
+            check(False, f"selection dry-run deleted nothing: {p}", "missing after dry-run!")
+
+    print("== S2 selection apply: exactly the selected safe set ==")
+    r, data = s.run("clean", "--json", "--progress", "--apply", "--selection-file", sel_path)
+    check(r.returncode == 1, "selection apply with refusals exits 1", f"rc={r.returncode}")
+    events = parse_ndjson(s, r, "selection apply progress")
+    check_event_envelope(s, events, "clean", "apply", "selection apply")
+    if data:
+        schema_checks(s, data, "clean")
+        check(data.get("mode") == "apply", "selection apply mode == apply")
+        for suffix in ["Developer/clean-swift/.build", "Developer/node-app/node_modules",
+                       "Developer/rust-app/target"]:
+            check(not os.path.lexists(s.p(suffix)), f"selected safe deleted: {suffix}")
+            it = s.by_suffix(data["items"], suffix)
+            check(it is not None and it.get("deleted") is True, f"deleted flag: {suffix}", str(it))
+        survived = [
+            "Developer/dirty-swift/.build", "Developer/measure/.build",
+            "Developer/measure/SENTINEL.txt", "Developer/repos-unpushed/.build",
+            "Developer/repos-stash/.build", "Developer/results/ZeroMtime.xcresult",
+            "Developer/fresh-rust/target",
+            # Safe but NOT selected: untouched.
+            "Developer/next-app/.next", "Developer/results/Task.xcresult",
+            "Developer/t3-runs/scratch-clean-old", "Developer/worktrees/wt-clean",
+            "Developer/swift-age1d/.build",
+        ]
+        for suffix in survived:
+            check(os.path.lexists(s.p(suffix)), f"SURVIVED selection apply: {suffix}")
+        check(os.path.islink(s.p("Developer/linked-node-app/node_modules")),
+              "selected symlink survives as symlink")
+        it = s.by_suffix(data["items"], "Developer/dirty-swift/.build")
+        check(it is not None and it.get("deleted") is False, "refused dirty item deleted=false")
+        it = s.by_suffix(data["items"], "Developer/next-app/.next")
+        check(it is not None and it.get("deleted") is False, "unselected safe item deleted=false")
+        freed = data.get("summary", {}).get("freed_bytes", 0)
+        check(freed == counted_deleted_sum(data["items"]),
+              "selection apply freed == counted deleted sum", f"freed={freed}")
+    term = check_terminal(s, events, data, "clean_completed", "selection apply")
+    deleted_evs = [e for e in events if e.get("event") == "item_deleted"]
+    check(len(deleted_evs) == 3, "selection apply: exactly 3 item_deleted events", f"got {len(deleted_evs)}")
+    check(sum(e.get("bytes_freed", -1) for e in deleted_evs) == (data or {}).get("summary", {}).get("freed_bytes"),
+          "selection apply: sum(item_deleted.bytes_freed) == summary.freed_bytes")
+    for e in deleted_evs:
+        check(e.get("verdict") == "deleted" and isinstance(e.get("bytes_freed"), int),
+              "item_deleted verdict/bytes_freed fields", str(e.get("path")))
+    check(len([e for e in events if e.get("event") == "item_delete_started"]) == 3,
+          "selection apply: 3 item_delete_started events")
+    for suffix in ["Developer/dirty-swift/.build", "Developer/measure/.build",
+                   "Developer/repos-unpushed/.build", "Developer/repos-stash/.build",
+                   "Developer/linked-node-app/node_modules",
+                   "Developer/results/ZeroMtime.xcresult", "/definitely/not/scour-item",
+                   "Developer/rust-no-marker/target"]:
+        check(has_event_path(s, events, "item_skipped_unsafe", suffix),
+              f"item_skipped_unsafe event: {suffix}")
+    check(has_event_path(s, events, "item_skipped_unsafe", s.root),
+          "item_skipped_unsafe event for top-level root path")
+    if term is not None:
+        check(term.get("deleted_count") == 3, "clean_completed deleted_count == 3",
+              str(term.get("deleted_count")))
+
+    print("== S2 dirtied between scan/selection and apply is refused ==")
+    scratch = s.p("Developer/t3-runs/scratch-clean-old")
+    sel2 = os.path.join(s.fixture, "selection-scratch.json")
+    with open(sel2, "w") as fh:
+        json.dump({"schema_version": 1, "paths": [scratch]}, fh)
+    with open(os.path.join(scratch, "src.txt"), "a") as fh:
+        fh.write("dirtied after selection was authored\n")
+    r, data = s.run("clean", "--json", "--progress", "--apply", "--selection-file", sel2)
+    check(r.returncode == 1, "dirtied-before-apply exits 1", f"rc={r.returncode}")
+    check(os.path.lexists(scratch) and os.path.lexists(os.path.join(scratch, ".build")),
+          "dirtied scratch clone survives apply (re-check/refusal)")
+    events = parse_ndjson(s, r, "dirtied apply progress")
+    check(has_event_path(s, events, "item_skipped_unsafe", "Developer/t3-runs/scratch-clean-old"),
+          "dirtied scratch: item_skipped_unsafe event")
+
+    print("== S2 category-only selection expands to safe items only ==")
+    sel3 = os.path.join(s.fixture, "selection-cat.json")
+    with open(sel3, "w") as fh:
+        json.dump({"schema_version": 1, "categories": ["swift-build"]}, fh)
+    r, data = s.run("clean", "--json", "--progress", "--apply", "--selection-file", sel3)
+    check(r.returncode == 0, "category-only apply exits 0 (unsafe simply not selected)",
+          f"rc={r.returncode} err={r.stderr[:160]!r}")
+    events = parse_ndjson(s, r, "category apply progress")
+    check(not os.path.lexists(s.p("Developer/swift-age1d/.build")),
+          "category apply: safe swift-age1d deleted")
+    check(not os.path.lexists(s.p("Developer/worktrees/wt-clean/.build")),
+          "category apply: safe contained .build deleted on own merits")
+    check(os.path.lexists(s.p("Developer/worktrees/wt-clean")),
+          "category apply: wt-clean ancestor itself survives (not selected)")
+    for suffix in ["Developer/dirty-swift/.build", "Developer/repos-unpushed/.build",
+                   "Developer/repos-stash/.build", "Developer/repos-noremote/.build",
+                   "Developer/repos-untracked/.build", "Developer/fresh-swift/.build",
+                   "Developer/measure/.build", "Developer/awake/.build"]:
+        check(os.path.lexists(s.p(suffix)), f"category apply: unsafe swift-build survives: {suffix}")
+    check(len([e for e in events if e.get("event") == "item_skipped_unsafe"]) == 0,
+          "category apply: no skipped_unsafe events (expansion is safe-only)")
+    if data:
+        check(data["summary"]["freed_bytes"] ==
+              sum(e.get("bytes_freed", 0) for e in events if e.get("event") == "item_deleted"),
+              "category apply: sum(bytes_freed) == freed_bytes")
+
+    print("== S2 global-scope selections obey confinement ==")
+    sel4 = os.path.join(s.fixture, "selection-global.json")
+    with open(sel4, "w") as fh:
+        json.dump({"schema_version": 1, "paths": [s.p("Library/Caches/Homebrew")]}, fh)
+    r, data = s.run("clean", "--json", "--apply", "--selection-file", sel4)
+    check(r.returncode == 1, "confined selection of global path exits 1 (refused)", f"rc={r.returncode}")
+    check(os.path.lexists(s.p("Library/Caches/Homebrew")), "global cache survives confined selection apply")
+    r, data = s.run("clean", "--json", "--apply", "--include-global-caches", "--selection-file", sel4)
+    check(r.returncode == 0, "opt-in selection apply exits 0", f"rc={r.returncode}")
+    check(not os.path.lexists(s.p("Library/Caches/Homebrew")), "opt-in: selected global cache deleted")
+    sel5 = os.path.join(s.fixture, "selection-pnpm.json")
+    with open(sel5, "w") as fh:
+        json.dump({"schema_version": 1, "categories": ["pnpm-store"]}, fh)
+    r, data = s.run("clean", "--json", "--apply", "--include-global-caches", "--selection-file", sel5)
+    check(r.returncode == 0, "pnpm category selection exits 0", f"rc={r.returncode}")
+    if data:
+        pnpm = s.by_suffix(data["items"], "Library/pnpm/store")
+        check(pnpm is not None and pnpm.get("selected") is False and pnpm.get("deleted") is False,
+              "pnpm store: category selection never selects prune-only store", str(pnpm))
+    check(os.path.lexists(s.p("Library/pnpm/store/s000/f000.dat")), "pnpm store contents intact")
+
+    print("== S2 malformed selection deletes nothing, exits 2 ==")
+    canary = s.p("Developer/next-app/.next")
+    bad_cases = {
+        "not-json": "{nope",
+        "schema-2": json.dumps({"schema_version": 2, "paths": [canary]}),
+        "no-schema": json.dumps({"paths": [canary]}),
+        "paths-not-array": json.dumps({"schema_version": 1, "paths": canary}),
+        "bad-category": json.dumps({"schema_version": 1, "categories": ["bogus-cat"]}),
+        "neither-key": json.dumps({"schema_version": 1}),
+        "non-string-path": json.dumps({"schema_version": 1, "paths": [42]}),
+    }
+    for name, text in bad_cases.items():
+        bad = os.path.join(s.fixture, f"bad-sel-{name}.json")
+        with open(bad, "w") as fh:
+            fh.write(text)
+        r, _ = s.run("clean", "--json", "--apply", "--selection-file", bad)
+        check(r.returncode == 2, f"malformed selection ({name}) exits 2", f"rc={r.returncode}")
+        check("selection" in r.stderr, f"malformed selection ({name}): stderr names selection",
+              r.stderr[:120])
+        check(os.path.lexists(canary), f"malformed selection ({name}) deleted nothing")
+    r, _ = s.run("clean", "--json", "--apply", "--selection-file",
+                 os.path.join(s.fixture, "does-not-exist.json"))
+    check(r.returncode == 2, "missing selection file exits 2", f"rc={r.returncode}")
+    check(os.path.lexists(canary), "missing selection file deleted nothing")
+
+    print("== S2 --path flags and empty selection ==")
+    r, data = s.run("clean", "--json", "--path", canary,
+                    "--path", s.p("Developer/results/Task.xcresult"))
+    check(r.returncode == 0 and data is not None, "--path dry-run exits 0", f"rc={r.returncode}")
+    if data:
+        for suffix in ["Developer/next-app/.next", "Developer/results/Task.xcresult"]:
+            it = s.by_suffix(data["items"], suffix)
+            check(it is not None and it.get("selected") is True, f"--path selects {suffix}", str(it))
+    check(os.path.lexists(canary), "--path dry-run deleted nothing")
+    r, data = s.run("clean", "--json", "--apply", "--path", canary)
+    check(r.returncode == 0 and not os.path.lexists(canary),
+          "--path apply deletes exactly the named item", f"rc={r.returncode}")
+    check(os.path.lexists(s.p("Developer/results/Task.xcresult")),
+          "--path apply: sibling safe item survives")
+    sel_empty = os.path.join(s.fixture, "selection-empty.json")
+    with open(sel_empty, "w") as fh:
+        json.dump({"schema_version": 1, "paths": []}, fh)
+    r, data = s.run("clean", "--json", "--apply", "--selection-file", sel_empty)
+    check(r.returncode == 0 and data is not None and data["summary"]["freed_bytes"] == 0,
+          "empty selection apply is a no-op success", f"rc={r.returncode}")
+    check(os.path.lexists(s.p("Developer/results/Task.xcresult")),
+          "empty selection deleted nothing")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", default=os.environ.get("SCOUR_BIN"))
@@ -531,9 +908,13 @@ def main():
         fx = gen_fixture("medium")
         fixtures.append(fx)
         phase_scan(Scour(binary, fx))
+        phase_progress(Scour(binary, fx))
         fx2 = gen_fixture("small")
         fixtures.append(fx2)
         phase_apply(Scour(binary, fx2))
+        fx3 = gen_fixture("small")
+        fixtures.append(fx3)
+        phase_selection(Scour(binary, fx3))
     finally:
         if args.keep_fixtures:
             print(f"fixtures kept: {fixtures}")

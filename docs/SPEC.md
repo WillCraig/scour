@@ -28,9 +28,12 @@ Running `scour` with no command prints help and exits `0`. `scour --version` pri
 | `--include-global-caches` | `scan`, `clean` | Also discharge *global scope*: known cache/DerivedData locations under `$HOME`, scratch dirs and secondary worktrees outside the named roots. Without it (and without `include_global_caches = true` in config), discovery is confined to the named roots and `--apply` refuses to delete anything outside them. Listing a global-only category with `--category` does **not** imply this opt-in. The pnpm store stays prune-only even with the opt-in. |
 | `--fresh-build-days <days>` | `scan`, `clean` | Minimum age (whole days) for `derived-data`/`swift-build`/`rust-target` items to be safe by default. Default: config `[age] fresh_build_days`, else `1`. An explicit `--older-than` overrides it. |
 | `--apply` | `clean` | Actually delete. Without it, `clean` reports what *would* be deleted. |
+| `--progress` | `scan`, `clean` | Emit NDJSON progress events on **stderr** (see "Progress stream" below). Stdout is unchanged: with `--json` it still carries exactly one JSON document. Without `--progress`, no events are emitted and behavior is byte-identical to before. |
+| `--selection-file <path>` | `clean` | Explicit non-interactive selection for this clean (see "Selection" below). Malformed selection input exits `2` and deletes nothing. |
+| `--path <path>` | `clean` | One explicitly selected item path. Repeatable; equivalent to adding the path to a selection file's `paths`. |
 | `--config <path>` | all | Config file path. Default: `~/.config/scour/config.toml`. |
 
-Unknown flags or categories are errors: print a message to stderr and exit `2`.
+Unknown flags or categories are errors: print a message to stderr and exit `2`. `--progress`, `--selection-file`, and `--path` on `doctor`, and `--selection-file`/`--path` on `scan`, are usage errors (exit `2`).
 
 **Scope.** Every item belongs to exactly one scope. *Root scope* items lie inside a named root (a `--root`/positional root, or a config root when none is given). *Global scope* items lie outside every named root at a known location: DerivedData and package caches under `$HOME`, scratch clones under a `scratch_dirs` entry outside the roots, and secondary git worktrees outside the roots. Global scope is discovered and deletable only with the explicit opt-in above; the human-readable output groups items by scope, and `summary.by_scope` reports per-scope totals. When a named root covers `$HOME` (e.g. `--root ~`), global locations inside it are root scope.
 
@@ -147,7 +150,9 @@ Field definitions:
 | `items[].safe` | boolean | `true` if the item is eligible for deletion. |
 | `items[].reason` | string | Human-readable explanation, especially when `safe: false` (protected, dirty git, unpushed commits, too recent, symlink, crosses mount). Wording may differ between implementations; contract tests compare `safe`, not `reason`. |
 | `items[].deleted` | boolean | *(apply mode only)* whether the item was deleted. |
-| `errors` | object[] | `{ "path": string, "message": string }` entries for unreadable or failed paths. |
+| `items[].selected` | boolean | *(selection mode only — a `--selection-file` and/or `--path` was given)* whether this item is in the requested selection. Path-selected items are `selected: true` even when `safe: false` (they are refused at apply, per-item); category-only selection expands to `safe: true` items only, so unsafe items matched by category alone are `selected: false`. Absent when no selection was given. |
+| `filters.selection` | object | *(selection mode only)* The effective selection echoed back: `{ "paths": [...], "categories": [...] }` with paths normalized to absolute form. Absent when no selection was given. |
+| `errors` | object[] | `{ "path": string, "message": string }` entries for unreadable or failed paths. In selection mode, each refused selected path (unsafe, unknown, or re-check-flipped) also appears here, and the run exits `1`. |
 
 `items` is sorted by `path` (byte order) so output is deterministic across implementations.
 
@@ -172,6 +177,57 @@ Field definitions:
 `status` is one of `"ok"`, `"warn"`, `"fail"`.
 
 Doctor honesty rules: an **empty protected list** (including a missing config file, where defaults protect nothing) makes the `config` check `"warn"` with an explicit WARNING detail — silence would imply protection that does not exist. The `full-disk-access` check is explicitly **shallow** (top-level directory listings only) and its detail must say so; deeper TCC denials can still surface as per-path scan errors. Until simulator discovery ships (v1.1, #4), doctor carries a `simulator` check at `"warn"` rather than letting the category silently report zero items.
+
+## Progress stream (`--progress`, schema_version 1)
+
+With `--progress`, `scan` and `clean` emit one NDJSON object per line on **stderr**; stdout is never touched by the stream (with `--json`, stdout remains the single final JSON document above, so existing consumers keep working). Without `--progress` there is zero event output.
+
+Every event carries the envelope `{ "schema_version": 1, "event": ..., "command": ..., "mode": ..., "phase": ..., "items_scanned": ..., "bytes_found": ..., "current_path": ..., "percent": ... }`:
+
+| Field | Meaning |
+|---|---|
+| `event` | `"progress"` (periodic), `"error"` (a per-path error, also present in final `errors[]`), `"done"` (terminal for `scan` and dry-run `clean`), `"clean_completed"` (terminal for `clean --apply`), or a deletion event (below). |
+| `command` / `mode` | As in the final JSON (`scan`/`clean`; `report`/`dry-run`/`apply`). |
+| `phase` | `"discover"` (candidate enumeration), `"size"` (walking/sizing candidates), `"git-check"` (git safety evaluation), `"delete"` (apply-mode deletion), `"done"` (terminal). |
+| `items_scanned` | Candidates whose sizing/evaluation has completed. Monotonic non-decreasing across the stream. |
+| `bytes_found` | Sum of `bytes` over **non-contained** candidates completed so far. Monotonic non-decreasing; on the terminal event it equals `summary.total_bytes`. Contained candidates are walked but not added (their bytes are already their ancestor's). |
+| `current_path` | Coarse location only: a scan root, a category root / candidate parent, or the item being deleted — never per-file spam. `null` when not applicable. |
+| `percent` | `items_scanned`-based completion during discover/size (denominator = discovered candidates) or processed/total during delete, as a number `0`–`100`. `null` when no real denominator exists yet (e.g. early discovery) — never fabricated. Terminal events report `100`. |
+
+Emission is throttled (minimum interval and/or minimum items/files between emits, including inside the C++ walker) so backpressure cannot measurably slow a scan; counters are cumulative snapshots, so dropped intermediate emits lose nothing.
+
+The terminal event (`done` / `clean_completed`, `phase: "done"`) additionally carries `item_count`, `total_bytes`, `reclaimable_bytes`, `skipped_bytes`, and `freed_bytes`, which **must equal** the final JSON `summary` fields of the same names. For `clean --apply` it also carries `deleted_count`. Mid-run errors appear both as `"error"` events (`path`, `message`) and in the final JSON `errors[]`; exit code `1` (partial) is preserved.
+
+Deletion events (apply mode, `--progress` only; phases all `"delete"`):
+
+| Event | Extra fields |
+|---|---|
+| `item_delete_started` | `path`, `category`, `bytes`, `verdict: "deleting"` |
+| `item_deleted` | `path`, `category`, `bytes`, `bytes_freed` (item bytes for non-contained items, `0` for contained items — their bytes are counted through their ancestor or excluded from `freed_bytes`), `verdict: "deleted"` |
+| `item_delete_failed` | `path`, `category`, `bytes`, `bytes_freed: 0`, `verdict: "failed"`, `reason` |
+| `item_skipped_unsafe` | `path`, `category` (or `null` for an undiscovered path), `bytes`, `bytes_freed: 0`, `verdict: "skipped_unsafe"`, `reason` — emitted for refused selections (unsafe/protected/symlink/outside-scope at discovery, unknown paths, and deletion-time re-check flips). In legacy no-selection apply, only re-check flips emit this; items never attempted because unsafe at scan do not. |
+
+These events are the audit trail: summing `bytes_freed` over `item_deleted` events equals the final JSON `summary.freed_bytes`, and the terminal `clean_completed.freed_bytes` equals it directly. Tool-mediated deletions (e.g. `git worktree remove`) emit the same events.
+
+## Selection (`--selection-file` / `--path`)
+
+`clean` can be driven non-interactively with an explicit selection. A selection file is JSON:
+
+```json
+{ "schema_version": 1, "paths": ["/abs/path/to/item"], "categories": ["swift-build"] }
+```
+
+`paths` and `categories` are each optional, but at least one key must be present; `schema_version` must be `1`. `--path` values merge into `paths`. Malformed input — unreadable file, invalid JSON, wrong/missing `schema_version`, non-string paths, unknown category ids, neither key present — exits `2` and deletes nothing (validation happens before any discovery or deletion).
+
+Semantics (all existing guards apply unchanged — protected paths, dirty/unpushed/stashed git state, symlink, outside-scope, age fail-closed, deletion-time re-check; invariants 2, 3, 6, 7, 8):
+
+- The engine re-discovers candidates and evaluates verdicts from scratch, then intersects the selection with the current state. A stale selection can never widen what is deletable.
+- **Path selection** selects exactly the named item (normalized absolute path equality), whatever its verdict. A path-selected item that is unsafe/protected/symlinked/out-of-scope is refused: never deleted, reported per-item (`item_skipped_unsafe` + `errors[]` + `selected: true, safe: false` in JSON), exit `1`. A path-selected path that was not discovered as a candidate (nonexistent, outside scope, a top-level directory, a markerless lookalike, …) is likewise refused per-item and never deleted.
+- **Category selection** expands to items in those categories that are *currently* `safe: true` only. Unsafe items in a selected category are simply not selected (no refusal, no error) — selecting a category can never pull in an unsafe item.
+- `clean` with a selection but without `--apply` is a dry-run preview of exactly that selection: `mode: "dry-run"`, nothing deleted, `selected` flags show the intended set (`selected: true` + `safe: true`). The preview set equals the set a subsequent `--apply` with the same selection and unchanged state would intend.
+- `clean --apply` with a selection deletes only selected items that still pass every guard at deletion time (invariant 7 re-check per item). Safe items **not** in the selection are untouched. A selected contained item goes with its selected ancestor; a selected contained item whose ancestor is not deleted is judged (and re-checked) on its own merits.
+- `clean --apply` **without** a selection keeps the original CLI behavior exactly (all safe items).
+- Exit codes: `2` malformed selection; `1` if any path-selected item was refused/failed/skipped (details in `errors[]` and events); otherwise as before (`0`, or `1` for unrelated walk/delete errors). Dry-run previews with refused selections still emit the full JSON document (with `errors[]`), so a UI can render the locked/refused rows.
 
 ## Target categories for v1
 
@@ -263,3 +319,7 @@ disabled = []
 ```
 
 A missing config file is fine; defaults apply. An invalid config file is an error (exit `2`).
+
+## Menu bar app (v1.2, informational)
+
+The macOS menu bar app (`apps/scour-menubar/`) is a consumer of this contract, not a second implementation. It drives the engine only as a subprocess (`scan`/`clean` with `--json --progress`, `doctor --json`, explicit `--selection-file` for cleans), verifies `schema_version: 1` plus the `--progress`/`--selection-file` capabilities before enabling actions, and contains no verdict or deletion logic of its own. Its doctor-attention mapping (presentation only, no change to doctor semantics): `config` warn/fail (notably the empty-protected-list warning), `full-disk-access` warn/fail, `git` fail, and `disk-free` warn/fail drive the attention state; the `simulator` and `category-locations` checks are shown in a details list but never drive attention (the former warns permanently until v1.1). Audit entries derived from deletion events are stored app-locally (JSONL under `~/Library/Application Support/ScourMenuBar/`). The normative contract remains everything above; v2 implementations must satisfy the engine sections exactly as before.

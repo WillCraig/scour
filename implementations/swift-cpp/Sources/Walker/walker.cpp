@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -55,6 +56,13 @@ struct Shared {
     std::atomic<int64_t> newest{0};
     std::mutex errors_mutex;
     std::vector<std::string> errors;
+    // Optional progress reporting (see walker.h). Emission is serialized
+    // and throttled here so the callback can never measurably slow a walk.
+    scour_progress_fn progress = nullptr;
+    void *progress_ctx = nullptr;
+    std::mutex progress_mutex;
+    uint64_t last_emit_files = 0;
+    std::chrono::steady_clock::time_point last_emit_time = std::chrono::steady_clock::now();
 };
 
 void note_error(Shared &s, const std::string &path) {
@@ -65,6 +73,25 @@ void note_error(Shared &s, const std::string &path) {
 void note_mtime(Shared &s, int64_t t) {
     int64_t cur = s.newest.load(std::memory_order_relaxed);
     while (t > cur && !s.newest.compare_exchange_weak(cur, t, std::memory_order_relaxed)) {
+    }
+}
+
+// Emit at most one callback per ~2048 newly counted files or ~100ms
+// (with new files counted), whichever comes first. Called by workers
+// after each directory; the mutex serializes the check + callback, and
+// the callback itself is a single formatted line on the Swift side.
+void maybe_emit_progress(Shared &s, const std::string &current_dir) {
+    if (!s.progress) return;
+    std::lock_guard<std::mutex> lock(s.progress_mutex);
+    uint64_t files = s.files.load(std::memory_order_relaxed);
+    auto now = std::chrono::steady_clock::now();
+    uint64_t since_files = files - s.last_emit_files;
+    auto since_time = std::chrono::duration_cast<std::chrono::milliseconds>(now - s.last_emit_time).count();
+    if (since_files >= 2048 || (since_time >= 100 && since_files > 0)) {
+        s.last_emit_files = files;
+        s.last_emit_time = now;
+        s.progress(s.progress_ctx, current_dir.c_str(),
+                   s.bytes.load(std::memory_order_relaxed), files);
     }
 }
 
@@ -186,6 +213,7 @@ void worker(Shared &s) {
             s.queue.pop_front();
         }
         if (!process_bulk(s, task.path, task.in_git_admin)) process_fallback(s, task.path, task.in_git_admin);
+        maybe_emit_progress(s, task.path);
         {
             std::lock_guard<std::mutex> lock(s.mutex);
             if (--s.pending == 0) {
@@ -211,10 +239,15 @@ int choose_threads(int requested) {
 
 }  // namespace
 
-extern "C" char *scour_walk(const char *path, int threads, uint64_t *bytes_out,
-                            uint64_t *file_count_out, int64_t *newest_mtime_out,
-                            uint64_t *errors_len_out) {
+namespace {
+
+char *walk_impl(const char *path, int threads, scour_progress_fn progress,
+                void *progress_ctx, uint64_t *bytes_out,
+                uint64_t *file_count_out, int64_t *newest_mtime_out,
+                uint64_t *errors_len_out) {
     Shared s;
+    s.progress = progress;
+    s.progress_ctx = progress_ctx;
     struct stat st {};
     if (::lstat(path, &st) != 0) {
         note_error(s, path);
@@ -259,4 +292,21 @@ extern "C" char *scour_walk(const char *path, int threads, uint64_t *bytes_out,
     *p++ = '\0';
     *errors_len_out = static_cast<uint64_t>(p - out);
     return out;
+}
+
+}  // namespace
+
+extern "C" char *scour_walk(const char *path, int threads, uint64_t *bytes_out,
+                            uint64_t *file_count_out, int64_t *newest_mtime_out,
+                            uint64_t *errors_len_out) {
+    return walk_impl(path, threads, nullptr, nullptr, bytes_out, file_count_out,
+                     newest_mtime_out, errors_len_out);
+}
+
+extern "C" char *scour_walk_progress(const char *path, int threads,
+                                     scour_progress_fn progress, void *progress_ctx,
+                                     uint64_t *bytes_out, uint64_t *file_count_out,
+                                     int64_t *newest_mtime_out, uint64_t *errors_len_out) {
+    return walk_impl(path, threads, progress, progress_ctx, bytes_out,
+                     file_count_out, newest_mtime_out, errors_len_out);
 }

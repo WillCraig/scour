@@ -23,6 +23,13 @@ struct Item {
     var pruneOnly: Bool = false
     var deleted: Bool? = nil
     var isSymlink: Bool = false
+    /// Selection-mode verdict (SPEC "Selection"): nil when no selection
+    /// was given, else whether the item is in the requested selection.
+    var selected: Bool? = nil
+    /// True when the item was named by an explicit selection path (as
+    /// opposed to category expansion). Path-selected unsafe items are
+    /// refused per-item; category-only unsafe items are simply absent.
+    var pathSelected: Bool = false
 }
 
 final class SafetyEvaluator: @unchecked Sendable {

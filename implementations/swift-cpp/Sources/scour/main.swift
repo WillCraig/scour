@@ -7,8 +7,8 @@ let helpText = """
 scour — fast, safe cleanup of macOS developer disk junk
 
 USAGE:
-    scour scan [--json] [--category <list>] [--older-than <days>] [--root <dir>]... [<root>...] [--include-global-caches] [--config <path>]
-  scour clean [--json] [--apply] [--category <list>] [--older-than <days>] [--root <dir>]... [<root>...] [--include-global-caches] [--config <path>]
+    scour scan [--json] [--progress] [--category <list>] [--older-than <days>] [--root <dir>]... [<root>...] [--include-global-caches] [--config <path>]
+  scour clean [--json] [--apply] [--progress] [--selection-file <path>] [--path <path>]... [--category <list>] [--older-than <days>] [--root <dir>]... [<root>...] [--include-global-caches] [--config <path>]
   scour doctor [--json] [--config <path>]
 
 COMMANDS:
@@ -29,6 +29,9 @@ FLAGS:
   --fresh-build-days <n>  DerivedData/target/.build younger than <n> days are not safe
                           by default (default from config, else 1).
   --apply                 clean only: actually delete. Without it, clean is a dry run.
+  --progress              scan/clean: NDJSON progress events on stderr (stdout unchanged).
+  --selection-file <path> clean only: JSON selection {"schema_version":1,"paths":[...],"categories":[...]}.
+  --path <path>           clean only: one explicitly selected path (repeatable).
   --config <path>         Config file (default ~/.config/scour/config.toml).
   --version               Print version.
   --help                  Print this help.
@@ -42,6 +45,9 @@ struct Options {
     var command: String = ""
     var json = false
     var apply = false
+    var progress = false
+    var selectionFile: String? = nil
+    var selectionPaths: [String] = []
     var includeGlobalCaches = false
     var freshBuildDays: Int? = nil
     var categoriesArg: [String] = []
@@ -77,6 +83,16 @@ func parseArgs(_ args: [String]) -> Options {
             opts.json = true
         case "--apply":
             opts.apply = true
+        case "--progress":
+            opts.progress = true
+        case "--selection-file":
+            i += 1
+            guard i < args.count else { failUsage("--selection-file requires a value") }
+            opts.selectionFile = args[i]
+        case "--path":
+            i += 1
+            guard i < args.count else { failUsage("--path requires a value") }
+            opts.selectionPaths.append(args[i])
         case "--include-global-caches":
             opts.includeGlobalCaches = true
         case "--fresh-build-days":
@@ -118,6 +134,10 @@ func parseArgs(_ args: [String]) -> Options {
                 opts.freshBuildDays = v
             } else if arg.hasPrefix("--config=") {
                 opts.configPath = String(arg.dropFirst("--config=".count))
+            } else if arg.hasPrefix("--selection-file=") {
+                opts.selectionFile = String(arg.dropFirst("--selection-file=".count))
+            } else if arg.hasPrefix("--path=") {
+                opts.selectionPaths.append(String(arg.dropFirst("--path=".count)))
             } else if arg.hasPrefix("-") {
                 failUsage("unknown flag '\(arg)'")
             } else if sawCommand, opts.command == "scan" || opts.command == "clean" {
@@ -136,8 +156,15 @@ func parseArgs(_ args: [String]) -> Options {
     if opts.apply && opts.command != "clean" {
         failUsage("--apply is only valid for clean")
     }
+    let hasSelection = opts.selectionFile != nil || !opts.selectionPaths.isEmpty
     if opts.command == "doctor", opts.includeGlobalCaches || opts.freshBuildDays != nil {
         failUsage("--include-global-caches/--fresh-build-days are only valid for scan/clean")
+    }
+    if opts.command == "doctor", opts.progress || hasSelection {
+        failUsage("--progress/--selection-file/--path are only valid for scan/clean")
+    }
+    if opts.command == "scan", hasSelection {
+        failUsage("--selection-file/--path are only valid for clean")
     }
     // Validate categories against the known set (including Phase 1.5 simulator).
     for raw in opts.categoriesArg {
@@ -172,14 +199,18 @@ func byteOrderLess(_ a: String, _ b: String) -> Bool {
 func collectItems(
     opts: Options, config: ScourConfig, roots: [String], enabled: [Category],
     includeGlobal: Bool, freshBuildDays: Int,
-    git: String?, errors: inout [ScourErrorEntry]
+    git: String?, errors: inout [ScourErrorEntry], reporter: ProgressReporter
 ) -> [Item] {
     let home = ScourPaths.home()
     var discovery = Discovery()
     let enabledSet = Set(enabled)
+    reporter.phaseProgress("discover", currentPath: roots.first)
     for root in roots {
+        // Coarse heartbeat: the root being scanned, never deep paths.
+        discovery.onDirectory = { _ in reporter.noteDiscovery(currentPath: root) }
         discovery.scanRoot(root, enabled: enabledSet)
     }
+    discovery.onDirectory = nil
     // Known locations (DerivedData + caches hang off HOME, not the roots)
     // are global scope: discovered only with the explicit opt-in, so that
     // --root confines the scan (#11). A named root covering $HOME makes
@@ -199,7 +230,25 @@ func collectItems(
     }
     discovery.scanScratch(dirs: config.scratchDirs, enabled: enabledSet, roots: roots, includeGlobal: globalDiscovery)
     discovery.scanWorktrees(git: git, enabled: enabledSet, roots: roots, includeGlobal: globalDiscovery)
+    for e in discovery.errors {
+        reporter.errorEvent(path: e.path, message: e.message, phase: "discover")
+    }
     errors.append(contentsOf: discovery.errors)
+    reporter.setTotalCandidates(discovery.candidates.count)
+    // Candidate-level containment (path ancestry among all candidates),
+    // used only to keep the progress `bytes_found` counter equal to the
+    // final non-contained total. Final JSON containment is recomputed
+    // by markContained over the surviving items below.
+    var containedCandidatePaths = Set<String>()
+    for cand in discovery.candidates {
+        for other in discovery.candidates where other.path != cand.path {
+            if ScourPaths.isInside(child: cand.path, parent: other.path) {
+                containedCandidatePaths.insert(cand.path)
+                break
+            }
+        }
+    }
+    reporter.phaseProgress("git-check", currentPath: roots.first)
 
     let evaluator = SafetyEvaluator(
         home: home, roots: roots, protectedPaths: config.protectedPaths,
@@ -213,7 +262,10 @@ func collectItems(
     var items: [Item] = []
     for cand in discovery.candidates {
         // Top-level dirs can never be items.
-        if cand.path == "/" || cand.path == home || roots.contains(cand.path) { continue }
+        if cand.path == "/" || cand.path == home || roots.contains(cand.path) {
+            reporter.noteScanned(currentPath: ScourPaths.parent(of: cand.path))
+            continue
+        }
         let stats: WalkStats
         if cand.isSymlink {
             var s = WalkStats()
@@ -223,9 +275,17 @@ func collectItems(
             }
             stats = s
         } else {
-            stats = WalkerBridge.walk(path: cand.path)
+            let coarse = ScourPaths.parent(of: cand.path)
+            if reporter.enabled {
+                stats = WalkerBridge.walk(path: cand.path, progress: { bytes, files in
+                    reporter.walkerProgress(coarsePath: coarse, currentBytes: bytes, currentFiles: files)
+                })
+            } else {
+                stats = WalkerBridge.walk(path: cand.path)
+            }
             for e in stats.errors {
                 errors.append(ScourErrorEntry(path: e, message: "unreadable during walk"))
+                reporter.errorEvent(path: e, message: "unreadable during walk", phase: "size")
             }
         }
         // Zero/missing newest mtime => age unknown (-1), fail-closed. It
@@ -239,6 +299,7 @@ func collectItems(
         // listed, marked unsafe. Category defaults (git/scratch/fresh)
         // keep too-recent items listed as unsafe.
         if let explicit = opts.olderThan, explicit > 0, ageDays < 0 || ageDays < explicit {
+            reporter.noteScanned(currentPath: ScourPaths.parent(of: cand.path))
             continue
         }
         let threshold = ageThreshold(for: cand.category, explicit: opts.olderThan, config: config, freshBuildDays: freshBuildDays)
@@ -255,7 +316,14 @@ func collectItems(
         item.scope = insideRoots ? "root" : "global"
         item.pruneOnly = cand.category == .pnpmStore
         items.append(item)
+        // Contained candidates are walked but excluded from bytes_found
+        // (their bytes are already counted in their ancestor's).
+        reporter.noteScanned(
+            countedBytes: containedCandidatePaths.contains(cand.path) ? 0 : stats.bytes,
+            currentPath: ScourPaths.parent(of: cand.path)
+        )
     }
+    reporter.phaseProgress("size", currentPath: roots.first)
     items.sort { byteOrderLess($0.path, $1.path) }
     markContained(&items)
     return items
@@ -280,7 +348,14 @@ func markContained(_ items: inout [Item]) {
     }
 }
 
-func deleteItem(_ item: Item, config: ScourConfig, roots: [String], includeGlobal: Bool, freshBuildDays: Int, explicitOlderThan: Int?, git: String?, errors: inout [ScourErrorEntry]) -> Bool {
+struct DeleteOutcome {
+    var deleted: Bool
+    /// `"deleted"`, `"failed"`, or `"skipped_unsafe"` (re-check flip).
+    var verdict: String
+    var reason: String
+}
+
+func deleteItem(_ item: Item, config: ScourConfig, roots: [String], includeGlobal: Bool, freshBuildDays: Int, explicitOlderThan: Int?, git: String?, errors: inout [ScourErrorEntry]) -> DeleteOutcome {
     // Re-check every guard immediately before deletion (SPEC invariant 7).
     // The re-check uses the same effective scope/freshness settings as the
     // scan that marked the item safe, so nothing the scan confined or
@@ -297,23 +372,29 @@ func deleteItem(_ item: Item, config: ScourConfig, roots: [String], includeGloba
     )
     guard safe else {
         errors.append(ScourErrorEntry(path: item.path, message: "skipped at deletion time: \(reason)"))
-        return false
+        return DeleteOutcome(deleted: false, verdict: "skipped_unsafe", reason: reason)
     }
     if item.category == .gitWorktree, let git {
         // Remove via git so the parent repo's worktree list stays consistent.
         if let main = mainWorktreePath(for: item.path, git: git) {
             let result = GitRunner.run(executable: git, args: ["-C", main, "worktree", "remove", item.path])
-            if result.exitCode == 0, !ScourPaths.exists(item.path) { return true }
+            if result.exitCode == 0, !ScourPaths.exists(item.path) {
+                return DeleteOutcome(deleted: true, verdict: "deleted", reason: "")
+            }
             errors.append(ScourErrorEntry(path: item.path, message: "git worktree remove failed"))
-            return false
+            return DeleteOutcome(deleted: false, verdict: "failed", reason: "git worktree remove failed")
         }
     }
     do {
         try FileManager.default.removeItem(atPath: item.path)
-        return !ScourPaths.exists(item.path)
+        if !ScourPaths.exists(item.path) {
+            return DeleteOutcome(deleted: true, verdict: "deleted", reason: "")
+        }
+        errors.append(ScourErrorEntry(path: item.path, message: "delete failed: item still exists after removal attempt"))
+        return DeleteOutcome(deleted: false, verdict: "failed", reason: "item still exists after removal attempt")
     } catch {
         errors.append(ScourErrorEntry(path: item.path, message: "delete failed: \(error.localizedDescription)"))
-        return false
+        return DeleteOutcome(deleted: false, verdict: "failed", reason: "delete failed: \(error.localizedDescription)")
     }
 }
 
@@ -485,47 +566,135 @@ let git = GitRunner.findGit()
 let rootCoversHomeForApply = roots.contains { ScourPaths.isInside(child: home, parent: $0) }
 let effectiveIncludeGlobal = opts.includeGlobalCaches || config.includeGlobalCaches || rootCoversHomeForApply
 let effectiveFreshBuildDays = opts.freshBuildDays ?? config.freshBuildDays
+// Parse the selection before any discovery/deletion: malformed input is
+// a usage error (exit 2) and guarantees nothing is deleted.
+let selection: Selection?
+do {
+    selection = try Selection.load(filePath: opts.selectionFile, extraPaths: opts.selectionPaths)
+} catch let e as SelectionError {
+    FileHandle.standardError.write(Data(("scour: \(e.message)\n").utf8))
+    exit(2)
+} catch {
+    FileHandle.standardError.write(Data("scour: invalid selection: \(error.localizedDescription)\n".utf8))
+    exit(2)
+}
+
+let mode = opts.command == "scan" ? "report" : (opts.apply ? "apply" : "dry-run")
+let reporter = ProgressReporter(enabled: opts.progress, command: opts.command, mode: mode)
 var errors: [ScourErrorEntry] = []
 var items = collectItems(
     opts: opts, config: config, roots: roots, enabled: enabled,
     includeGlobal: effectiveIncludeGlobal, freshBuildDays: effectiveFreshBuildDays,
-    git: git, errors: &errors
+    git: git, errors: &errors, reporter: reporter
 )
 
-let mode = opts.command == "scan" ? "report" : (opts.apply ? "apply" : "dry-run")
+// Selection flags (SPEC "Selection"): path selection is exact and
+// safety-independent (unsafe path-selected items are refused below);
+// category selection expands to currently-safe items only.
+var unknownSelectedPaths: [String] = []
+if let selection {
+    var itemPathSet = Set<String>()
+    for idx in items.indices {
+        let norm = ScourPaths.normalize(items[idx].path)
+        itemPathSet.insert(norm)
+        let byPath = selection.pathSet.contains(norm)
+        let byCategory = selection.categories.contains(items[idx].category)
+        items[idx].pathSelected = byPath
+        items[idx].selected = byPath || (byCategory && items[idx].safe)
+    }
+    unknownSelectedPaths = selection.paths.filter { !itemPathSet.contains(ScourPaths.normalize($0)) }
+}
+
 if opts.command == "clean", opts.apply {
+    // Denominator for delete-phase percent: items this run will resolve
+    // (attempt or refuse). Legacy mode resolves safe items; selection
+    // mode resolves selected items.
+    reporter.setDeleteTotal(selection != nil
+        ? items.filter { $0.selected == true }.count
+        : items.filter { $0.safe }.count)
     // Items are sorted by path, so ancestors precede their contained
-    // descendants. Delete top-level items first; a contained item whose
+    // descendants. Process top-level items first; a contained item whose
     // ancestor was deleted is already gone with it (its bytes were freed
     // as part of the ancestor and are excluded from freed_bytes).
     var deletedByPath: [String: Bool] = [:]
-    for idx in items.indices where items[idx].containedBy == nil {
-        if items[idx].safe {
-            let ok = deleteItem(items[idx], config: config, roots: roots, includeGlobal: effectiveIncludeGlobal, freshBuildDays: effectiveFreshBuildDays, explicitOlderThan: opts.olderThan, git: git, errors: &errors)
-            items[idx].deleted = ok
-        } else {
-            items[idx].deleted = false
-        }
-        deletedByPath[items[idx].path] = items[idx].deleted == true
-    }
-    for idx in items.indices where items[idx].containedBy != nil {
-        let ancestor = items[idx].containedBy!
-        if deletedByPath[ancestor] == true {
+    let orderedIndices = items.indices.filter { items[$0].containedBy == nil }
+        + items.indices.filter { items[$0].containedBy != nil }
+    for idx in orderedIndices {
+        let item = items[idx]
+        let isContained = item.containedBy != nil
+        if isContained, deletedByPath[item.containedBy!] == true {
             items[idx].deleted = true
-        } else if items[idx].safe {
-            items[idx].deleted = deleteItem(items[idx], config: config, roots: roots, includeGlobal: effectiveIncludeGlobal, freshBuildDays: effectiveFreshBuildDays, explicitOlderThan: opts.olderThan, git: git, errors: &errors)
-        } else {
-            items[idx].deleted = false
+            reporter.itemDeleteStarted(item)
+            reporter.itemDeleted(item, bytesFreed: 0)
+            deletedByPath[item.path] = true
+            continue
         }
-        deletedByPath[items[idx].path] = items[idx].deleted == true
+        if selection != nil {
+            if item.selected != true {
+                items[idx].deleted = false
+                deletedByPath[item.path] = false
+                continue
+            }
+            if !item.safe {
+                errors.append(ScourErrorEntry(path: item.path, message: "selected item refused (unsafe): \(item.reason)"))
+                reporter.itemSkippedUnsafe(item, reason: item.reason)
+                items[idx].deleted = false
+                deletedByPath[item.path] = false
+                continue
+            }
+        } else if !item.safe {
+            items[idx].deleted = false
+            deletedByPath[item.path] = false
+            continue
+        }
+        reporter.itemDeleteStarted(item)
+        let outcome = deleteItem(item, config: config, roots: roots, includeGlobal: effectiveIncludeGlobal, freshBuildDays: effectiveFreshBuildDays, explicitOlderThan: opts.olderThan, git: git, errors: &errors)
+        items[idx].deleted = outcome.deleted
+        deletedByPath[item.path] = outcome.deleted
+        switch outcome.verdict {
+        case "deleted":
+            // Contained items report 0 freed bytes in events: their bytes
+            // are counted through their ancestor (or excluded from
+            // freed_bytes entirely), keeping sum(bytes_freed) == freed_bytes.
+            reporter.itemDeleted(item, bytesFreed: isContained ? 0 : item.bytes)
+        case "failed":
+            reporter.itemDeleteFailed(item, reason: outcome.reason)
+        case "skipped_unsafe":
+            reporter.itemSkippedUnsafe(item, reason: outcome.reason)
+        default:
+            break
+        }
+    }
+    if selection != nil {
+        for p in unknownSelectedPaths.sorted(by: byteOrderLess) {
+            let reason = "selected path was not discovered as a candidate (unknown, unsafe, or outside scope); refused"
+            errors.append(ScourErrorEntry(path: p, message: reason))
+            reporter.itemSkippedUnsafe(itemPath: p, category: nil, bytes: 0, reason: reason)
+        }
     }
 }
+
+if selection != nil, mode == "dry-run" {
+    // Preview of exactly the selection: refused path-selected items and
+    // unknown paths are reported (exit 1) but nothing is deleted. The
+    // JSON document still carries the full preview set.
+    for item in items where item.pathSelected && !item.safe {
+        errors.append(ScourErrorEntry(path: item.path, message: "selected item refused (unsafe): \(item.reason)"))
+    }
+    for p in unknownSelectedPaths.sorted(by: byteOrderLess) {
+        errors.append(ScourErrorEntry(path: p, message: "selected path was not discovered as a candidate (unknown, unsafe, or outside scope); refused"))
+    }
+}
+
+// Terminal progress event: totals recomputed from the final items by
+// the summary rules, so they equal the JSON summary by construction.
+reporter.finish(items: items, deletedCount: items.filter { $0.deleted == true }.count)
 
 if opts.json {
     print(JSONOut.scanJSON(
         command: opts.command, mode: mode, roots: roots, categories: enabled,
         olderThanDays: opts.olderThan ?? 0, includeGlobalCaches: effectiveIncludeGlobal,
-        items: items, errors: errors
+        items: items, errors: errors, selection: selection
     ))
 } else {
     humanScan(command: opts.command, mode: mode, items: items, errors: errors)
