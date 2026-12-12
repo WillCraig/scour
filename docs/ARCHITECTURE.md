@@ -47,6 +47,22 @@ A small library that does the hot path: walking directory trees and totaling all
 - SwiftPM package with the C++ walker as a target; release builds with optimizations enabled.
 - Output binary: `scour`.
 
+## v1.2 menu bar layer: `apps/scour-menubar/`
+
+A separate SwiftPM package (`MenuBarExtra`, macOS 13+) that talks to the engine **only as a subprocess** against `schema_version: 1`. It links no engine internals and contains no cleaning logic and no deletion code paths (grep-verifiable: no filesystem-removal calls in the app target); the sole deletion route is engine `clean --apply --selection-file` after a dry-run preview and a confirm sheet. Progress comes from the engine's `--progress` NDJSON stderr stream (SPEC "Progress stream"), throttled inside the C++ walker so it cannot measurably slow a scan. Clean selections are JSON files (SPEC "Selection") written to the app's support directory and kept as auditable artifacts; completion audits are assembled purely from engine deletion events plus the final JSON summary, persisted as JSONL, and posted as at most one notification per completed clean. Launch-at-login is `SMAppService` only — no daemon. Build the distributable bundle (app + bundled engine helper, ad-hoc signed by default) with `apps/scour-menubar/build-app.sh`.
+
+Decisions settled for v1.2 (issue #12 plan D1–D5):
+
+| # | Decision | Choice |
+|---|---|---|
+| D1 | Progress transport | NDJSON on **stderr**; stdout keeps the single final JSON document |
+| D2 | Selection input | `--selection-file` JSON (`paths`/`categories`) plus repeatable `--path` |
+| D3 | App shell | SwiftUI `MenuBarExtra` (window style) over `NSStatusItem` |
+| D4 | Engine discovery | Panel override → bundled `Contents/Helpers/scour` → PATH search |
+| D5 | Audit storage | App-local JSONL (`~/Library/Application Support/ScourMenuBar/audit.jsonl`) |
+
+Doctor attention (S5) is presentation of existing `doctor --json` results: empty-protected-list and Full Disk Access problems drive the attention state (with a System Settings deep link for FDA); `simulator`/`category-locations` warnings are details-only so attention is never permanent noise.
+
 ## v2: `implementations/blood/`
 
 **Goal:** remake scour in Blood once Blood's compiler and standard library ship, targeting the exact same CLI/JSON contract and safety invariants.
