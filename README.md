@@ -4,7 +4,7 @@
 
 General-purpose cleaners like Mole cover a lot of ground (app uninstallers, browser caches, system tweaks). scour deliberately does less: it focuses on **dev workloads**, understands git state, and is built to be fast enough that scanning before cleaning is something you actually do.
 
-> **Status: Phase 0 & 1 implemented.** The shared fixture/contract-test/benchmark harness (`bench/`) and the Swift + C++ v1 baseline (`implementations/swift-cpp/`) are in place; see `docs/BENCHMARKS.md` for timings and `bench/contract-tests` for the safety proof. The Blood v2 rewrite (Phase 2) is blocked on the Blood compiler release.
+> **Status: Phase 0 & 1 implemented, plus the v1.2 menu bar layer.** The shared fixture/contract-test/benchmark harness (`bench/`) and the Swift + C++ v1 baseline (`implementations/swift-cpp/`) are in place, and `apps/scour-menubar/` adds a thin SwiftUI menu bar app over the engine (progress streaming, preview → confirm → apply clean flow, audit history). See `docs/BENCHMARKS.md` for timings and `bench/contract-tests` for the safety proof. The Blood v2 rewrite (Phase 2) is blocked on the Blood compiler release.
 
 ## Why two implementations in one repo
 
@@ -32,6 +32,8 @@ scour/
 │   │   ├── Sources/
 │   │   └── cpp/walker/
 │   └── blood/             # v2: pure Blood port (once the compiler ships)
+├── apps/
+│   └── scour-menubar/     # v1.2 SwiftUI menu bar app (subprocess-only; no cleaning logic)
 ├── bench/
 │   ├── fixtures/          # generated fake workspaces (git-ignored)
 │   ├── generate-fixtures  # deterministic fixture generator
@@ -54,6 +56,23 @@ scour/
 - Nothing with uncommitted or unpushed git work is ever deleted; unknown-age items (untrustworthy newest mtime) fail closed, and just-built DerivedData/`.build`/`target` output is not safe by default.
 - The pnpm store is **prune-only** (`pnpm store prune`), never wholesale-deleted.
 - Symlinks are never followed when deleting, and mount points / APFS firmlinks are never crossed blindly.
+
+## Menu bar app (v1.2)
+
+`apps/scour-menubar/` is a thin macOS menu bar app (SwiftUI `MenuBarExtra`, macOS 13+) layered over the engine. The engine remains the only brain: the app shells out to the built `scour` binary, streams its `--progress` NDJSON events, and renders its `schema_version: 1` JSON. It contains **no cleaning logic and no deletion code** — the only path to deletion is engine `clean --apply` with an explicit selection file, after a dry-run preview (unsafe items visible but locked) and a confirm sheet naming the exact items and byte total. Completions write an app-local audit entry (what was deleted/failed/skipped, per-engine events) viewable later in the panel, and post at most one notification per completed clean.
+
+Build and run (from the repo root):
+
+```sh
+apps/scour-menubar/build-app.sh   # builds engine + app (release), bundles the engine as a helper, ad-hoc signs
+open apps/scour-menubar/.build/ScourMenuBar.app
+```
+
+Or run unbundled for development: `swift run --package-path apps/scour-menubar` (set the engine path in the panel's Settings, or put `scour` on PATH). Engine discovery order: panel override → bundled `Contents/Helpers/scour` → PATH (`/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, …). Before enabling anything the app verifies `--version`, the v1.2 `--progress`/`--selection-file` capabilities, and `doctor --json` schema compatibility; a missing or mismatched engine leaves the app in a do-nothing state that says so plainly.
+
+Panel essentials: disk-free + last-scan reclaimable in the status item, per-category sizes with the engine's verdict reasons, doctor attention banner (empty protected list, Full Disk Access — with a System Settings deep link; the app cannot grant FDA itself), engine-path override, and a launch-at-login toggle (`SMAppService`; needs the installed signed bundle).
+
+Engine-side v1.2 additions live in `docs/SPEC.md`: `--progress` (NDJSON on stderr; stdout contract unchanged) and scriptable clean via `--selection-file`/`--path` with per-item deletion events usable as an audit trail. Dry-run remains the default and all existing guards apply unchanged.
 
 ## License
 

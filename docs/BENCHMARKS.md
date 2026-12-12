@@ -80,6 +80,22 @@ Reading of the breakdown:
   cache) or a single long-lived git process; not worth it before v2, since
   this number is the yardstick v2 is measured against.
 
+### v1.2 progress-stream spot-check (2026-12-12, issue #12 S1)
+
+Timing loop (hyperfine unavailable on this machine; 7 runs each,
+median reported) over the medium fixture, `scour scan --json` vs
+`scour scan --json --progress`:
+
+| Run | Median |
+|---|---|
+| `scan --json` | 990.0 ms |
+| `scan --json --progress` | 971.8 ms |
+
+Progress-on is within run-to-run noise of progress-off (−1.8%; the
+S1 gate was ~5%). Events are throttled in both the C++ walker
+(~2048 files / ~100 ms) and the Swift reporter (50 ms), and stdout
+JSON is unchanged.
+
 ## Contract tests
 
 `bench/contract-tests` against the v1 binary on generated fixtures:
@@ -101,10 +117,13 @@ Reading of the breakdown:
   (`--include-global-caches`) apply then deletes the safe global items —
   except the pnpm store, which survives prune-only with contents intact.
 
-Latest run: **1143 passed, 0 failed** (2026-12-12, M1 Max above; the
+Latest run: **2009 passed, 0 failed** (2026-12-12, M1 Max above; the
 2026-12-11 baseline was 492 checks — the suite was migrated to the
 confined/opt-in split and extended with per-item scope/age/containment
-schema checks on both scopes).
+schema checks on both scopes, then with S1 progress-stream and S2
+selection phases for v1.2 in issue #12; the total varies by ~±10
+between runs because envelope checks scale with the number of
+throttled progress events emitted).
 
 ## Contract interpretations recorded for v2
 

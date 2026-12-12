@@ -26,23 +26,37 @@ enum JSONOut {
         return fmt.string(from: Date())
     }
 
-    static func scanJSON(
-        command: String, mode: String, roots: [String], categories: [Category],
-        olderThanDays: Int, includeGlobalCaches: Bool, items: [Item], errors: [ScourErrorEntry]
-    ) -> String {
-        // Summary aggregates count only non-contained items: a contained
-        // item's bytes are already included in its ancestor's bytes, so
-        // counting both would double-count total_bytes (SPEC dedupe rule).
+    /// Summary totals over non-contained items only. Shared by the JSON
+    /// document and the `--progress` terminal event so they cannot drift.
+    static func summaryCounts(_ items: [Item]) -> (total: UInt64, reclaimable: UInt64, skipped: UInt64, freed: UInt64) {
         var total: UInt64 = 0
         var reclaimable: UInt64 = 0
         var skipped: UInt64 = 0
         var freed: UInt64 = 0
-        var byCat: [String: (count: Int, bytes: UInt64)] = [:]
-        var byScope: [String: (count: Int, bytes: UInt64)] = [:]
         for item in items where item.containedBy == nil {
             total += item.bytes
             if item.safe { reclaimable += item.bytes } else { skipped += item.bytes }
             if item.deleted == true { freed += item.bytes }
+        }
+        return (total, reclaimable, skipped, freed)
+    }
+
+    static func scanJSON(
+        command: String, mode: String, roots: [String], categories: [Category],
+        olderThanDays: Int, includeGlobalCaches: Bool, items: [Item], errors: [ScourErrorEntry],
+        selection: Selection? = nil
+    ) -> String {
+        // Summary aggregates count only non-contained items: a contained
+        // item's bytes are already included in its ancestor's bytes, so
+        // counting both would double-count total_bytes (SPEC dedupe rule).
+        let s = summaryCounts(items)
+        let total = s.total
+        let reclaimable = s.reclaimable
+        let skipped = s.skipped
+        let freed = s.freed
+        var byCat: [String: (count: Int, bytes: UInt64)] = [:]
+        var byScope: [String: (count: Int, bytes: UInt64)] = [:]
+        for item in items where item.containedBy == nil {
             var entry = byCat[item.category.rawValue] ?? (0, 0)
             entry.count += 1
             entry.bytes += item.bytes
@@ -60,7 +74,12 @@ enum JSONOut {
         lines.append("  \"mode\": \(escape(mode)),")
         lines.append("  \"generated_at\": \(escape(nowRFC3339())),")
         lines.append("  \"roots\": [\(roots.map(escape).joined(separator: ", "))],")
-        lines.append("  \"filters\": { \"categories\": [\(categories.map { escape($0.rawValue) }.joined(separator: ", "))], \"older_than_days\": \(olderThanDays), \"include_global_caches\": \(includeGlobalCaches) },")
+        var filtersLine = "  \"filters\": { \"categories\": [\(categories.map { escape($0.rawValue) }.joined(separator: ", "))], \"older_than_days\": \(olderThanDays), \"include_global_caches\": \(includeGlobalCaches)"
+        if let selection {
+            filtersLine += ", \"selection\": { \"paths\": [\(selection.paths.map(escape).joined(separator: ", "))], \"categories\": [\(selection.categories.map { escape($0.rawValue) }.joined(separator: ", "))]}"
+        }
+        filtersLine += " },"
+        lines.append(filtersLine)
         lines.append("  \"summary\": {")
         lines.append("    \"item_count\": \(items.count),")
         lines.append("    \"total_bytes\": \(total),")
@@ -83,6 +102,7 @@ enum JSONOut {
             var s = "    { \"path\": \(escape(item.path)), \"category\": \(escape(item.category.rawValue)), \"bytes\": \(item.bytes), \"file_count\": \(item.fileCount), \"age_days\": \(item.ageDays), \"safe\": \(item.safe), \"reason\": \(escape(item.reason)), \"scope\": \(escape(item.scope))"
             if let containedBy = item.containedBy { s += ", \"contained_by\": \(escape(containedBy))" }
             if item.pruneOnly { s += ", \"prune_only\": true" }
+            if let selected = item.selected { s += ", \"selected\": \(selected)" }
             if let deleted = item.deleted { s += ", \"deleted\": \(deleted)" }
             s += " }"
             if idx < items.count - 1 { s += "," }
