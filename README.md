@@ -4,7 +4,7 @@
 
 General-purpose cleaners like Mole cover a lot of ground (app uninstallers, browser caches, system tweaks). scour deliberately does less: it focuses on **dev workloads**, understands git state, and is built to be fast enough that scanning before cleaning is something you actually do.
 
-> **Status: planning.** This repo currently holds the spec, architecture, and roadmap. No implementation code yet.
+> **Status: Phase 0 & 1 implemented.** The shared fixture/contract-test/benchmark harness (`bench/`) and the Swift + C++ v1 baseline (`implementations/swift-cpp/`) are in place; see `docs/BENCHMARKS.md` for timings and `bench/contract-tests` for the safety proof. The Blood v2 rewrite (Phase 2) is blocked on the Blood compiler release.
 
 ## Why two implementations in one repo
 
@@ -49,8 +49,10 @@ scour/
 ## Safety at a glance
 
 - `scour clean` is a **dry run by default**; it only deletes when passed `--apply`.
-- Protected paths from `~/.config/scour/config.toml` are never touched.
-- Nothing with uncommitted or unpushed git work is ever deleted.
+- Scans are **confined to the named roots** (`--root <dir>` or positional, e.g. `scour scan ~/Developer`); known caches/DerivedData and out-of-root worktrees are included only with the explicit `--include-global-caches` opt-in, and `--apply` never deletes outside the named roots without it.
+- Protected paths from `~/.config/scour/config.toml` are never touched (and `doctor` warns loudly when none are configured).
+- Nothing with uncommitted or unpushed git work is ever deleted; unknown-age items (untrustworthy newest mtime) fail closed, and just-built DerivedData/`.build`/`target` output is not safe by default.
+- The pnpm store is **prune-only** (`pnpm store prune`), never wholesale-deleted.
 - Symlinks are never followed when deleting, and mount points / APFS firmlinks are never crossed blindly.
 
 ## License

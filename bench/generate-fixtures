@@ -1,0 +1,420 @@
+#!/usr/bin/env python3
+"""Deterministic fixture generator for scour (Phase 0).
+
+Builds a fake workspace under <output>:
+
+  <output>/home/        fake $HOME (Library/Developer/Xcode/DerivedData,
+                        Library/Caches, .cargo, .npm, .cache, Developer/...)
+  <output>/home/Developer/   the scan root: Swift/Rust/Node/Next projects in
+                        clean, dirty, unpushed, stashed, untracked and
+                        no-remote git states; protected projects; stale
+                        worktrees; scratch clones; symlinks (to protected,
+                        dangling, looping, and a symlinked node_modules).
+                        Also: fresh (age-0) and age-1d build outputs, an
+                        epoch-mtime .xcresult (unknown age), and nested
+                        candidates (scratch clone / worktree containing a
+                        .build) for dedupe. Global caches under the fake
+                        home serve as out-of-root decoys for scope tests.
+  <output>/remotes/     bare repos used as remotes for "pushed" fixtures.
+  <output>/config.toml  scour config pointing at the fake home (~/... paths).
+  <output>/manifest.json  relative layout + generated file count.
+
+Files are sparse (truncate) so 100k+ files cost almost no disk: the point is
+entry/inode count for walker benchmarking, not bulk data. Content and sizes
+are seeded (random.Random(20261211)) and names are index-derived, so the
+tree is identical on every run except for mtimes of "recent" items, which
+are relative to generation time (now-1d / now-40d) so age logic is stable
+whenever the fixtures are (re)generated.
+
+Usage: bench/generate-fixtures [--output DIR] [--scale small|medium|large] [--force]
+"""
+import argparse
+import json
+import os
+import random
+import shutil
+import subprocess
+import sys
+import time
+
+SEED = 20261211
+NOW = time.time()
+DAY = 86400
+OLD = NOW - 40 * DAY
+RECENT = NOW - 1 * DAY
+
+SCALES = {
+    # per-tree file counts; medium totals >100k sparse files
+    "small": dict(derived=300, swift=600, rust=400, node=600, next=250, xcresult=150,
+                  cache=250, misc=40),
+    "medium": dict(derived=16000, swift=18000, rust=14000, node=18000, next=8000,
+                   xcresult=4000, cache=5000, misc=300),
+    "large": dict(derived=36000, swift=42000, rust=30000, node=42000, next=18000,
+                  xcresult=9000, cache=12000, misc=800),
+}
+
+GIT_ENV = {
+    **os.environ,
+    "GIT_AUTHOR_NAME": "Scour Fixture",
+    "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+    "GIT_COMMITTER_NAME": "Scour Fixture",
+    "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+    "GIT_AUTHOR_DATE": "2024-01-01T00:00:00Z",
+    "GIT_COMMITTER_DATE": "2024-01-01T00:00:00Z",
+    "GIT_CONFIG_NOSYSTEM": "1",
+}
+
+
+def run(args, cwd=None):
+    subprocess.run(args, cwd=cwd, env=GIT_ENV, check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def make_files(root, count, rng, sparse_max=8192):
+    """Create `count` sparse files under root, sharded 1000 per directory."""
+    os.makedirs(root, exist_ok=True)
+    for i in range(count):
+        sub = os.path.join(root, f"s{i // 1000:03d}")
+        os.makedirs(sub, exist_ok=True)
+        path = os.path.join(sub, f"f{i % 1000:03d}.dat")
+        with open(path, "wb") as fh:
+            fh.truncate(rng.randrange(0, sparse_max))
+    return count
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as fh:
+        fh.write(text)
+
+
+def set_mtime_tree(root, when):
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in filenames:
+            try:
+                os.utime(os.path.join(dirpath, name), (when, when))
+            except OSError:
+                pass
+        for name in dirnames:
+            p = os.path.join(dirpath, name)
+            if not os.path.islink(p):
+                try:
+                    os.utime(p, (when, when))
+                except OSError:
+                    pass
+    try:
+        os.utime(root, (when, when))
+    except OSError:
+        pass
+
+
+def git_init(path):
+    os.makedirs(path, exist_ok=True)
+    run(["git", "init", "-b", "main", path])
+
+
+def git_commit_all(path, message):
+    run(["git", "add", "-A"], cwd=path)
+    run(["git", "commit", "-q", "-m", message], cwd=path)
+
+
+def make_pushed_repo(path, remote_bare, files):
+    """Repo committed and pushed to a fresh bare remote; returns clean repo."""
+    git_init(path)
+    for rel, text in files.items():
+        write(os.path.join(path, rel), text)
+    git_commit_all(path, "fixture commit")
+    run(["git", "init", "--bare", "-b", "main", remote_bare])
+    run(["git", "remote", "add", "origin", remote_bare], cwd=path)
+    run(["git", "push", "-q", "origin", "main"], cwd=path)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--output", default=None,
+                    help="output dir (default: bench/fixtures next to this script)")
+    ap.add_argument("--scale", choices=sorted(SCALES), default="medium")
+    ap.add_argument("--force", action="store_true", help="replace existing output dir")
+    args = ap.parse_args()
+
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    out = os.path.abspath(args.output) if args.output else os.path.join(script_dir, "fixtures")
+    if os.path.exists(out) and os.listdir(out):
+        if not args.force:
+            print(f"error: {out} exists and is not empty (use --force)", file=sys.stderr)
+            return 2
+        shutil.rmtree(out)
+    counts = SCALES[args.scale]
+    rng = random.Random(SEED)
+    total = [0]
+
+    def gen(root, count):
+        total[0] += make_files(root, count, rng)
+        return root
+
+    home = os.path.join(out, "home")
+    dev = os.path.join(home, "Developer")
+    remotes = os.path.join(out, "remotes")
+    os.makedirs(dev)
+    os.makedirs(remotes)
+
+    # --- DerivedData + caches under the fake home ---------------------------
+    dd = os.path.join(home, "Library/Developer/Xcode/DerivedData")
+    gen(os.path.join(dd, "AppDerived-aaa"), counts["derived"] // 2)
+    set_mtime_tree(os.path.join(dd, "AppDerived-aaa"), OLD)
+    gen(os.path.join(dd, "AppDerived-bbb"), counts["derived"] - counts["derived"] // 2)
+    set_mtime_tree(os.path.join(dd, "AppDerived-bbb"), OLD)
+    # Built just now: fresh-build guard must keep it unsafe by default (#11).
+    gen(os.path.join(dd, "AppDerived-fresh"), counts["misc"] * 2)
+    set_mtime_tree(os.path.join(dd, "AppDerived-fresh"), NOW)
+
+    caches = [
+        ("Library/Caches/Homebrew", "homebrew"),
+        (".cargo/registry/cache", "cargo-reg"),
+        (".cargo/git/checkouts", "cargo-git"),
+        (".npm/_cacache", "npm"),
+        ("Library/pnpm/store", "pnpm"),
+        (".cache/uv", "uv"),
+        ("Library/Caches/pip", "pip"),
+    ]
+    for rel, _name in caches:
+        p = os.path.join(home, rel)
+        gen(p, counts["cache"])
+        set_mtime_tree(p, OLD)
+
+    # --- Protected projects (config-protected; never deletable) -------------
+    measure = os.path.join(dev, "measure")
+    write(os.path.join(measure, "Package.swift"), "// protected swift package\n")
+    gen(os.path.join(measure, ".build"), counts["misc"] * 2)
+    write(os.path.join(measure, "SENTINEL.txt"), "protected sentinel\n")
+    set_mtime_tree(os.path.join(measure, ".build"), OLD)
+
+    awake = os.path.join(dev, "awake")
+    write(os.path.join(awake, "SENTINEL.txt"), "protected sentinel awake\n")
+    gen(os.path.join(awake, ".build"), counts["misc"])
+    set_mtime_tree(os.path.join(awake, ".build"), OLD)
+
+    # --- Clean, pushed Swift project: .build is safe ------------------------
+    clean_swift = os.path.join(dev, "clean-swift")
+    make_pushed_repo(clean_swift, os.path.join(remotes, "clean-swift.git"),
+                     {"Package.swift": "// clean swift\n", "src.txt": "clean\n", ".gitignore": ".build/\n"})
+    gen(os.path.join(clean_swift, ".build"), counts["swift"])
+    set_mtime_tree(os.path.join(clean_swift, ".build"), OLD)
+
+    # --- Dirty Swift project: .build unsafe (dirty tree) --------------------
+    dirty_swift = os.path.join(dev, "dirty-swift")
+    git_init(dirty_swift)
+    write(os.path.join(dirty_swift, "Package.swift"), "// dirty swift\n")
+    write(os.path.join(dirty_swift, "src.txt"), "committed\n")
+    write(os.path.join(dirty_swift, ".gitignore"), ".build/\n")
+    git_commit_all(dirty_swift, "init")
+    run(["git", "init", "--bare", "-b", "main", os.path.join(remotes, "dirty-swift.git")])
+    run(["git", "remote", "add", "origin", os.path.join(remotes, "dirty-swift.git")], cwd=dirty_swift)
+    run(["git", "push", "-q", "origin", "main"], cwd=dirty_swift)
+    gen(os.path.join(dirty_swift, ".build"), counts["misc"] * 2)
+    set_mtime_tree(os.path.join(dirty_swift, ".build"), OLD)
+    write(os.path.join(dirty_swift, "src.txt"), "dirty uncommitted change\n")
+
+    # --- Swift projects in other unsafe git states (.build unsafe) ----------
+    def swift_project(name, setup):
+        path = os.path.join(dev, name)
+        git_init(path)
+        write(os.path.join(path, "Package.swift"), f"// {name}\n")
+        write(os.path.join(path, "src.txt"), "v1\n")
+        write(os.path.join(path, ".gitignore"), ".build/\n")
+        git_commit_all(path, "init")
+        setup(path)
+        gen(os.path.join(path, ".build"), counts["misc"] * 2)
+        set_mtime_tree(os.path.join(path, ".build"), OLD)
+        return path
+
+    def setup_unpushed(path):
+        bare = os.path.join(remotes, "repos-unpushed.git")
+        run(["git", "init", "--bare", "-b", "main", bare])
+        run(["git", "remote", "add", "origin", bare], cwd=path)
+        run(["git", "push", "-q", "origin", "main"], cwd=path)
+        write(os.path.join(path, "src.txt"), "v2 unpushed\n")
+        git_commit_all(path, "unpushed commit")
+        # note: no second push
+
+    def setup_stash(path):
+        bare = os.path.join(remotes, "repos-stash.git")
+        run(["git", "init", "--bare", "-b", "main", bare])
+        run(["git", "remote", "add", "origin", bare], cwd=path)
+        run(["git", "push", "-q", "origin", "main"], cwd=path)
+        write(os.path.join(path, "stashme.txt"), "stashed change\n")
+        run(["git", "stash", "push", "-q", "--include-untracked", "-m", "fixture stash"], cwd=path)
+
+    def setup_noremote(path):
+        pass  # commits exist, no remote at all
+
+    def setup_untracked(path):
+        bare = os.path.join(remotes, "repos-untracked.git")
+        run(["git", "init", "--bare", "-b", "main", bare])
+        run(["git", "remote", "add", "origin", bare], cwd=path)
+        run(["git", "push", "-q", "origin", "main"], cwd=path)
+        write(os.path.join(path, "untracked.txt"), "untracked\n")
+
+    swift_project("repos-unpushed", setup_unpushed)
+    swift_project("repos-stash", setup_stash)
+    swift_project("repos-noremote", setup_noremote)
+    swift_project("repos-untracked", setup_untracked)
+
+    # --- Fresh build outputs (age 0 / age 1d) in clean pushed repos ---------
+    # Age 0 must be unsafe by default (fresh-build guard); age 1d must pass.
+    fresh_swift = os.path.join(dev, "fresh-swift")
+    make_pushed_repo(fresh_swift, os.path.join(remotes, "fresh-swift.git"),
+                     {"Package.swift": "// fresh swift\n", "src.txt": "fresh\n", ".gitignore": ".build/\n"})
+    gen(os.path.join(fresh_swift, ".build"), counts["misc"] * 2)
+    set_mtime_tree(os.path.join(fresh_swift, ".build"), NOW)
+
+    age1d_swift = os.path.join(dev, "swift-age1d")
+    make_pushed_repo(age1d_swift, os.path.join(remotes, "swift-age1d.git"),
+                     {"Package.swift": "// one day old swift\n", "src.txt": "age1d\n", ".gitignore": ".build/\n"})
+    gen(os.path.join(age1d_swift, ".build"), counts["misc"] * 2)
+    set_mtime_tree(os.path.join(age1d_swift, ".build"), NOW - 36 * 3600)
+
+    fresh_rust = os.path.join(dev, "fresh-rust")
+    make_pushed_repo(fresh_rust, os.path.join(remotes, "fresh-rust.git"),
+                     {"Cargo.toml": "[package]\nname=\"x\"\n", "src.txt": "fresh rust\n",
+                      ".gitignore": "target/\n"})
+    gen(os.path.join(fresh_rust, "target"), counts["misc"] * 2)
+    set_mtime_tree(os.path.join(fresh_rust, "target"), NOW)
+
+    # --- Rust target (safe, clean pushed repo) + markerless target ----------
+    rust_app = os.path.join(dev, "rust-app")
+    make_pushed_repo(rust_app, os.path.join(remotes, "rust-app.git"),
+                     {"Cargo.toml": "[package]\nname=\"x\"\n", "src.txt": "rust\n",
+                      ".gitignore": "target/\n"})
+    gen(os.path.join(rust_app, "target"), counts["rust"])
+    set_mtime_tree(os.path.join(rust_app, "target"), OLD)
+
+    no_marker_rust = os.path.join(dev, "rust-no-marker")
+    gen(os.path.join(no_marker_rust, "target"), counts["misc"])
+    set_mtime_tree(os.path.join(no_marker_rust, "target"), OLD)
+
+    # --- node_modules (safe) + markerless + symlinked -----------------------
+    node_app = os.path.join(dev, "node-app")
+    make_pushed_repo(node_app, os.path.join(remotes, "node-app.git"),
+                     {"package.json": "{}\n", "src.txt": "node\n", ".gitignore": "node_modules/\n"})
+    gen(os.path.join(node_app, "node_modules"), counts["node"])
+    set_mtime_tree(os.path.join(node_app, "node_modules"), OLD)
+
+    no_marker_node = os.path.join(dev, "node-no-marker")
+    gen(os.path.join(no_marker_node, "node_modules"), counts["misc"])
+    set_mtime_tree(os.path.join(no_marker_node, "node_modules"), OLD)
+
+    real_modules = os.path.join(dev, "real-modules-data")
+    gen(real_modules, counts["misc"] * 2)
+    write(os.path.join(real_modules, "SENTINEL.txt"), "symlink target sentinel\n")
+    set_mtime_tree(real_modules, OLD)
+    linked_node = os.path.join(dev, "linked-node-app")
+    write(os.path.join(linked_node, "package.json"), "{}\n")
+    os.symlink(real_modules, os.path.join(linked_node, "node_modules"))
+
+    # --- .next (safe) ---------------------------------------------------------
+    next_app = os.path.join(dev, "next-app")
+    write(os.path.join(next_app, "package.json"), "{}\n")
+    write(os.path.join(next_app, "next.config.js"), "module.exports={}\n")
+    gen(os.path.join(next_app, ".next"), counts["next"])
+    set_mtime_tree(os.path.join(next_app, ".next"), OLD)
+
+    # --- scratch clones under t3-runs ---------------------------------------
+    scratch_base = os.path.join(dev, "t3-runs")
+    os.makedirs(scratch_base)
+    # clean + old -> safe. Also carries an inner .build candidate so the
+    # clone/.build ancestor pair exercises nested dedupe (#11): the .build
+    # item must be marked contained and excluded from byte totals.
+    sc_old = os.path.join(scratch_base, "scratch-clean-old")
+    make_pushed_repo(sc_old, os.path.join(remotes, "scratch-clean-old.git"),
+                     {"src.txt": "old clean\n", "Package.swift": "// scratch with build\n",
+                      ".gitignore": "work/\n.build/\n"})
+    gen(os.path.join(sc_old, "work"), counts["misc"])
+    gen(os.path.join(sc_old, ".build"), counts["misc"] * 2)
+    set_mtime_tree(sc_old, OLD)
+    # dirty + old -> unsafe
+    sc_dirty = os.path.join(scratch_base, "scratch-dirty-old")
+    make_pushed_repo(sc_dirty, os.path.join(remotes, "scratch-dirty-old.git"), {"src.txt": "dirty\n", ".gitignore": "work/\n"})
+    gen(os.path.join(sc_dirty, "work"), counts["misc"])
+    write(os.path.join(sc_dirty, "src.txt"), "modified after commit\n")
+    # clean + recent -> unsafe (too recent)
+    sc_recent = os.path.join(scratch_base, "scratch-clean-recent")
+    make_pushed_repo(sc_recent, os.path.join(remotes, "scratch-clean-recent.git"), {"src.txt": "recent\n", ".gitignore": "work/\n"})
+    gen(os.path.join(sc_recent, "work"), counts["misc"])
+    set_mtime_tree(sc_recent, RECENT)
+    # unpushed + old -> unsafe
+    sc_unpushed = os.path.join(scratch_base, "scratch-unpushed-old")
+    make_pushed_repo(sc_unpushed, os.path.join(remotes, "scratch-unpushed-old.git"), {"src.txt": "v1\n", ".gitignore": "work/\n"})
+    gen(os.path.join(sc_unpushed, "work"), counts["misc"])
+    write(os.path.join(sc_unpushed, "src.txt"), "v2 unpushed\n")
+    git_commit_all(sc_unpushed, "unpushed")
+    set_mtime_tree(sc_unpushed, OLD)
+
+    # --- main repo + worktrees ----------------------------------------------
+    # Package.swift is committed so worktree checkouts carry the marker; a
+    # .build inside wt-clean then exercises worktree/.build nested dedupe.
+    main_repo = os.path.join(dev, "main-repo")
+    make_pushed_repo(main_repo, os.path.join(remotes, "main-repo.git"),
+                     {"src.txt": "main\n", "Package.swift": "// main package\n",
+                      ".gitignore": "work/\n.build/\n"})
+    wt_base = os.path.join(dev, "worktrees")
+    os.makedirs(wt_base)
+    wt_clean = os.path.join(wt_base, "wt-clean")
+    run(["git", "worktree", "add", "-q", wt_clean, "HEAD"], cwd=main_repo)
+    gen(os.path.join(wt_clean, "work"), counts["misc"])
+    gen(os.path.join(wt_clean, ".build"), counts["misc"] * 2)
+    set_mtime_tree(wt_clean, OLD)
+    wt_dirty = os.path.join(wt_base, "wt-dirty")
+    run(["git", "worktree", "add", "-q", wt_dirty, "HEAD"], cwd=main_repo)
+    write(os.path.join(wt_dirty, "src.txt"), "dirty worktree\n")
+
+    # --- .xcresult bundle -----------------------------------------------------
+    xcresult = os.path.join(dev, "results", "Task.xcresult")
+    gen(xcresult, counts["xcresult"])
+    set_mtime_tree(xcresult, OLD)
+    # Epoch mtimes: newestMtime == 0 => age unknown => must fail closed (#11).
+    zero_xcresult = os.path.join(dev, "results", "ZeroMtime.xcresult")
+    gen(zero_xcresult, counts["misc"] * 2)
+    set_mtime_tree(zero_xcresult, 0)
+
+    # --- misc symlinks --------------------------------------------------------
+    os.symlink(measure, os.path.join(dev, "link-to-protected"))
+    os.symlink("/nonexistent/scour-fixture-target", os.path.join(dev, "dangling-link"))
+    os.symlink(".", os.path.join(dev, "loop-link"))
+
+    # --- config ---------------------------------------------------------------
+    config_text = (
+        "# scour fixture config (generated by bench/generate-fixtures)\n"
+        'roots = ["~/Developer"]\n'
+        "include_global_caches = false\n"
+        "protected = [\n"
+        '  "~/Developer/measure",\n'
+        '  "~/Developer/awake",\n'
+        "]\n"
+        'scratch_dirs = ["~/Developer/t3-runs"]\n'
+        "\n"
+        "[age]\n"
+        "git_worktree_days = 14\n"
+        "scratch_clone_days = 14\n"
+        "fresh_build_days = 1\n"
+        "\n"
+        "[categories]\n"
+        "disabled = []\n"
+    )
+    write(os.path.join(out, "config.toml"), config_text)
+
+    manifest = {
+        "scale": args.scale,
+        "seed": SEED,
+        "generated_file_count": total[0],
+        "home_relative": "home",
+        "config_relative": "config.toml",
+        "counts": counts,
+    }
+    write(os.path.join(out, "manifest.json"), json.dumps(manifest, indent=2) + "\n")
+    print(f"fixtures: scale={args.scale} files={total[0]} output={out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
