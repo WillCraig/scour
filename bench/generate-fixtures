@@ -10,6 +10,11 @@ Builds a fake workspace under <output>:
                         no-remote git states; protected projects; stale
                         worktrees; scratch clones; symlinks (to protected,
                         dangling, looping, and a symlinked node_modules).
+                        Also: fresh (age-0) and age-1d build outputs, an
+                        epoch-mtime .xcresult (unknown age), and nested
+                        candidates (scratch clone / worktree containing a
+                        .build) for dedupe. Global caches under the fake
+                        home serve as out-of-root decoys for scope tests.
   <output>/remotes/     bare repos used as remotes for "pushed" fixtures.
   <output>/config.toml  scour config pointing at the fake home (~/... paths).
   <output>/manifest.json  relative layout + generated file count.
@@ -159,6 +164,9 @@ def main():
     set_mtime_tree(os.path.join(dd, "AppDerived-aaa"), OLD)
     gen(os.path.join(dd, "AppDerived-bbb"), counts["derived"] - counts["derived"] // 2)
     set_mtime_tree(os.path.join(dd, "AppDerived-bbb"), OLD)
+    # Built just now: fresh-build guard must keep it unsafe by default (#11).
+    gen(os.path.join(dd, "AppDerived-fresh"), counts["misc"] * 2)
+    set_mtime_tree(os.path.join(dd, "AppDerived-fresh"), NOW)
 
     caches = [
         ("Library/Caches/Homebrew", "homebrew"),
@@ -252,6 +260,27 @@ def main():
     swift_project("repos-noremote", setup_noremote)
     swift_project("repos-untracked", setup_untracked)
 
+    # --- Fresh build outputs (age 0 / age 1d) in clean pushed repos ---------
+    # Age 0 must be unsafe by default (fresh-build guard); age 1d must pass.
+    fresh_swift = os.path.join(dev, "fresh-swift")
+    make_pushed_repo(fresh_swift, os.path.join(remotes, "fresh-swift.git"),
+                     {"Package.swift": "// fresh swift\n", "src.txt": "fresh\n", ".gitignore": ".build/\n"})
+    gen(os.path.join(fresh_swift, ".build"), counts["misc"] * 2)
+    set_mtime_tree(os.path.join(fresh_swift, ".build"), NOW)
+
+    age1d_swift = os.path.join(dev, "swift-age1d")
+    make_pushed_repo(age1d_swift, os.path.join(remotes, "swift-age1d.git"),
+                     {"Package.swift": "// one day old swift\n", "src.txt": "age1d\n", ".gitignore": ".build/\n"})
+    gen(os.path.join(age1d_swift, ".build"), counts["misc"] * 2)
+    set_mtime_tree(os.path.join(age1d_swift, ".build"), NOW - 36 * 3600)
+
+    fresh_rust = os.path.join(dev, "fresh-rust")
+    make_pushed_repo(fresh_rust, os.path.join(remotes, "fresh-rust.git"),
+                     {"Cargo.toml": "[package]\nname=\"x\"\n", "src.txt": "fresh rust\n",
+                      ".gitignore": "target/\n"})
+    gen(os.path.join(fresh_rust, "target"), counts["misc"] * 2)
+    set_mtime_tree(os.path.join(fresh_rust, "target"), NOW)
+
     # --- Rust target (safe, clean pushed repo) + markerless target ----------
     rust_app = os.path.join(dev, "rust-app")
     make_pushed_repo(rust_app, os.path.join(remotes, "rust-app.git"),
@@ -293,10 +322,15 @@ def main():
     # --- scratch clones under t3-runs ---------------------------------------
     scratch_base = os.path.join(dev, "t3-runs")
     os.makedirs(scratch_base)
-    # clean + old -> safe
+    # clean + old -> safe. Also carries an inner .build candidate so the
+    # clone/.build ancestor pair exercises nested dedupe (#11): the .build
+    # item must be marked contained and excluded from byte totals.
     sc_old = os.path.join(scratch_base, "scratch-clean-old")
-    make_pushed_repo(sc_old, os.path.join(remotes, "scratch-clean-old.git"), {"src.txt": "old clean\n", ".gitignore": "work/\n"})
+    make_pushed_repo(sc_old, os.path.join(remotes, "scratch-clean-old.git"),
+                     {"src.txt": "old clean\n", "Package.swift": "// scratch with build\n",
+                      ".gitignore": "work/\n.build/\n"})
     gen(os.path.join(sc_old, "work"), counts["misc"])
+    gen(os.path.join(sc_old, ".build"), counts["misc"] * 2)
     set_mtime_tree(sc_old, OLD)
     # dirty + old -> unsafe
     sc_dirty = os.path.join(scratch_base, "scratch-dirty-old")
@@ -317,13 +351,18 @@ def main():
     set_mtime_tree(sc_unpushed, OLD)
 
     # --- main repo + worktrees ----------------------------------------------
+    # Package.swift is committed so worktree checkouts carry the marker; a
+    # .build inside wt-clean then exercises worktree/.build nested dedupe.
     main_repo = os.path.join(dev, "main-repo")
-    make_pushed_repo(main_repo, os.path.join(remotes, "main-repo.git"), {"src.txt": "main\n", ".gitignore": "work/\n"})
+    make_pushed_repo(main_repo, os.path.join(remotes, "main-repo.git"),
+                     {"src.txt": "main\n", "Package.swift": "// main package\n",
+                      ".gitignore": "work/\n.build/\n"})
     wt_base = os.path.join(dev, "worktrees")
     os.makedirs(wt_base)
     wt_clean = os.path.join(wt_base, "wt-clean")
     run(["git", "worktree", "add", "-q", wt_clean, "HEAD"], cwd=main_repo)
     gen(os.path.join(wt_clean, "work"), counts["misc"])
+    gen(os.path.join(wt_clean, ".build"), counts["misc"] * 2)
     set_mtime_tree(wt_clean, OLD)
     wt_dirty = os.path.join(wt_base, "wt-dirty")
     run(["git", "worktree", "add", "-q", wt_dirty, "HEAD"], cwd=main_repo)
@@ -333,6 +372,10 @@ def main():
     xcresult = os.path.join(dev, "results", "Task.xcresult")
     gen(xcresult, counts["xcresult"])
     set_mtime_tree(xcresult, OLD)
+    # Epoch mtimes: newestMtime == 0 => age unknown => must fail closed (#11).
+    zero_xcresult = os.path.join(dev, "results", "ZeroMtime.xcresult")
+    gen(zero_xcresult, counts["misc"] * 2)
+    set_mtime_tree(zero_xcresult, 0)
 
     # --- misc symlinks --------------------------------------------------------
     os.symlink(measure, os.path.join(dev, "link-to-protected"))
@@ -343,6 +386,7 @@ def main():
     config_text = (
         "# scour fixture config (generated by bench/generate-fixtures)\n"
         'roots = ["~/Developer"]\n'
+        "include_global_caches = false\n"
         "protected = [\n"
         '  "~/Developer/measure",\n'
         '  "~/Developer/awake",\n'
@@ -352,6 +396,7 @@ def main():
         "[age]\n"
         "git_worktree_days = 14\n"
         "scratch_clone_days = 14\n"
+        "fresh_build_days = 1\n"
         "\n"
         "[categories]\n"
         "disabled = []\n"

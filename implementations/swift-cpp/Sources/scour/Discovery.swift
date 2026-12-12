@@ -13,14 +13,28 @@ enum Category: String, CaseIterable {
     case homebrewCache = "homebrew-cache"
     case cargoCache = "cargo-cache"
     case npmCache = "npm-cache"
+    case pnpmStore = "pnpm-store"
     case pythonCache = "python-cache"
     case simulator = "simulator"
 
     /// SPEC table order, excluding the Phase 1.5 opt-in category.
     static let defaultOrder: [Category] = [
         .derivedData, .xcresult, .swiftBuild, .rustTarget, .nodeModules, .nextBuild,
-        .gitWorktree, .scratchClone, .homebrewCache, .cargoCache, .npmCache, .pythonCache,
+        .gitWorktree, .scratchClone, .homebrewCache, .cargoCache, .npmCache, .pnpmStore, .pythonCache,
     ]
+
+    /// Categories discovered at known locations under $HOME rather than
+    /// under a named root ("global" scope; see SPEC). Discovering them
+    /// requires the global opt-in unless a named root covers the location.
+    var isGlobalCategory: Bool {
+        switch self {
+        case .derivedData, .homebrewCache, .cargoCache, .npmCache, .pnpmStore, .pythonCache:
+            return true
+        case .xcresult, .swiftBuild, .rustTarget, .nodeModules, .nextBuild,
+             .gitWorktree, .scratchClone, .simulator:
+            return false
+        }
+    }
 
     var displayReason: String {
         switch self {
@@ -34,7 +48,8 @@ enum Category: String, CaseIterable {
         case .scratchClone: return "clean scratch clone past age threshold"
         case .homebrewCache: return "Homebrew download cache"
         case .cargoCache: return "Cargo registry/git cache"
-        case .npmCache: return "npm/pnpm cache"
+        case .npmCache: return "npm cache (~/.npm/_cacache)"
+        case .pnpmStore: return "pnpm store (prune-only via `pnpm store prune`; never wholesale-deleted)"
         case .pythonCache: return "Python package cache (uv/pip)"
         case .simulator: return "unavailable simulator (Phase 1.5)"
         }
@@ -163,10 +178,13 @@ struct Discovery {
         }
     }
 
-    /// Direct-child git repos under scratch dirs.
-    mutating func scanScratch(dirs: [String], enabled: Set<Category>) {
+    /// Direct-child git repos under scratch dirs. A scratch dir outside
+    /// every named root is global scope and needs the global opt-in.
+    mutating func scanScratch(dirs: [String], enabled: Set<Category>, roots: [String], includeGlobal: Bool) {
         guard enabled.contains(.scratchClone) else { return }
         for dir in dirs {
+            let insideRoots = roots.contains { ScourPaths.isInside(child: dir, parent: $0) }
+            if !insideRoots, !includeGlobal { continue }
             guard ScourPaths.isDirectory(dir), !ScourPaths.isSymlink(dir) else { continue }
             do {
                 for name in try FileManager.default.contentsOfDirectory(atPath: dir) {
@@ -183,8 +201,9 @@ struct Discovery {
         }
     }
 
-    /// Secondary worktrees of every repo found under the roots.
-    mutating func scanWorktrees(git: String?, enabled: Set<Category>) {
+    /// Secondary worktrees of every repo found under the roots. Worktrees
+    /// outside every named root are global scope and need the global opt-in.
+    mutating func scanWorktrees(git: String?, enabled: Set<Category>, roots: [String], includeGlobal: Bool) {
         guard enabled.contains(.gitWorktree), let git else { return }
         // Enumerate worktree lists concurrently; git subprocess latency
         // otherwise dominates scans when many repos live under the roots.
@@ -206,6 +225,8 @@ struct Discovery {
             for wt in worktrees.dropFirst() { // first entry is the main worktree
                 let p = ScourPaths.normalize(wt)
                 guard seen.insert(p).inserted else { continue }
+                let insideRoots = roots.contains { ScourPaths.isInside(child: p, parent: $0) }
+                if !insideRoots, !includeGlobal { continue }
                 if ScourPaths.exists(p) { add(path: p, category: .gitWorktree) }
             }
         }

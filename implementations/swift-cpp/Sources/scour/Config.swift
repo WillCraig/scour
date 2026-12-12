@@ -4,8 +4,10 @@ struct ScourConfig {
     var roots: [String] = []
     var protectedPaths: [String] = []
     var scratchDirs: [String] = []
+    var includeGlobalCaches: Bool = false
     var gitWorktreeDays: Int = 14
     var scratchCloneDays: Int = 14
+    var freshBuildDays: Int = 1
     var disabledCategories: [String] = []
 
     static func defaults(home: String) -> ScourConfig {
@@ -13,8 +15,10 @@ struct ScourConfig {
             roots: [home + "/Developer"],
             protectedPaths: [],
             scratchDirs: [home + "/Developer/t3-runs"],
+            includeGlobalCaches: false,
             gitWorktreeDays: 14,
             scratchCloneDays: 14,
+            freshBuildDays: 1,
             disabledCategories: []
         )
     }
@@ -85,10 +89,14 @@ struct ScourConfig {
                 protectedPaths = try parseStringArray(value, path: path).map { ScourPaths.absolutize($0) }
             case ("", "scratch_dirs"):
                 scratchDirs = try parseStringArray(value, path: path).map { ScourPaths.absolutize($0) }
+            case ("", "include_global_caches"):
+                includeGlobalCaches = try parseBool(value, path: path, key: key)
             case ("age", "git_worktree_days"):
                 gitWorktreeDays = try parseInt(value, path: path, key: key)
             case ("age", "scratch_clone_days"):
                 scratchCloneDays = try parseInt(value, path: path, key: key)
+            case ("age", "fresh_build_days"):
+                freshBuildDays = try parseInt(value, path: path, key: key)
             case ("categories", "disabled"):
                 disabledCategories = try parseStringArray(value, path: path)
             default:
@@ -122,6 +130,15 @@ struct ScourConfig {
             throw ConfigError(message: "invalid config \(path): '\(key)' must be a non-negative integer, got '\(value)'")
         }
         return v
+    }
+
+    func parseBool(_ value: String, path: String, key: String) throws -> Bool {
+        switch value {
+        case "true": return true
+        case "false": return false
+        default:
+            throw ConfigError(message: "invalid config \(path): '\(key)' must be true or false, got '\(value)'")
+        }
     }
 
     func parseStringArray(_ value: String, path: String) throws -> [String] {

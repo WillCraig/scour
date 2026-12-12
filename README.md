@@ -49,8 +49,10 @@ scour/
 ## Safety at a glance
 
 - `scour clean` is a **dry run by default**; it only deletes when passed `--apply`.
-- Protected paths from `~/.config/scour/config.toml` are never touched.
-- Nothing with uncommitted or unpushed git work is ever deleted.
+- Scans are **confined to the named roots** (`--root <dir>` or positional, e.g. `scour scan ~/Developer`); known caches/DerivedData and out-of-root worktrees are included only with the explicit `--include-global-caches` opt-in, and `--apply` never deletes outside the named roots without it.
+- Protected paths from `~/.config/scour/config.toml` are never touched (and `doctor` warns loudly when none are configured).
+- Nothing with uncommitted or unpushed git work is ever deleted; unknown-age items (untrustworthy newest mtime) fail closed, and just-built DerivedData/`.build`/`target` output is not safe by default.
+- The pnpm store is **prune-only** (`pnpm store prune`), never wholesale-deleted.
 - Symlinks are never followed when deleting, and mount points / APFS firmlinks are never crossed blindly.
 
 ## License

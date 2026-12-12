@@ -42,7 +42,7 @@ fi
 export HOME="$FIXTURE/home"
 CONFIG="$FIXTURE/config.toml"
 ROOT="$FIXTURE/home/Developer"
-SCAN_CMD="'$BINARY' scan --json --config '$CONFIG' --root '$ROOT' > /dev/null"
+SCAN_CMD="'$BINARY' scan --json --include-global-caches --config '$CONFIG' --root '$ROOT' > /dev/null"
 VERSION_CMD="'$BINARY' --version > /dev/null"
 DU_CMD="du -s '$FIXTURE/home' > /dev/null"
 
@@ -106,6 +106,6 @@ fi
 
 echo ""
 echo "peak RSS (single scan warm-up run):"
-out=$(/usr/bin/time -l "$BINARY" scan --json --config "$CONFIG" --root "$ROOT" 2>&1 >/dev/null || true)
+out=$(/usr/bin/time -l "$BINARY" scan --json --include-global-caches --config "$CONFIG" --root "$ROOT" 2>&1 >/dev/null || true)
 echo "$out" | grep -E "maximum resident|elapsed" || true
 du -sh "$FIXTURE/home" | sed 's/^/fixture home size: /'

@@ -40,6 +40,13 @@ enum ScourPaths {
             }
             parts.append(String(part))
         }
+        // macOS reports /tmp and /var paths with a /private prefix (e.g.
+        // `git worktree list` under a $TMPDIR fixture). /private/tmp and
+        // /private/var are the same directories as /tmp and /var, so drop
+        // the prefix or scope/containment comparisons silently miss.
+        if parts.count > 1, parts[0] == "private", (parts[1] == "tmp" || parts[1] == "var") {
+            parts.removeFirst()
+        }
         return "/" + parts.joined(separator: "/")
     }
 

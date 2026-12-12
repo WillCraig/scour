@@ -25,8 +25,24 @@ GENERATOR = os.path.join(SCRIPT_DIR, "generate-fixtures")
 KNOWN_CATEGORIES = {
     "derived-data", "xcresult", "swift-build", "rust-target", "node-modules",
     "next-build", "git-worktree", "scratch-clone", "homebrew-cache",
-    "cargo-cache", "npm-cache", "python-cache", "simulator",
+    "cargo-cache", "npm-cache", "pnpm-store", "python-cache", "simulator",
 }
+
+# Known global-scope locations (fake-home caches/DerivedData). They sit
+# OUTSIDE the scan root, so a confined scan must never list or delete them;
+# only an explicit --include-global-caches opt-in may.
+GLOBAL_DECOYS = [
+    "Library/Developer/Xcode/DerivedData/AppDerived-aaa",
+    "Library/Developer/Xcode/DerivedData/AppDerived-bbb",
+    "Library/Developer/Xcode/DerivedData/AppDerived-fresh",
+    "Library/Caches/Homebrew",
+    ".cargo/registry/cache",
+    ".cargo/git/checkouts",
+    ".npm/_cacache",
+    "Library/pnpm/store",
+    ".cache/uv",
+    "Library/Caches/pip",
+]
 
 FAILURES = []
 PASSES = [0]
@@ -59,14 +75,16 @@ class Scour:
         self.root = os.path.join(self.home, "Developer")
         self.config = os.path.join(fixture, "config.toml")
 
-    def run(self, *args, expect_json=True):
+    def run(self, *args, expect_json=True, auto_root=True):
         env = {**os.environ, "HOME": self.home}
         cmd = [self.binary, *args]
         if ("--config" not in args and "--config" not in " ".join(args)
                 and not any(a.startswith("--config=") for a in args)
                 and args and args[0] in ("scan", "clean", "doctor")):
             cmd += ["--config", self.config]
-        if args and args[0] in ("scan", "clean") and "--root" not in args:
+        if (auto_root and args and args[0] in ("scan", "clean")
+                and "--root" not in args
+                and not any(a.startswith("--root=") for a in args)):
             cmd += ["--root", self.root]
         r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=600)
         data = None
@@ -103,28 +121,48 @@ def schema_checks(s: Scour, data, command="scan"):
         items = data.get("items", [])
         paths = [i["path"] for i in items]
         check(paths == sorted(paths, key=lambda p: p.encode()), "items sorted by path (byte order)")
-        total = sum(i["bytes"] for i in items)
-        rec = sum(i["bytes"] for i in items if i["safe"])
-        skip = sum(i["bytes"] for i in items if not i["safe"])
+        # Summary aggregates count non-contained items only: a contained
+        # item's bytes are already inside its ancestor's bytes.
+        counted = [i for i in items if "contained_by" not in i]
+        total = sum(i["bytes"] for i in counted)
+        rec = sum(i["bytes"] for i in counted if i["safe"])
+        skip = sum(i["bytes"] for i in counted if not i["safe"])
         summ = data.get("summary", {})
         check(summ.get("item_count") == len(items), "summary.item_count")
-        check(summ.get("total_bytes") == total, "summary.total_bytes == sum(bytes)")
+        check(summ.get("total_bytes") == total, "summary.total_bytes == sum(bytes of non-contained items)")
         check(summ.get("reclaimable_bytes") == rec, "summary.reclaimable_bytes")
         check(summ.get("skipped_bytes") == skip, "summary.skipped_bytes")
         check(rec + skip == total, "reclaimable + skipped == total")
         cats = {}
+        scopes = {}
         for i in items:
             check(i["category"] in KNOWN_CATEGORIES, f"known category {i['category']}")
             check(os.path.isabs(i["path"]), f"absolute path {i['path']}")
             check(isinstance(i["bytes"], int) and i["bytes"] >= 0, "bytes non-negative int")
             check(isinstance(i["file_count"], int) and i["file_count"] >= 0, "file_count")
             check(isinstance(i["safe"], bool), "safe bool")
-            cats.setdefault(i["category"], [0, 0])
-            cats[i["category"]][0] += 1
-            cats[i["category"]][1] += i["bytes"]
+            check(i.get("scope") in ("root", "global"), f"valid scope {i.get('scope')}")
+            check(isinstance(i.get("age_days"), int), "age_days int")
+            if "contained_by" in i:
+                anc = i["contained_by"].replace("/private/", "/", 1) if i["contained_by"].startswith("/private/tmp/") else i["contained_by"]
+                me = i["path"].replace("/private/", "/", 1) if i["path"].startswith("/private/tmp/") else i["path"]
+                check(me == anc or me.startswith(anc + "/"), f"contained_by is an ancestor of {i['path']}")
+            if i.get("prune_only"):
+                check(i["category"] == "pnpm-store" and i["safe"] is False,
+                      f"prune_only implies pnpm-store unsafe: {i['path']}")
+            if "contained_by" not in i:
+                cats.setdefault(i["category"], [0, 0])
+                cats[i["category"]][0] += 1
+                cats[i["category"]][1] += i["bytes"]
+                scopes.setdefault(i["scope"], [0, 0])
+                scopes[i["scope"]][0] += 1
+                scopes[i["scope"]][1] += i["bytes"]
         for cat, (n, b) in cats.items():
             got = summ.get("by_category", {}).get(cat, {})
             check(got.get("item_count") == n and got.get("bytes") == b, f"by_category[{cat}] sums")
+        for scope, (n, b) in scopes.items():
+            got = summ.get("by_scope", {}).get(scope, {})
+            check(got.get("item_count") == n and got.get("bytes") == b, f"by_scope[{scope}] sums")
 
 
 def expect_item(s: Scour, items, suffix, safe, label):
@@ -154,6 +192,30 @@ def phase_scan(s: Scour):
     r, _ = s.run("scan", "--config", badcfg)
     check(r.returncode == 2, "invalid config exits 2", f"rc={r.returncode} err={r.stderr!r}")
 
+    print("== help / positional root (#11 item 7) ==")
+    r, _ = s.run("--help", expect_json=False)
+    check(r.returncode == 0 and "--include-global-caches" in r.stdout, "help documents --include-global-caches", f"rc={r.returncode}")
+    check("scour scan ~/Developer" in r.stdout, "help documents positional root form")
+    # Positional root must behave exactly like --root.
+    r1, d1 = s.run("scan", "--json", s.root, auto_root=False)
+    r2, d2 = s.run("scan", "--json")
+    check(r1.returncode == 0 and d1 is not None, "positional root scan exits 0", f"rc={r1.returncode} err={r1.stderr!r}")
+    if d1 and d2:
+        key = lambda it: (it["path"], it["category"], it["safe"], it["bytes"])
+        check([key(i) for i in d1["items"]] == [key(i) for i in d2["items"]],
+              "positional root items == --root items")
+        check(d1.get("roots") == d2.get("roots"), "positional roots == --root roots", f"{d1.get('roots')} vs {d2.get('roots')}")
+    # A bare path BEFORE the command is still a usage error, and doctor
+    # takes no positional root.
+    r, _ = s.run(s.root, "scan", expect_json=False, auto_root=False)
+    check(r.returncode == 2, "path before command exits 2", f"rc={r.returncode}")
+    r, _ = s.run("doctor", s.root, expect_json=False)
+    check(r.returncode == 2, "doctor positional root exits 2", f"rc={r.returncode}")
+    # Nonexistent positional root: reported in errors, exit 1 (not a crash).
+    r, dnone = s.run("scan", "--json", "/nonexistent-scour-root-xyz", auto_root=False)
+    check(r.returncode == 1 and dnone is not None and len(dnone.get("errors", [])) >= 1,
+          "nonexistent root reported as scan error", f"rc={r.returncode} data={str(dnone)[:200]}")
+
     print("== scan JSON schema ==")
     r, data = s.run("scan", "--json")
     check(r.returncode == 0, "scan exits 0", f"rc={r.returncode} err={r.stderr!r}")
@@ -164,15 +226,14 @@ def phase_scan(s: Scour):
     check(data.get("mode") == "report", "scan mode == report")
     items = data["items"]
 
-    print("== expected safe/unsafe items ==")
+    print("== expected safe/unsafe items (confined default scan) ==")
+    check(data.get("filters", {}).get("include_global_caches") is False,
+          "confined scan filters.include_global_caches is false")
     expect_item(s, items, "Developer/clean-swift/.build", True, "clean pushed swift .build")
     expect_item(s, items, "Developer/rust-app/target", True, "rust target w/ Cargo.toml")
     expect_item(s, items, "Developer/node-app/node_modules", True, "node_modules w/ package.json")
     expect_item(s, items, "Developer/next-app/.next", True, ".next")
     expect_item(s, items, "Developer/results/Task.xcresult", True, "xcresult")
-    expect_item(s, items, "Library/Developer/Xcode/DerivedData/AppDerived-aaa", True, "DerivedData")
-    expect_item(s, items, "Library/Caches/Homebrew", True, "homebrew cache")
-    expect_item(s, items, ".cargo/registry/cache", True, "cargo cache")
     expect_item(s, items, "Developer/t3-runs/scratch-clean-old", True, "scratch clean old")
     expect_item(s, items, "Developer/worktrees/wt-clean", True, "worktree clean old")
 
@@ -188,11 +249,81 @@ def phase_scan(s: Scour):
     expect_item(s, items, "Developer/worktrees/wt-dirty", False, "worktree dirty")
     expect_item(s, items, "Developer/linked-node-app/node_modules", False, "SYMLINK node_modules")
 
+    print("== scope confinement: --root confines discovery (#11 item 1) ==")
+    for it in items:
+        check(it["scope"] == "root" and s.rel(it["path"]).startswith(s.rel(s.root) + "/"),
+              f"confined item inside root scope: {it['path']}")
+    for decoy in GLOBAL_DECOYS:
+        check(s.by_suffix(items, decoy) is None, f"global decoy absent from confined scan: {decoy}")
+
     print("== markerless directories are not reported ==")
     check(s.by_suffix(items, "Developer/rust-no-marker/target") is None, "rust target w/o Cargo.toml absent")
     check(s.by_suffix(items, "Developer/node-no-marker/node_modules") is None, "node_modules w/o package.json absent")
     for it in items:
         check(s.rel(it["path"]) not in (s.rel(s.root), s.rel(s.home), "/"), f"top-level never an item: {it['path']}")
+
+    print("== fresh-build guard (#11 item 5) ==")
+    expect_item(s, items, "Developer/fresh-swift/.build", False, "FRESH swift .build (age 0)")
+    expect_item(s, items, "Developer/fresh-rust/target", False, "FRESH rust target (age 0)")
+    expect_item(s, items, "Developer/swift-age1d/.build", True, "age-1d swift .build passes 1d guard")
+    r, dfresh = s.run("scan", "--json", "--fresh-build-days", "0")
+    check(r.returncode == 0 and dfresh is not None, "scan --fresh-build-days 0 exits 0", f"rc={r.returncode}")
+    if dfresh:
+        expect_item(s, dfresh["items"], "Developer/fresh-swift/.build", True, "fresh swift .build safe with guard 0")
+        expect_item(s, dfresh["items"], "Developer/fresh-rust/target", True, "fresh rust target safe with guard 0")
+
+    print("== unknown age fails closed (#11 item 2) ==")
+    zero = expect_item(s, items, "Developer/results/ZeroMtime.xcresult", False, "zero-mtime xcresult")
+    if zero:
+        check(zero["age_days"] == -1, "zero-mtime age_days is -1 (unknown)", f"got {zero['age_days']}")
+    r, d0 = s.run("scan", "--json", "--older-than", "0")
+    check(r.returncode == 0 and d0 is not None
+          and s.by_suffix(d0["items"], "Developer/results/ZeroMtime.xcresult") is not None
+          and s.by_suffix(d0["items"], "Developer/results/ZeroMtime.xcresult")["safe"] is False,
+          "--older-than 0 keeps unknown-age item listed unsafe")
+    r, d1 = s.run("scan", "--json", "--older-than", "1")
+    check(r.returncode == 0 and d1 is not None
+          and s.by_suffix(d1["items"], "Developer/results/ZeroMtime.xcresult") is None,
+          "--older-than 1 excludes unknown-age item (cannot prove age)")
+
+    print("== nested dedupe (#11 item 6) ==")
+    for inner, ancestor_suffix in [
+        ("Developer/t3-runs/scratch-clean-old/.build", "Developer/t3-runs/scratch-clean-old"),
+        ("Developer/worktrees/wt-clean/.build", "Developer/worktrees/wt-clean"),
+    ]:
+        child = s.by_suffix(items, inner)
+        parent = s.by_suffix(items, ancestor_suffix)
+        check(child is not None, f"nested child present: {inner}")
+        if child and parent:
+            check(s.rel(child.get("contained_by", "")).endswith(s.rel(ancestor_suffix)),
+                  f"child contained_by ancestor: {inner}", f"contained_by={child.get('contained_by')}")
+            check(parent["bytes"] >= child["bytes"],
+                  f"ancestor bytes cover child bytes: {inner}",
+                  f"parent={parent['bytes']} child={child['bytes']}")
+    # schema_checks already proved summary totals exclude contained bytes.
+
+    print("== global opt-in scan (#11 items 1+3) ==")
+    r, dg = s.run("scan", "--json", "--include-global-caches")
+    check(r.returncode == 0 and dg is not None, "opt-in scan exits 0", f"rc={r.returncode} err={r.stderr!r}")
+    if dg:
+        check(dg.get("filters", {}).get("include_global_caches") is True,
+              "opt-in filters.include_global_caches is true")
+        schema_checks(s, dg, "scan")
+        gitems = dg["items"]
+        expect_item(s, gitems, "Library/Developer/Xcode/DerivedData/AppDerived-aaa", True, "opt-in DerivedData old")
+        expect_item(s, gitems, "Library/Developer/Xcode/DerivedData/AppDerived-fresh", False, "opt-in DerivedData FRESH (guard)")
+        expect_item(s, gitems, "Library/Caches/Homebrew", True, "opt-in homebrew cache")
+        expect_item(s, gitems, ".cargo/registry/cache", True, "opt-in cargo cache")
+        expect_item(s, gitems, ".npm/_cacache", True, "opt-in npm cache")
+        dd = s.by_suffix(gitems, "Library/Developer/Xcode/DerivedData/AppDerived-aaa")
+        check(dd is not None and dd["scope"] == "global", "opt-in DerivedData scope is global")
+        pnpm = s.by_suffix(gitems, "Library/pnpm/store")
+        check(pnpm is not None, "pnpm store present under opt-in")
+        if pnpm:
+            check(pnpm["category"] == "pnpm-store", "pnpm store category is pnpm-store", pnpm["category"])
+            check(pnpm["safe"] is False, "pnpm store NEVER safe for wholesale deletion")
+            check(pnpm.get("prune_only") is True, "pnpm store prune_only is true")
+            check("pnpm store prune" in pnpm.get("reason", ""), "pnpm reason prescribes `pnpm store prune`", pnpm.get("reason", ""))
 
     print("== filters ==")
     r, data = s.run("scan", "--json", "--category", "swift-build")
@@ -200,6 +331,20 @@ def phase_scan(s: Scour):
           "--category swift-build filters", f"rc={r.returncode} cats={[i['category'] for i in data['items']] if data else None}")
     r, data = s.run("scan", "--json", "--older-than", "100000")
     check(r.returncode == 0 and data and data["items"] == [], "--older-than huge excludes everything")
+    # A global-only category still needs the global opt-in: asking for the
+    # category alone must not pull out-of-root caches into scope.
+    r, data = s.run("scan", "--json", "--category", "derived-data")
+    check(r.returncode == 0 and data is not None and data["items"] == [],
+          "--category derived-data alone stays confined (no opt-in)", f"rc={r.returncode}")
+    r, data = s.run("scan", "--json", "--category", "derived-data", "--include-global-caches")
+    check(r.returncode == 0 and data is not None
+          and all(i["category"] == "derived-data" for i in data["items"])
+          and any(i["path"].endswith("AppDerived-aaa") for i in data["items"]),
+          "--category derived-data + opt-in finds DerivedData", f"rc={r.returncode}")
+    r, data = s.run("scan", "--json", "--category", "pnpm-store", "--include-global-caches")
+    check(r.returncode == 0 and data is not None and len(data["items"]) == 1
+          and data["items"][0]["category"] == "pnpm-store" and data["items"][0]["safe"] is False,
+          "--category pnpm-store finds prune-only store", f"rc={r.returncode}")
 
     print("== doctor ==")
     r, data = s.run("doctor", "--json")
@@ -209,6 +354,26 @@ def phase_scan(s: Scour):
         names = {c["name"] for c in data.get("checks", [])}
         check({"config", "git", "full-disk-access", "disk-free"} <= names, "doctor checks present", str(names))
         check(all(c["status"] in ("ok", "warn", "fail") for c in data.get("checks", [])), "doctor statuses valid")
+        by_name = {c["name"]: c for c in data.get("checks", [])}
+        check(by_name.get("config", {}).get("status") == "ok",
+              "doctor config ok when protected paths configured", str(by_name.get("config")))
+        check("shallow" in by_name.get("full-disk-access", {}).get("detail", ""),
+              "doctor FDA detail caveats shallow check", by_name.get("full-disk-access", {}).get("detail", ""))
+        check(by_name.get("simulator", {}).get("status") == "warn",
+              "doctor warns simulator discovery unimplemented (v1.1)", str(by_name.get("simulator")))
+    print("== doctor honesty: empty protected list warns (#11 item 4) ==")
+    unprotected = os.path.join(s.fixture, "unprotected.toml")
+    with open(unprotected, "w") as fh:
+        fh.write('roots = ["~/Developer"]\n')
+    r, data = s.run("doctor", "--json", "--config", unprotected)
+    cfg = {c["name"]: c for c in (data or {}).get("checks", [])}.get("config", {})
+    check(cfg.get("status") == "warn", "empty protected list => doctor config WARNING", str(cfg))
+    check("WARNING" in cfg.get("detail", ""), "empty-protected warning is explicit", cfg.get("detail", ""))
+    missing = os.path.join(s.fixture, "does-not-exist.toml")
+    r, data = s.run("doctor", "--json", "--config", missing)
+    cfg = {c["name"]: c for c in (data or {}).get("checks", [])}.get("config", {})
+    check(cfg.get("status") == "warn" and "WARNING" in cfg.get("detail", ""),
+          "missing config (defaults, nothing protected) => WARNING", str(cfg))
 
     print("== DRY RUN deletes nothing (hard invariant 1) ==")
     sentinel = s.p("Developer/measure/SENTINEL.txt")
@@ -231,10 +396,14 @@ def phase_scan(s: Scour):
 
 
 
+def counted_deleted_sum(items):
+    return sum(i["bytes"] for i in items if i.get("deleted") and "contained_by" not in i)
+
+
 def phase_apply(s: Scour):
-    print("== APPLY deletes only safe items (hard invariants 1-4) ==")
+    print("== APPLY (confined) deletes only safe root items; global decoys survive (#11 item 1) ==")
     r, data = s.run("clean", "--json", "--apply")
-    check(r.returncode == 0, "clean --apply exits 0", f"rc={r.returncode} err={r.stderr!r} errors={data.get('errors') if data else None}")
+    check(r.returncode == 0, "confined clean --apply exits 0", f"rc={r.returncode} err={r.stderr!r} errors={data.get('errors') if data else None}")
     if not data:
         return
     check(data.get("mode") == "apply", "apply mode == apply")
@@ -244,14 +413,16 @@ def phase_apply(s: Scour):
         "Developer/clean-swift/.build", "Developer/rust-app/target",
         "Developer/node-app/node_modules", "Developer/next-app/.next",
         "Developer/results/Task.xcresult",
-        "Library/Developer/Xcode/DerivedData/AppDerived-aaa",
-        "Library/Caches/Homebrew", ".cargo/registry/cache",
+        "Developer/swift-age1d/.build",
         "Developer/t3-runs/scratch-clean-old", "Developer/worktrees/wt-clean",
+        # Contained children go with their deleted ancestors.
+        "Developer/t3-runs/scratch-clean-old/.build",
+        "Developer/worktrees/wt-clean/.build",
     ]
     for suffix in gone:
         it = s.by_suffix(data["items"], suffix)
         check(it is not None and it.get("deleted") is True, f"deleted flag for {suffix}", str(it))
-        check(not os.path.lexists(s.p(suffix)), f"gone after apply: {suffix}")
+        check(not os.path.lexists(s.p(suffix)), f"gone after confined apply: {suffix}")
 
     survived = [
         "Developer/measure/.build", "Developer/measure/SENTINEL.txt",
@@ -259,6 +430,8 @@ def phase_apply(s: Scour):
         "Developer/dirty-swift/.build", "Developer/repos-unpushed/.build",
         "Developer/repos-stash/.build", "Developer/repos-noremote/.build",
         "Developer/repos-untracked/.build",
+        "Developer/fresh-swift/.build", "Developer/fresh-rust/target",
+        "Developer/results/ZeroMtime.xcresult",
         "Developer/t3-runs/scratch-dirty-old", "Developer/t3-runs/scratch-clean-recent",
         "Developer/t3-runs/scratch-unpushed-old",
         "Developer/worktrees/wt-dirty",
@@ -269,10 +442,15 @@ def phase_apply(s: Scour):
     ]
     for suffix in survived:
         # git worktree paths may be reported under /private/tmp; lexists via s.p is fine
-        check(os.path.lexists(s.p(suffix)), f"SURVIVED apply: {suffix}")
+        check(os.path.lexists(s.p(suffix)), f"SURVIVED confined apply: {suffix}")
         it = s.by_suffix(data["items"], suffix)
         if it is not None and "SENTINEL" not in suffix and it["category"] != "derived-data":
             check(it.get("deleted") is False, f"not-deleted flag for {suffix}", str(it.get("deleted")))
+
+    # Out-of-root decoys: untouched by confined --apply (not even listed).
+    for decoy in GLOBAL_DECOYS:
+        check(os.path.lexists(s.p(decoy)), f"DECOY SURVIVED confined apply: {decoy}")
+        check(s.by_suffix(data["items"], decoy) is None, f"decoy absent from confined apply output: {decoy}")
 
     # Symlink target content intact (never followed for deletion).
     with open(s.p("Developer/measure/SENTINEL.txt")) as fh:
@@ -288,8 +466,50 @@ def phase_apply(s: Scour):
     check("wt-dirty" in r.stdout, "wt-dirty still registered", r.stdout)
 
     freed = data.get("summary", {}).get("freed_bytes", 0)
-    deleted_sum = sum(i["bytes"] for i in data["items"] if i.get("deleted"))
-    check(freed == deleted_sum and freed > 0, "freed_bytes == sum(deleted bytes) > 0", f"freed={freed} sum={deleted_sum}")
+    deleted_sum = counted_deleted_sum(data["items"])
+    check(freed == deleted_sum and freed > 0, "confined freed_bytes == sum(counted deleted bytes) > 0",
+          f"freed={freed} sum={deleted_sum}")
+
+    print("== APPLY (global opt-in) deletes global safe items; pnpm store survives prune-only (#11 items 1+3) ==")
+    r, data = s.run("clean", "--json", "--apply", "--include-global-caches")
+    check(r.returncode == 0, "opt-in clean --apply exits 0", f"rc={r.returncode} err={r.stderr!r} errors={data.get('errors') if data else None}")
+    if not data:
+        return
+    schema_checks(s, data, "clean")
+    gone_global = [
+        "Library/Developer/Xcode/DerivedData/AppDerived-aaa",
+        "Library/Developer/Xcode/DerivedData/AppDerived-bbb",
+        "Library/Caches/Homebrew", ".cargo/registry/cache", ".cargo/git/checkouts",
+        ".npm/_cacache", ".cache/uv", "Library/Caches/pip",
+    ]
+    for suffix in gone_global:
+        it = s.by_suffix(data["items"], suffix)
+        check(it is not None and it.get("deleted") is True, f"opt-in deleted flag for {suffix}", str(it))
+        check(not os.path.lexists(s.p(suffix)), f"gone after opt-in apply: {suffix}")
+    # Fresh DerivedData stays unsafe even under opt-in (fresh-build guard).
+    fresh_dd = s.by_suffix(data["items"], "Library/Developer/Xcode/DerivedData/AppDerived-fresh")
+    check(fresh_dd is not None and fresh_dd.get("deleted") is False,
+          "fresh DerivedData survives opt-in apply", str(fresh_dd))
+    check(os.path.lexists(s.p("Library/Developer/Xcode/DerivedData/AppDerived-fresh")),
+          "fresh DerivedData still on disk after opt-in apply")
+    # The pnpm store is prune-only: listed, never wholesale-deleted.
+    pnpm = s.by_suffix(data["items"], "Library/pnpm/store")
+    check(pnpm is not None and pnpm["category"] == "pnpm-store" and pnpm["safe"] is False
+          and pnpm.get("deleted") is False,
+          "pnpm store prune-only survives opt-in apply", str(pnpm))
+    check(os.path.lexists(s.p("Library/pnpm/store")), "pnpm store still on disk after opt-in apply")
+    check(os.path.lexists(s.p("Library/pnpm/store/s000/f000.dat")),
+          "pnpm store contents intact after opt-in apply (no wholesale rm)")
+    # Root-scope unsafe items still survive the opt-in apply.
+    check(os.path.lexists(s.p("Developer/measure/SENTINEL.txt")), "protected sentinel survives opt-in apply")
+
+    freed = data.get("summary", {}).get("freed_bytes", 0)
+    deleted_sum = counted_deleted_sum(data["items"])
+    # Cache fixtures are sparse (0 allocated blocks), so freed_bytes can
+    # legitimately be 0 here; equality + a nonzero deleted count is the proof.
+    n_deleted = sum(1 for i in data["items"] if i.get("deleted") and "contained_by" not in i)
+    check(freed == deleted_sum and n_deleted > 0, "opt-in freed_bytes == sum(counted deleted bytes), deletions > 0",
+          f"freed={freed} sum={deleted_sum} n={n_deleted}")
 
 
 def main():

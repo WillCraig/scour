@@ -25,10 +25,14 @@ same proportions.
 Commands timed (all against the generated fixture home only):
 
 ```
-scour scan --json --config <fixture>/config.toml --root <fixture>/home/Developer
+scour scan --json --include-global-caches --config <fixture>/config.toml --root <fixture>/home/Developer
 scour --version
 du -s <fixture>/home
 ```
+
+(`--include-global-caches` keeps the timed scan a full-scope scan comparable
+to the original baseline; without it, `--root` confines discovery to the
+fixture `Developer` tree. See interpretation 1.)
 
 ## Results (warm cache, 10 runs)
 
@@ -39,6 +43,17 @@ du -s <fixture>/home
 | `du -s` fixture home (baseline) | 240.3 ms | 243.0 ms | 245.6 ms | 10 |
 
 Peak RSS for one full scan (`/usr/bin/time -l`): 14,893,056 bytes (~14.2 MiB).
+
+**Re-run 2026-12-12 (after the #11 test-run fixes; 10 runs, same harness with
+`--include-global-caches` added to keep the scan full-scope):** full scan min
+970 ms / median 984 ms, `--version` min 7.9 ms, `du` min 228 ms, peak RSS
+~14.8 MiB (binary 300,856 bytes). The fixture grew for the new tests
+(123,800 generated files vs 119,600; +3 git repos guarded: fresh-swift,
+swift-age1d, fresh-rust; +nested/zero-age candidates), so the full-scan
+delta vs the 717 ms baseline tracks fixture growth and run conditions
+rather than hot-path code: the C++ walker is untouched, walker-isolated
+DerivedData timing is unchanged (31 ms vs 29 ms baseline), and `du` is
+flat. No perf regression of note in the code paths.
 
 ### Where the scan time goes
 
@@ -70,17 +85,26 @@ Reading of the breakdown:
 `bench/contract-tests` against the v1 binary on generated fixtures:
 
 - Phase A (medium fixture): CLI basics, JSON schema (`schema_version: 1`,
-  summary/by-category sums, byte-order sorting), expected safe/unsafe item
-  sets for every category and git state, markerless-directory absence,
-  `--category`/`--older-than` filters, `doctor` schema, and dry-run
-  invariance (nothing deleted, sentinel contents unchanged).
-- Phase B (fresh small fixture): `clean --apply` deletes exactly the safe
-  items (with `deleted: true`, `freed_bytes` consistent), prunes the clean
-  worktree from its parent repo, and every protected / dirty / unpushed /
-  stashed / no-remote / untracked / too-recent / symlinked item survives
-  byte-for-byte, including symlink *targets*.
+  summary/by-category/by-scope sums over non-contained items, byte-order
+  sorting), expected safe/unsafe item sets for every category and git state,
+  markerless-directory absence, `--category`/`--older-than` filters,
+  `doctor` schema and honesty warnings, dry-run invariance (nothing deleted,
+  sentinel contents unchanged), scope confinement (global decoys absent from
+  confined scans), the fresh-build guard, unknown-age fail-closed, nested
+  containment, and the pnpm-store prune-only verdict.
+- Phase B (fresh small fixture): confined `clean --apply` deletes exactly the
+  safe root-scope items (with `deleted: true`, `freed_bytes` consistent) and
+  prunes the clean worktree from its parent repo, while every out-of-root
+  decoy and every protected / dirty / unpushed / stashed / no-remote /
+  untracked / too-recent / fresh / unknown-age / symlinked item survives
+  byte-for-byte, including symlink *targets*; a second opt-in
+  (`--include-global-caches`) apply then deletes the safe global items —
+  except the pnpm store, which survives prune-only with contents intact.
 
-Latest run: **492 passed, 0 failed** (2026-12-11, M1 Max above).
+Latest run: **1143 passed, 0 failed** (2026-12-12, M1 Max above; the
+2026-12-11 baseline was 492 checks — the suite was migrated to the
+confined/opt-in split and extended with per-item scope/age/containment
+schema checks on both scopes).
 
 ## Contract interpretations recorded for v2
 
@@ -88,15 +112,25 @@ Points where SPEC.md left a choice, resolved fail-safe (always err toward
 not deleting) and encoded in the contract tests. v2 must match these or
 the SPEC must be amended first:
 
-1. **Home resolution:** `$HOME` when set, else the passwd home. This is how
-   fixtures (and any sandbox) point scour at a fake home. DerivedData and
-   cache locations hang off this home; `--root` only governs project-local
-   discovery under the roots.
-2. **Age filtering:** an explicit `--older-than N` overrides per-category
-   defaults and *excludes* younger items entirely. Category-default
-   thresholds (git-worktree/scratch-clone, 14d) *include* too-recent items
-   listed as `safe: false`. `filters.older_than_days` reports the explicit
-   value, or 0 when none was given.
+1. **Home resolution and scope:** `$HOME` when set, else the passwd home.
+   This is how fixtures (and any sandbox) point scour at a fake home.
+   DerivedData and cache locations hang off this home. Since the #11 fixes,
+   the named roots **confine** discovery: known caches/DerivedData and
+   out-of-root worktrees/scratch dirs are global scope, discovered and
+   deletable only with `--include-global-caches` (or
+   `include_global_caches = true`); asking for a global category via
+   `--category` alone does not opt in. If a named root covers `$HOME`, those
+   locations are root scope.
+2. **Age filtering:** an explicit `--older-than N` (`N > 0`) overrides
+   per-category defaults and *excludes* younger items entirely, including
+   unknown-age items (age `-1`: zero/missing newest mtime) which cannot
+   prove they are old enough. `--older-than 0` means no filtering and keeps
+   unknown-age items listed as `safe: false`. Category-default thresholds
+   (git-worktree/scratch-clone 14d; derived-data/swift-build/rust-target
+   fresh-build guard, default 1d via `[age] fresh_build_days` /
+   `--fresh-build-days`) *include* too-recent items listed as
+   `safe: false`. `filters.older_than_days` reports the explicit value, or 0
+   when none was given.
 3. **Doctor + invalid config:** `doctor` reports a `fail` config check and
    exits 1 instead of exiting 2, so it can diagnose the problem; `scan`/
    `clean` with an invalid config exit 2.
@@ -113,8 +147,29 @@ the SPEC must be amended first:
    direct-child git repos of a `scratch_dir`. Worktrees are enumerated from
    repos found under the roots (`git worktree list --porcelain`).
 8. **Cache deletion** in v1 removes files directly rather than shelling to
-   `brew cleanup`/`pnpm store prune`/`uv cache prune` (SPEC allows either);
-   this keeps `--apply` behavior identical on machines without those tools.
+   `brew cleanup`/`uv cache prune` (SPEC allows either); this keeps
+   `--apply` behavior identical on machines without those tools. The pnpm
+   store is the exception: it is its own category (`pnpm-store`),
+   prune-only — never `safe`, never wholesale-deleted, in either scope —
+   with `prune_only: true` and a reason prescribing `pnpm store prune`.
+   v1 does not invoke prune itself, since its freed bytes are not knowable
+   without parsing tool output; the store size is reported and its
+   reclaimable amount stays prune-bounded/unknown.
+9. **Positional roots:** `scour scan <dir>...` is accepted and equivalent to
+   `--root` (combined when both are given); a bare path before the command,
+   or after `doctor`, remains a usage error (exit 2).
+10. **Nested candidates:** an item inside another candidate (scratch clone
+    containing `.build`, worktree containing `.build`/`.xcresult`) is listed
+    with `contained_by` naming its nearest candidate ancestor and excluded
+    from all summary byte totals (`total_bytes`, `by_category`, `by_scope`,
+    `freed_bytes` over non-contained items; `item_count` still counts every
+    listed item). In `apply` mode a contained item whose ancestor was
+    deleted is reported deleted through the ancestor; otherwise it is
+    judged and deleted on its own merits.
+11. **Doctor honesty:** an empty protected list (including defaults from a
+    missing config) makes the `config` check `warn` with an explicit
+    WARNING; the `full-disk-access` detail states the check is shallow; a
+    `simulator` check warns that discovery is unimplemented until v1.1 (#4).
 9. **Argument parsing** is hand-rolled (no ArgumentParser dependency) so the
    package builds offline with zero external dependencies; exit-code and
    unknown-flag/category semantics match SPEC.

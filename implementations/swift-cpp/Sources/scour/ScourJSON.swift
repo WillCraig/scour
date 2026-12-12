@@ -28,14 +28,18 @@ enum JSONOut {
 
     static func scanJSON(
         command: String, mode: String, roots: [String], categories: [Category],
-        olderThanDays: Int, items: [Item], errors: [ScourErrorEntry]
+        olderThanDays: Int, includeGlobalCaches: Bool, items: [Item], errors: [ScourErrorEntry]
     ) -> String {
+        // Summary aggregates count only non-contained items: a contained
+        // item's bytes are already included in its ancestor's bytes, so
+        // counting both would double-count total_bytes (SPEC dedupe rule).
         var total: UInt64 = 0
         var reclaimable: UInt64 = 0
         var skipped: UInt64 = 0
         var freed: UInt64 = 0
         var byCat: [String: (count: Int, bytes: UInt64)] = [:]
-        for item in items {
+        var byScope: [String: (count: Int, bytes: UInt64)] = [:]
+        for item in items where item.containedBy == nil {
             total += item.bytes
             if item.safe { reclaimable += item.bytes } else { skipped += item.bytes }
             if item.deleted == true { freed += item.bytes }
@@ -43,6 +47,10 @@ enum JSONOut {
             entry.count += 1
             entry.bytes += item.bytes
             byCat[item.category.rawValue] = entry
+            var scopeEntry = byScope[item.scope] ?? (0, 0)
+            scopeEntry.count += 1
+            scopeEntry.bytes += item.bytes
+            byScope[item.scope] = scopeEntry
         }
         var lines: [String] = []
         lines.append("{")
@@ -52,7 +60,7 @@ enum JSONOut {
         lines.append("  \"mode\": \(escape(mode)),")
         lines.append("  \"generated_at\": \(escape(nowRFC3339())),")
         lines.append("  \"roots\": [\(roots.map(escape).joined(separator: ", "))],")
-        lines.append("  \"filters\": { \"categories\": [\(categories.map { escape($0.rawValue) }.joined(separator: ", "))], \"older_than_days\": \(olderThanDays) },")
+        lines.append("  \"filters\": { \"categories\": [\(categories.map { escape($0.rawValue) }.joined(separator: ", "))], \"older_than_days\": \(olderThanDays), \"include_global_caches\": \(includeGlobalCaches) },")
         lines.append("  \"summary\": {")
         lines.append("    \"item_count\": \(items.count),")
         lines.append("    \"total_bytes\": \(total),")
@@ -63,11 +71,18 @@ enum JSONOut {
             let e = byCat[key]!
             return "\(escape(key)): { \"item_count\": \(e.count), \"bytes\": \(e.bytes) }"
         }
-        lines.append("    \"by_category\": { \(byCatParts.joined(separator: ", ")) }")
+        lines.append("    \"by_category\": { \(byCatParts.joined(separator: ", ")) },")
+        let byScopeParts = byScope.keys.sorted().map { key -> String in
+            let e = byScope[key]!
+            return "\(escape(key)): { \"item_count\": \(e.count), \"bytes\": \(e.bytes) }"
+        }
+        lines.append("    \"by_scope\": { \(byScopeParts.joined(separator: ", ")) }")
         lines.append("  },")
         lines.append("  \"items\": [")
         for (idx, item) in items.enumerated() {
-            var s = "    { \"path\": \(escape(item.path)), \"category\": \(escape(item.category.rawValue)), \"bytes\": \(item.bytes), \"file_count\": \(item.fileCount), \"age_days\": \(item.ageDays), \"safe\": \(item.safe), \"reason\": \(escape(item.reason))"
+            var s = "    { \"path\": \(escape(item.path)), \"category\": \(escape(item.category.rawValue)), \"bytes\": \(item.bytes), \"file_count\": \(item.fileCount), \"age_days\": \(item.ageDays), \"safe\": \(item.safe), \"reason\": \(escape(item.reason)), \"scope\": \(escape(item.scope))"
+            if let containedBy = item.containedBy { s += ", \"contained_by\": \(escape(containedBy))" }
+            if item.pruneOnly { s += ", \"prune_only\": true" }
             if let deleted = item.deleted { s += ", \"deleted\": \(deleted)" }
             s += " }"
             if idx < items.count - 1 { s += "," }

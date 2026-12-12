@@ -7,8 +7,8 @@ let helpText = """
 scour — fast, safe cleanup of macOS developer disk junk
 
 USAGE:
-  scour scan [--json] [--category <list>] [--older-than <days>] [--root <dir>]... [--config <path>]
-  scour clean [--json] [--apply] [--category <list>] [--older-than <days>] [--root <dir>]... [--config <path>]
+    scour scan [--json] [--category <list>] [--older-than <days>] [--root <dir>]... [<root>...] [--include-global-caches] [--config <path>]
+  scour clean [--json] [--apply] [--category <list>] [--older-than <days>] [--root <dir>]... [<root>...] [--include-global-caches] [--config <path>]
   scour doctor [--json] [--config <path>]
 
 COMMANDS:
@@ -17,23 +17,33 @@ COMMANDS:
   doctor   Check config, git, Full Disk Access, disk space, and known locations.
 
 FLAGS:
-  --json              Emit schema_version 1 JSON on stdout.
-  --category <list>   Comma-separated category ids (default: all enabled).
-  --older-than <days> Only consider items whose newest file is at least <days> old (0 = no filter).
-  --root <dir>        Root to scan for project-local artifacts (repeatable; default from config).
-  --apply             clean only: actually delete. Without it, clean is a dry run.
-  --config <path>     Config file (default ~/.config/scour/config.toml).
-  --version           Print version.
-  --help              Print this help.
+  --json                  Emit schema_version 1 JSON on stdout.
+  --category <list>       Comma-separated category ids (default: all enabled).
+  --older-than <days>     Only consider items whose newest file is at least <days> old (0 = no filter).
+  --root <dir>            Root to scan for project-local artifacts (repeatable; default from config).
+  <root>                  Positional root(s), equivalent to --root (e.g. `scour scan ~/Developer`).
+  --include-global-caches Also scan known cache/DerivedData locations and worktrees
+                          outside the named roots (global scope). Without it, --root
+                          confines the scan and --apply never deletes outside the roots.
+                          The pnpm store stays prune-only either way (`pnpm store prune`).
+  --fresh-build-days <n>  DerivedData/target/.build younger than <n> days are not safe
+                          by default (default from config, else 1).
+  --apply                 clean only: actually delete. Without it, clean is a dry run.
+  --config <path>         Config file (default ~/.config/scour/config.toml).
+  --version               Print version.
+  --help                  Print this help.
 
-SAFETY: dry-run by default; protected paths, dirty/unpushed git state, and
-symlinks are never deleted. See docs/SPEC.md.
+SAFETY: dry-run by default; discovery is confined to the named roots unless
+--include-global-caches is given; protected paths, dirty/unpushed git state,
+symlinks, and unknown-age items are never deleted. See docs/SPEC.md.
 """
 
 struct Options {
     var command: String = ""
     var json = false
     var apply = false
+    var includeGlobalCaches = false
+    var freshBuildDays: Int? = nil
     var categoriesArg: [String] = []
     var hasCategoryArg = false
     var olderThan: Int? = nil
@@ -67,6 +77,14 @@ func parseArgs(_ args: [String]) -> Options {
             opts.json = true
         case "--apply":
             opts.apply = true
+        case "--include-global-caches":
+            opts.includeGlobalCaches = true
+        case "--fresh-build-days":
+            i += 1
+            guard i < args.count, let v = Int(args[i]), v >= 0 else {
+                failUsage("--fresh-build-days requires a non-negative integer")
+            }
+            opts.freshBuildDays = v
         case "--category":
             i += 1
             guard i < args.count else { failUsage("--category requires a value") }
@@ -95,10 +113,16 @@ func parseArgs(_ args: [String]) -> Options {
                 opts.olderThan = v
             } else if arg.hasPrefix("--root=") {
                 opts.rootsArg.append(String(arg.dropFirst("--root=".count)))
+            } else if arg.hasPrefix("--fresh-build-days=") {
+                guard let v = Int(arg.dropFirst("--fresh-build-days=".count)), v >= 0 else { failUsage("--fresh-build-days requires a non-negative integer") }
+                opts.freshBuildDays = v
             } else if arg.hasPrefix("--config=") {
                 opts.configPath = String(arg.dropFirst("--config=".count))
             } else if arg.hasPrefix("-") {
                 failUsage("unknown flag '\(arg)'")
+            } else if sawCommand, opts.command == "scan" || opts.command == "clean" {
+                // Positional root(s): `scour scan ~/Developer` == `--root ~/Developer`.
+                opts.rootsArg.append(arg)
             } else {
                 failUsage("unknown command '\(arg)'")
             }
@@ -112,6 +136,9 @@ func parseArgs(_ args: [String]) -> Options {
     if opts.apply && opts.command != "clean" {
         failUsage("--apply is only valid for clean")
     }
+    if opts.command == "doctor", opts.includeGlobalCaches || opts.freshBuildDays != nil {
+        failUsage("--include-global-caches/--fresh-build-days are only valid for scan/clean")
+    }
     // Validate categories against the known set (including Phase 1.5 simulator).
     for raw in opts.categoriesArg {
         if Category(rawValue: raw) == nil {
@@ -121,13 +148,19 @@ func parseArgs(_ args: [String]) -> Options {
     return opts
 }
 
-func ageThreshold(for category: Category, explicit: Int?, config: ScourConfig) -> Int {
+func ageThreshold(for category: Category, explicit: Int?, config: ScourConfig, freshBuildDays: Int) -> Int {
     if let explicit { return explicit }
     switch category {
     case .gitWorktree: return config.gitWorktreeDays
     case .scratchClone: return config.scratchCloneDays
-    case .derivedData, .xcresult, .swiftBuild, .rustTarget, .nodeModules, .nextBuild,
-         .homebrewCache, .cargoCache, .npmCache, .pythonCache, .simulator:
+    // Fresh-build guard (#11): artifacts built today (e.g. an actively
+    // building Xcode project) are not safe by default. Configurable via
+    // [age] fresh_build_days / --fresh-build-days; explicit --older-than
+    // overrides this like every other default.
+    case .derivedData, .swiftBuild, .rustTarget:
+        return freshBuildDays
+    case .xcresult, .nodeModules, .nextBuild,
+         .homebrewCache, .cargoCache, .npmCache, .pnpmStore, .pythonCache, .simulator:
         return 0
     }
 }
@@ -138,6 +171,7 @@ func byteOrderLess(_ a: String, _ b: String) -> Bool {
 
 func collectItems(
     opts: Options, config: ScourConfig, roots: [String], enabled: [Category],
+    includeGlobal: Bool, freshBuildDays: Int,
     git: String?, errors: inout [ScourErrorEntry]
 ) -> [Item] {
     let home = ScourPaths.home()
@@ -146,22 +180,30 @@ func collectItems(
     for root in roots {
         discovery.scanRoot(root, enabled: enabledSet)
     }
-    // Known locations (DerivedData + caches hang off HOME, not the roots).
-    discovery.scanKnownChildren(base: home + "/Library/Developer/Xcode/DerivedData", category: .derivedData, enabled: enabledSet)
-    discovery.scanKnownItem(path: home + "/Library/Caches/Homebrew", category: .homebrewCache, enabled: enabledSet)
-    discovery.scanKnownItem(path: home + "/.cargo/registry/cache", category: .cargoCache, enabled: enabledSet)
-    discovery.scanKnownItem(path: home + "/.cargo/git/checkouts", category: .cargoCache, enabled: enabledSet)
-    discovery.scanKnownItem(path: home + "/.npm/_cacache", category: .npmCache, enabled: enabledSet)
-    discovery.scanKnownItem(path: home + "/Library/pnpm/store", category: .npmCache, enabled: enabledSet)
-    discovery.scanKnownItem(path: home + "/.cache/uv", category: .pythonCache, enabled: enabledSet)
-    discovery.scanKnownItem(path: home + "/Library/Caches/pip", category: .pythonCache, enabled: enabledSet)
-    discovery.scanScratch(dirs: config.scratchDirs, enabled: enabledSet)
-    discovery.scanWorktrees(git: git, enabled: enabledSet)
+    // Known locations (DerivedData + caches hang off HOME, not the roots)
+    // are global scope: discovered only with the explicit opt-in, so that
+    // --root confines the scan (#11). A named root covering $HOME makes
+    // them root scope instead; discovery then happens via the opt-in-free
+    // path below because includeGlobal is implied by coverage.
+    let rootCoversHome = roots.contains { ScourPaths.isInside(child: home, parent: $0) }
+    let globalDiscovery = includeGlobal || rootCoversHome
+    if globalDiscovery {
+        discovery.scanKnownChildren(base: home + "/Library/Developer/Xcode/DerivedData", category: .derivedData, enabled: enabledSet)
+        discovery.scanKnownItem(path: home + "/Library/Caches/Homebrew", category: .homebrewCache, enabled: enabledSet)
+        discovery.scanKnownItem(path: home + "/.cargo/registry/cache", category: .cargoCache, enabled: enabledSet)
+        discovery.scanKnownItem(path: home + "/.cargo/git/checkouts", category: .cargoCache, enabled: enabledSet)
+        discovery.scanKnownItem(path: home + "/.npm/_cacache", category: .npmCache, enabled: enabledSet)
+        discovery.scanKnownItem(path: home + "/Library/pnpm/store", category: .pnpmStore, enabled: enabledSet)
+        discovery.scanKnownItem(path: home + "/.cache/uv", category: .pythonCache, enabled: enabledSet)
+        discovery.scanKnownItem(path: home + "/Library/Caches/pip", category: .pythonCache, enabled: enabledSet)
+    }
+    discovery.scanScratch(dirs: config.scratchDirs, enabled: enabledSet, roots: roots, includeGlobal: globalDiscovery)
+    discovery.scanWorktrees(git: git, enabled: enabledSet, roots: roots, includeGlobal: globalDiscovery)
     errors.append(contentsOf: discovery.errors)
 
     let evaluator = SafetyEvaluator(
         home: home, roots: roots, protectedPaths: config.protectedPaths,
-        scratchDirs: config.scratchDirs, git: git
+        scratchDirs: config.scratchDirs, includeGlobal: globalDiscovery, git: git
     )
     let candidateRepos = discovery.candidates.compactMap {
         GitGuard.enclosingRepo(for: $0.path, home: home)
@@ -186,35 +228,69 @@ func collectItems(
                 errors.append(ScourErrorEntry(path: e, message: "unreadable during walk"))
             }
         }
-        let ageDays = max(0, Int((now - stats.newestMtime) / 86400))
-        // An explicit --older-than filters items out entirely; category
-        // defaults (git/scratch) keep too-recent items listed as unsafe.
-        if let explicit = opts.olderThan, ageDays < explicit {
+        // Zero/missing newest mtime => age unknown (-1), fail-closed. It
+        // must never be reported as a huge age that passes age gates.
+        let ageDays = stats.newestMtime <= 0
+            ? -1
+            : max(0, Int((now - stats.newestMtime) / 86400))
+        // An explicit --older-than N (N > 0) filters items out entirely,
+        // including unknown-age items (they cannot prove they are old
+        // enough). --older-than 0 means no filter: unknown-age items stay
+        // listed, marked unsafe. Category defaults (git/scratch/fresh)
+        // keep too-recent items listed as unsafe.
+        if let explicit = opts.olderThan, explicit > 0, ageDays < 0 || ageDays < explicit {
             continue
         }
-        let threshold = ageThreshold(for: cand.category, explicit: opts.olderThan, config: config)
+        let threshold = ageThreshold(for: cand.category, explicit: opts.olderThan, config: config, freshBuildDays: freshBuildDays)
         let (safe, reason) = evaluator.evaluate(
             path: cand.path, category: cand.category, ageDays: ageDays,
             ageThreshold: threshold, recheck: false
         )
-        items.append(Item(
+        let insideRoots = roots.contains { ScourPaths.isInside(child: cand.path, parent: $0) }
+        var item = Item(
             path: cand.path, category: cand.category, bytes: stats.bytes,
             fileCount: stats.fileCount, ageDays: ageDays, safe: safe, reason: reason,
             deleted: nil, isSymlink: cand.isSymlink
-        ))
+        )
+        item.scope = insideRoots ? "root" : "global"
+        item.pruneOnly = cand.category == .pnpmStore
+        items.append(item)
     }
     items.sort { byteOrderLess($0.path, $1.path) }
+    markContained(&items)
     return items
 }
 
-func deleteItem(_ item: Item, config: ScourConfig, roots: [String], git: String?, errors: inout [ScourErrorEntry]) -> Bool {
+/// Mark each item that lives inside another candidate (e.g. a scratch
+/// clone's `.build`, a worktree's `.xcresult`) as contained in its nearest
+/// candidate ancestor. Contained items keep their own verdict for display
+/// but are excluded from summary byte totals (no double-counting).
+func markContained(_ items: inout [Item]) {
+    for i in items.indices {
+        var nearest: String? = nil
+        for j in items.indices where j != i {
+            let ancestor = items[j].path
+            if ScourPaths.isInside(child: items[i].path, parent: ancestor), ancestor != items[i].path {
+                if nearest == nil || ancestor.count > nearest!.count {
+                    nearest = ancestor
+                }
+            }
+        }
+        items[i].containedBy = nearest
+    }
+}
+
+func deleteItem(_ item: Item, config: ScourConfig, roots: [String], includeGlobal: Bool, freshBuildDays: Int, explicitOlderThan: Int?, git: String?, errors: inout [ScourErrorEntry]) -> Bool {
     // Re-check every guard immediately before deletion (SPEC invariant 7).
+    // The re-check uses the same effective scope/freshness settings as the
+    // scan that marked the item safe, so nothing the scan confined or
+    // freshness-guarded can slip through at deletion time either.
     let home = ScourPaths.home()
     let evaluator = SafetyEvaluator(
         home: home, roots: roots, protectedPaths: config.protectedPaths,
-        scratchDirs: config.scratchDirs, git: git
+        scratchDirs: config.scratchDirs, includeGlobal: includeGlobal, git: git
     )
-    let threshold = ageThreshold(for: item.category, explicit: nil, config: config)
+    let threshold = ageThreshold(for: item.category, explicit: explicitOlderThan, config: config, freshBuildDays: freshBuildDays)
     let (safe, reason) = evaluator.evaluate(
         path: item.path, category: item.category, ageDays: item.ageDays,
         ageThreshold: threshold, recheck: true
@@ -252,16 +328,33 @@ func mainWorktreePath(for worktree: String, git: String) -> String? {
 
 func humanScan(command: String, mode: String, items: [Item], errors: [ScourErrorEntry]) {
     print("scour \(command) (\(mode))")
-    for item in items {
-        let mark = item.safe ? "safe  " : "unsafe"
-        var suffix = ""
-        if let deleted = item.deleted { suffix = deleted ? " deleted" : " not-deleted" }
-        print("\(mark) \(item.category.rawValue)\t\(item.bytes) bytes\t\(item.fileCount) files\t\(item.ageDays)d ago\t\(item.path)\t— \(item.reason)\(suffix)")
+    // Group by scope (root first, then global). Contained items are listed
+    // under their own scope but excluded from all byte totals below.
+    for scope in ["root", "global"] {
+        let scoped = items.filter { $0.scope == scope }
+        if scoped.isEmpty { continue }
+        print("== scope: \(scope) ==")
+        for item in scoped {
+            let mark = item.safe ? "safe  " : "unsafe"
+            var suffix = ""
+            if let deleted = item.deleted { suffix = deleted ? " deleted" : " not-deleted" }
+            if let containedBy = item.containedBy {
+                suffix += " (contained in \(containedBy); not counted separately)"
+            }
+            let ageText = item.ageDays < 0 ? "age-unknown" : "\(item.ageDays)d ago"
+            print("\(mark) \(item.category.rawValue)\t\(item.bytes) bytes\t\(item.fileCount) files\t\(ageText)\t\(item.path)\t— \(item.reason)\(suffix)")
+        }
     }
-    let total = items.reduce(UInt64(0)) { $0 + $1.bytes }
-    let reclaimable = items.filter(\.safe).reduce(UInt64(0)) { $0 + $1.bytes }
-    let freed = items.filter { $0.deleted == true }.reduce(UInt64(0)) { $0 + $1.bytes }
-    print("\(items.count) items, \(total) bytes total, \(reclaimable) reclaimable, \(freed) freed")
+    // Totals count non-contained items only (no ancestor/descendant
+    // double-counting).
+    let counted = items.filter { $0.containedBy == nil }
+    let total = counted.reduce(UInt64(0)) { $0 + $1.bytes }
+    let reclaimable = counted.filter(\.safe).reduce(UInt64(0)) { $0 + $1.bytes }
+    let freed = counted.filter { $0.deleted == true }.reduce(UInt64(0)) { $0 + $1.bytes }
+    print("\(items.count) items (\(counted.count) counted, \(items.count - counted.count) contained), \(total) bytes total, \(reclaimable) reclaimable, \(freed) freed")
+    for item in items where item.pruneOnly {
+        print("pnpm store: \(item.bytes) bytes at \(item.path) — prune-only via `pnpm store prune`; reclaimable is prune-bounded/unknown and is not counted as reclaimable")
+    }
     for e in errors { print("error: \(e.path): \(e.message)") }
 }
 
@@ -276,6 +369,12 @@ func runDoctor(json: Bool, configPath: String) -> Int32 {
         configDetail = configExists
             ? "\(configPath) loaded, \(config.protectedPaths.count) protected paths"
             : "no config file at \(configPath); defaults used"
+        if config.protectedPaths.isEmpty {
+            // An empty protected list means NOTHING is protected from
+            // deletion. That must be loud, not a silent "ok" (#11).
+            configStatus = "warn"
+            configDetail += "; WARNING: protected list is empty — no paths are protected from deletion"
+        }
     } catch let e as ConfigError {
         configStatus = "fail"
         configDetail = e.message
@@ -299,12 +398,15 @@ func runDoctor(json: Bool, configPath: String) -> Int32 {
     for p in libraryPaths where ScourPaths.exists(p) {
         do { _ = try FileManager.default.contentsOfDirectory(atPath: p) } catch { unreadable.append(p) }
     }
+    // Shallow by necessity: doctor only lists top-level directories, so a
+    // pass does NOT prove deep TCC grants. Say so explicitly rather than
+    // reporting an unqualified "ok" (#11).
     if unreadable.isEmpty, libraryPaths.contains(where: { ScourPaths.exists($0) }) {
-        checks.append((name: "full-disk-access", status: "ok", detail: "Library paths readable"))
+        checks.append((name: "full-disk-access", status: "ok", detail: "Library paths readable (shallow check: top-level listings only; deeper TCC denials may still block scans — per-path errors will be reported during scan)"))
     } else if !ScourPaths.exists(home + "/Library") {
-        checks.append((name: "full-disk-access", status: "warn", detail: "no Library directory under \(home)"))
+        checks.append((name: "full-disk-access", status: "warn", detail: "no Library directory under \(home) (shallow check: top-level listings only)"))
     } else {
-        checks.append((name: "full-disk-access", status: "warn", detail: "some Library paths unreadable: \(unreadable.joined(separator: ", "))"))
+        checks.append((name: "full-disk-access", status: "warn", detail: "some Library paths unreadable: \(unreadable.joined(separator: ", ")) (shallow check: top-level listings only)"))
     }
 
     var vfs = statfs()
@@ -328,6 +430,10 @@ func runDoctor(json: Bool, configPath: String) -> Int32 {
     ]
     let present = known.filter { ScourPaths.exists($0) }.count
     checks.append((name: "category-locations", status: present > 0 ? "ok" : "warn", detail: "\(present) of \(known.count) known cache/DerivedData locations present under \(home)"))
+
+    // The simulator category validates but is not discovered until v1.1
+    // (#4). Warn instead of staying silently at zero (#11).
+    checks.append((name: "simulator", status: "warn", detail: "simulator category recognized but discovery not implemented until v1.1 (#4); scans report no simulator items"))
 
     if json {
         print(JSONOut.doctorJSON(checks: checks, errors: []))
@@ -374,24 +480,52 @@ if opts.hasCategoryArg {
 }
 
 let git = GitRunner.findGit()
+// Effective scope/freshness settings shared by scan-time verdicts and
+// deletion-time re-checks: CLI flags OR into the config values.
+let rootCoversHomeForApply = roots.contains { ScourPaths.isInside(child: home, parent: $0) }
+let effectiveIncludeGlobal = opts.includeGlobalCaches || config.includeGlobalCaches || rootCoversHomeForApply
+let effectiveFreshBuildDays = opts.freshBuildDays ?? config.freshBuildDays
 var errors: [ScourErrorEntry] = []
-var items = collectItems(opts: opts, config: config, roots: roots, enabled: enabled, git: git, errors: &errors)
+var items = collectItems(
+    opts: opts, config: config, roots: roots, enabled: enabled,
+    includeGlobal: effectiveIncludeGlobal, freshBuildDays: effectiveFreshBuildDays,
+    git: git, errors: &errors
+)
 
 let mode = opts.command == "scan" ? "report" : (opts.apply ? "apply" : "dry-run")
 if opts.command == "clean", opts.apply {
-    for idx in items.indices where items[idx].safe {
-        let ok = deleteItem(items[idx], config: config, roots: roots, git: git, errors: &errors)
-        items[idx].deleted = ok
+    // Items are sorted by path, so ancestors precede their contained
+    // descendants. Delete top-level items first; a contained item whose
+    // ancestor was deleted is already gone with it (its bytes were freed
+    // as part of the ancestor and are excluded from freed_bytes).
+    var deletedByPath: [String: Bool] = [:]
+    for idx in items.indices where items[idx].containedBy == nil {
+        if items[idx].safe {
+            let ok = deleteItem(items[idx], config: config, roots: roots, includeGlobal: effectiveIncludeGlobal, freshBuildDays: effectiveFreshBuildDays, explicitOlderThan: opts.olderThan, git: git, errors: &errors)
+            items[idx].deleted = ok
+        } else {
+            items[idx].deleted = false
+        }
+        deletedByPath[items[idx].path] = items[idx].deleted == true
     }
-    for idx in items.indices where !items[idx].safe {
-        items[idx].deleted = false
+    for idx in items.indices where items[idx].containedBy != nil {
+        let ancestor = items[idx].containedBy!
+        if deletedByPath[ancestor] == true {
+            items[idx].deleted = true
+        } else if items[idx].safe {
+            items[idx].deleted = deleteItem(items[idx], config: config, roots: roots, includeGlobal: effectiveIncludeGlobal, freshBuildDays: effectiveFreshBuildDays, explicitOlderThan: opts.olderThan, git: git, errors: &errors)
+        } else {
+            items[idx].deleted = false
+        }
+        deletedByPath[items[idx].path] = items[idx].deleted == true
     }
 }
 
 if opts.json {
     print(JSONOut.scanJSON(
         command: opts.command, mode: mode, roots: roots, categories: enabled,
-        olderThanDays: opts.olderThan ?? 0, items: items, errors: errors
+        olderThanDays: opts.olderThan ?? 0, includeGlobalCaches: effectiveIncludeGlobal,
+        items: items, errors: errors
     ))
 } else {
     humanScan(command: opts.command, mode: mode, items: items, errors: errors)
