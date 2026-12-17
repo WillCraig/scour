@@ -26,6 +26,7 @@ KNOWN_CATEGORIES = {
     "derived-data", "xcresult", "swift-build", "rust-target", "node-modules",
     "next-build", "git-worktree", "scratch-clone", "homebrew-cache",
     "cargo-cache", "npm-cache", "pnpm-store", "python-cache", "simulator",
+    "ios-backup", "time-machine-snapshot",
 }
 
 # Known global-scope locations (fake-home caches/DerivedData). They sit
@@ -150,6 +151,12 @@ def schema_checks(s: Scour, data, command="scan"):
             if i.get("prune_only"):
                 check(i["category"] == "pnpm-store" and i["safe"] is False,
                       f"prune_only implies pnpm-store unsafe: {i['path']}")
+            if i.get("report_only"):
+                check(i["category"] in ("ios-backup", "time-machine-snapshot") and i["safe"] is False,
+                      f"report_only implies report-only category unsafe: {i['path']}")
+                # Fail-closed: report-only categories are never reclaimable
+                check(i["category"] in ("ios-backup", "time-machine-snapshot"),
+                      f"report_only category is report-only: {i['category']}")
             if "contained_by" not in i:
                 cats.setdefault(i["category"], [0, 0])
                 cats[i["category"]][0] += 1

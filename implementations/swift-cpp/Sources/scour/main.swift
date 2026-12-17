@@ -236,7 +236,8 @@ func ageThreshold(for category: Category, explicit: Int?, config: ScourConfig, f
     case .derivedData, .swiftBuild, .rustTarget:
         return freshBuildDays
     case .xcresult, .nodeModules, .nextBuild,
-         .homebrewCache, .cargoCache, .npmCache, .pnpmStore, .pythonCache, .simulator:
+         .homebrewCache, .cargoCache, .npmCache, .pnpmStore, .pythonCache, .simulator,
+         .iosBackup, .timeMachineSnapshot:
         return 0
     }
 }
@@ -276,6 +277,15 @@ func collectItems(
         discovery.scanKnownItem(path: home + "/Library/pnpm/store", category: .pnpmStore, enabled: enabledSet)
         discovery.scanKnownItem(path: home + "/.cache/uv", category: .pythonCache, enabled: enabledSet)
         discovery.scanKnownItem(path: home + "/Library/Caches/pip", category: .pythonCache, enabled: enabledSet)
+        // Report-only categories (issue #8) — global scope, inherit confinement.
+        discovery.scanIOSBackups(home: home, enabled: enabledSet, roots: roots, includeGlobal: globalDiscovery)
+        discovery.scanTMSnapshots(enabled: enabledSet, roots: roots, includeGlobal: globalDiscovery)
+    } else {
+        // Even without global opt-in, report-only categories obey the same
+        // confinement helper (they check includeGlobal internally), so call
+        // them unconditionally — they will no-op when out-of-scope.
+        discovery.scanIOSBackups(home: home, enabled: enabledSet, roots: roots, includeGlobal: globalDiscovery)
+        discovery.scanTMSnapshots(enabled: enabledSet, roots: roots, includeGlobal: globalDiscovery)
     }
     discovery.scanScratch(dirs: config.scratchDirs, enabled: enabledSet, roots: roots, includeGlobal: globalDiscovery)
     discovery.scanWorktrees(git: git, enabled: enabledSet, roots: roots, includeGlobal: globalDiscovery)
@@ -313,6 +323,48 @@ func collectItems(
         // Top-level dirs can never be items.
         if cand.path == "/" || cand.path == home || roots.contains(cand.path) {
             reporter.noteScanned(currentPath: ScourPaths.parent(of: cand.path))
+            continue
+        }
+        // Time Machine snapshots are synthetic paths (report-only, issue #8) — never walk the filesystem.
+        // Their age/size are derived from the snapshot name via tmutil, not mtime.
+        if cand.category == .timeMachineSnapshot {
+            let snapName = cand.path.split(separator: "/").last.map(String.init) ?? cand.path
+            let (parsedDate, dateKnown, rfc) = TMSnapshotScanner.parseDate(from: String(snapName))
+            let ageDays: Int
+            if let d = parsedDate {
+                let sec = Double(now) - d.timeIntervalSince1970
+                ageDays = sec < 0 ? 0 : Int(sec / 86400)
+            } else {
+                ageDays = -1
+            }
+            if let explicit = opts.olderThan, explicit > 0, ageDays < 0 || ageDays < explicit {
+                reporter.noteScanned(currentPath: ScourPaths.parent(of: cand.path))
+                continue
+            }
+            let threshold = ageThreshold(for: cand.category, explicit: opts.olderThan, config: config, freshBuildDays: freshBuildDays)
+            let (safe, reason) = evaluator.evaluate(
+                path: cand.path, category: cand.category, ageDays: ageDays,
+                ageThreshold: threshold, recheck: false
+            )
+            // tmutil does not attribute per-snapshot sizes faithfully — report unknown, not estimated.
+            let insideRoots = roots.contains { ScourPaths.isInside(child: cand.path, parent: $0) }
+            var item = Item(
+                path: cand.path, category: cand.category, bytes: 0,
+                fileCount: 0, ageDays: ageDays, safe: safe, reason: reason,
+                deleted: nil, isSymlink: false
+            )
+            item.scope = insideRoots ? "root" : "global"
+            item.reportOnly = true
+            item.snapshotName = String(snapName)
+            item.snapshotDate = rfc
+            item.snapshotDateKnown = dateKnown
+            item.snapshotSizeKnown = false
+            // Bytes remain 0 and sizeKnown false: unknown, never estimated (spec best-effort).
+            // Enrich reason with snapshot date/size info while keeping report-only prefix from evaluator.
+            if dateKnown, let rfc { item.reason += " — snapshot date \(rfc), size unknown (tmutil does not attribute size per snapshot; report `unknown` rather than estimating)" }
+            else { item.reason += " — snapshot date unknown, size unknown" }
+            items.append(item)
+            reporter.noteScanned(countedBytes: 0, currentPath: ScourPaths.parent(of: cand.path))
             continue
         }
         let stats: WalkStats
@@ -364,6 +416,26 @@ func collectItems(
         )
         item.scope = insideRoots ? "root" : "global"
         item.pruneOnly = cand.category == .pnpmStore
+        item.reportOnly = cand.category.isReportOnly
+        // iOS backup metadata: fail-soft per-item, never guess (issue #8).
+        if cand.category == .iosBackup {
+            let (dn, dnKnown, bd, bdKnown, _) = IOSBackupScanner.parseInfoPlist(backupPath: cand.path)
+            item.deviceName = dn
+            item.deviceNameKnown = dnKnown
+            item.backupDate = bd
+            item.backupDateKnown = bdKnown
+            // Enrich reason with device/date/size context while preserving the report-only prefix.
+            // Never mutate the safety reason to guess missing fields.
+            var enrichment = " — iOS backup"
+            if dnKnown, let dn { enrichment += " device \"\(dn)\"" } else { enrichment += " device unknown" }
+            if bdKnown, let bd { enrichment += ", date \(bd)" } else { enrichment += ", date unknown" }
+            enrichment += ", size \(stats.bytes) bytes (\(stats.fileCount) files)"
+            enrichment += " — report-only; never auto-deleted"
+            item.reason += enrichment
+            // Fail-soft: incomplete metadata is flagged via device_name_known/backup_date_known
+            // and reason enrichment, not via errors[] (which would make the whole scan exit 1).
+            // The item remains present with null fields for unknown values — never guessed.
+        }
         items.append(item)
         // Contained candidates are walked but excluded from bytes_found
         // (their bytes are already counted in their ancestor's).
@@ -468,6 +540,13 @@ struct DeleteOutcome {
 }
 
 func deleteItem(_ item: Item, family: [Item] = [], config: ScourConfig, roots: [String], includeGlobal: Bool, freshBuildDays: Int, explicitOlderThan: Int?, git: String?, errors: inout [ScourErrorEntry]) -> DeleteOutcome {
+    // Report-only categories (issue #8) are never deleted, even with --apply and even if re-check passed.
+    // Hard boundary: no deletion path exists for backups/snapshots.
+    if item.category.isReportOnly || item.reportOnly {
+        let reason = "report-only category \(item.category.rawValue): never deleted by scour (no --apply path exists)"
+        errors.append(ScourErrorEntry(path: item.path, message: reason))
+        return DeleteOutcome(deleted: false, verdict: "skipped_unsafe", reason: reason)
+    }
     // Re-check every guard immediately before deletion (SPEC invariant 7).
     // The re-check uses the same effective scope/freshness settings as the
     // scan that marked the item safe, so nothing the scan confined or
@@ -551,7 +630,19 @@ func humanScan(command: String, mode: String, items: [Item], errors: [ScourError
                 suffix += " (contained in \(containedBy); not counted separately)"
             }
             let ageText = item.ageDays < 0 ? "age-unknown" : "\(item.ageDays)d ago"
-            print("\(mark) \(item.category.rawValue)\t\(item.bytes) bytes\t\(item.fileCount) files\t\(ageText)\t\(item.path)\t— \(item.reason)\(suffix)")
+            var extra = ""
+            if item.category == .iosBackup {
+                if item.deviceNameKnown, let dn = item.deviceName { extra += " device=\"\(dn)\"" }
+                else { extra += " device=unknown" }
+                if item.backupDateKnown, let bd = item.backupDate { extra += " date=\(bd)" }
+                else { extra += " date=unknown" }
+            }
+            if item.category == .timeMachineSnapshot {
+                if item.snapshotDateKnown, let sd = item.snapshotDate { extra += " snapshot_date=\(sd)" }
+                else { extra += " snapshot_date=unknown" }
+                extra += item.snapshotSizeKnown ? " size_known" : " size=unknown"
+            }
+            print("\(mark) \(item.category.rawValue)\t\(item.bytes) bytes\t\(item.fileCount) files\t\(ageText)\t\(item.path)\t— \(item.reason)\(extra)\(suffix)")
         }
     }
     // Totals count non-contained items only (no ancestor/descendant
@@ -564,6 +655,38 @@ func humanScan(command: String, mode: String, items: [Item], errors: [ScourError
     print("\(items.count) items (\(counted.count) counted, \(items.count - counted.count) contained), \(total) bytes total, \(reclaimable) reclaimable, \(freed) freed")
     for item in items where item.pruneOnly {
         print("pnpm store: \(item.bytes) bytes at \(item.path) — prune-only via `pnpm store prune`; reclaimable is prune-bounded/unknown and is not counted as reclaimable")
+    }
+    // Report-only totals (issue #8): iOS backups per-device and overall, plus snapshot totals.
+    let iosItems = counted.filter { $0.category == .iosBackup }
+    if !iosItems.isEmpty {
+        var byDevice: [String: (count: Int, bytes: UInt64)] = [:]
+        for it in iosItems {
+            let dev = it.deviceNameKnown ? (it.deviceName ?? "unknown") : "unknown"
+            var e = byDevice[dev] ?? (0, 0)
+            e.count += 1; e.bytes += it.bytes
+            byDevice[dev] = e
+        }
+        let overallBytes = iosItems.reduce(UInt64(0)) { $0 + $1.bytes }
+        print("iOS backups: \(iosItems.count) backups, \(overallBytes) bytes total (report-only; never auto-deleted)")
+        for dev in byDevice.keys.sorted() {
+            let e = byDevice[dev]!
+            print("  device \"\(dev)\": \(e.count) backups, \(e.bytes) bytes")
+        }
+        print("  To remove, delete in Finder or run `rm -rf \"~/Library/Application Support/MobileSync/Backup/<UDID>\"` (not executed by scour)")
+    }
+    let tmItems = counted.filter { $0.category == .timeMachineSnapshot }
+    if !tmItems.isEmpty {
+        let totalBytes: UInt64 = tmItems.reduce(0) { $0 + $1.bytes }
+        let knownBytes: UInt64 = tmItems.filter(\.snapshotSizeKnown).reduce(0) { $0 + $1.bytes }
+        let unknownCount = tmItems.filter { !$0.snapshotSizeKnown }.count
+        print("Time Machine snapshots: \(tmItems.count) snapshots, \(totalBytes) bytes counted (size \(unknownCount) unknown — tmutil does not attribute size per snapshot; report `unknown` rather than estimating)")
+        print("  total footprint where determinable: \(knownBytes) bytes known, \(unknownCount) snapshots size unknown")
+        print("  To thin (requires privilege, not executed by scour): `sudo tmutil thinlocalsnapshots / 1000000000 4` or `sudo tmutil deletelocalsnapshots <date>`")
+    }
+    for item in items where item.reportOnly {
+        // Already covered in per-category totals, but surface a one-line note for any report-only item.
+        if item.category == .iosBackup || item.category == .timeMachineSnapshot { continue }
+        print("report-only \(item.category.rawValue): \(item.path) — \(item.reason)")
     }
     for e in errors { print("error: \(e.path): \(e.message)") }
 }
@@ -637,6 +760,7 @@ func runDoctor(json: Bool, configPath: String) -> Int32 {
         home + "/Library/pnpm/store",
         home + "/.cache/uv",
         home + "/Library/Caches/pip",
+        home + "/Library/Application Support/MobileSync/Backup",
     ]
     let present = known.filter { ScourPaths.exists($0) }.count
     checks.append((name: "category-locations", status: present > 0 ? "ok" : "warn", detail: "\(present) of \(known.count) known cache/DerivedData locations present under \(home)"))
@@ -644,6 +768,36 @@ func runDoctor(json: Bool, configPath: String) -> Int32 {
     // The simulator category validates but is not discovered until v1.1
     // (#4). Warn instead of staying silently at zero (#11).
     checks.append((name: "simulator", status: "warn", detail: "simulator category recognized but discovery not implemented until v1.1 (#4); scans report no simulator items"))
+
+    // Report-only categories (issue #8): doctor reports their discoverability.
+    let backupRoot = home + "/Library/Application Support/MobileSync/Backup"
+    if ScourPaths.exists(backupRoot) {
+        let backupCount: Int
+        do {
+            backupCount = try FileManager.default.contentsOfDirectory(atPath: backupRoot).filter { !$0.hasPrefix(".") }.count
+        } catch {
+            backupCount = -1
+        }
+        if backupCount >= 0 {
+            checks.append((name: "ios-backup", status: "ok", detail: "iOS backups: \(backupCount) backups under \(backupRoot) (report-only; never auto-deleted; see `scour scan --category ios-backup --include-global-caches --json`)"))
+        } else {
+            checks.append((name: "ios-backup", status: "warn", detail: "iOS backup location \(backupRoot) present but unreadable"))
+        }
+    } else {
+        checks.append((name: "ios-backup", status: "ok", detail: "iOS backups: none found under \(backupRoot) (report-only)"))
+    }
+    if let tmutil = TMSnapshotScanner.findTmutil() {
+        let (names, err) = TMSnapshotScanner.listSnapshots(tmutil: tmutil)
+        if let err {
+            checks.append((name: "time-machine-snapshot", status: "warn", detail: "tmutil found at \(tmutil) but listlocalsnapshots failed: \(err) (report-only)"))
+        } else {
+            checks.append((name: "time-machine-snapshot", status: names.isEmpty ? "ok" : "ok", detail: "Time Machine snapshots: \(names.count) local snapshots via tmutil (report-only; thin via `sudo tmutil thinlocalsnapshots / …`; see `scour scan --category time-machine-snapshot --include-global-caches --json`) — sizes unknown, not estimated"))
+        }
+    } else if ProcessInfo.processInfo.environment["SCOUR_FAKE_TMUTIL_OUTPUT"] != nil {
+        checks.append((name: "time-machine-snapshot", status: "ok", detail: "Time Machine snapshots: fake tmutil output via SCOUR_FAKE_TMUTIL_OUTPUT (report-only test fixture)"))
+    } else {
+        checks.append((name: "time-machine-snapshot", status: "warn", detail: "tmutil not found; Time Machine snapshot discovery unavailable (report-only; install Xcode Command Line Tools or ensure /usr/bin/tmutil is executable)"))
+    }
 
     if json {
         print(JSONOut.doctorJSON(checks: checks, errors: []))
