@@ -20,7 +20,7 @@ struct StubEngine {
     ]
     """
 
-    static func make(in dir: URL, schema: Int = 1, helpCaps: Bool = true, sleepOnScan: Bool = false) throws -> StubEngine {
+    static func make(in dir: URL, schema: Int = 1, helpCaps: Bool = true, sleepOnScan: Bool = false, itemsJSON: String = StubEngine.cannedItemsJSON) throws -> StubEngine {
         let logURL = dir.appendingPathComponent("stub-log.jsonl")
         let url = dir.appendingPathComponent("scour")
         var script = stubScript
@@ -28,7 +28,7 @@ struct StubEngine {
         script = script.replacingOccurrences(of: "__HELP_CAPS__", with: helpCaps ? "True" : "False")
         script = script.replacingOccurrences(of: "__SLEEP_SCAN__", with: sleepOnScan ? "True" : "False")
         script = script.replacingOccurrences(of: "__LOG_PATH__", with: "\"\(logURL.path)\"")
-        script = script.replacingOccurrences(of: "__ITEMS_JSON__", with: cannedItemsJSON)
+        script = script.replacingOccurrences(of: "__ITEMS_JSON__", with: itemsJSON)
         try script.write(to: url, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
         return StubEngine(url: url, logURL: logURL)

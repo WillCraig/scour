@@ -156,4 +156,150 @@ final class ViewModelFlowTests: XCTestCase {
         XCTAssertEqual(sel?["paths"] as? [String], ["/Users/test/Developer/node-app/node_modules"])
         XCTAssertEqual(vm.confirmModel?.countedBytes, 2048)
     }
+
+    private func scanArgvs(_ stub: StubEngine) -> [[String]] {
+        stub.logEntries().compactMap { entry in
+            guard let argv = entry["argv"] as? [String], argv.first == "scan" else { return nil }
+            return argv
+        }
+    }
+
+    private func cleanArgvs(_ stub: StubEngine, apply: Bool) -> [[String]] {
+        stub.logEntries().compactMap { entry in
+            guard let argv = entry["argv"] as? [String], argv.first == "clean" else { return nil }
+            let isApply = argv.contains("--apply")
+            return isApply == apply ? argv : nil
+        }
+    }
+
+    private func flagValue(_ argv: [String], _ flag: String) -> String? {
+        guard let idx = argv.firstIndex(of: flag), idx + 1 < argv.count else { return nil }
+        return argv[idx + 1]
+    }
+
+    func testOptInAndTrashFlagsFlowToScanPreviewConfirmApply() async {
+        let vm = makeVM()
+        await vm.bootstrap()
+        // Defaults: everything off, Trash definitely off.
+        XCTAssertFalse(vm.scanPreferences.includeGlobalCaches)
+        XCTAssertFalse(vm.scanPreferences.trashEnabled)
+        XCTAssertTrue(vm.scanPreferences.enabledOptInCategories.isEmpty)
+
+        vm.setIncludeGlobalCaches(true)
+        vm.setOptInCategory("simulator", enabled: true)
+        vm.setOptInCategory("gradle-cache", enabled: true)
+        vm.setTrashEnabled(true)
+        vm.setTrashAgeText("14")
+        XCTAssertTrue(vm.canScan)
+        XCTAssertNil(vm.scanValidationError)
+
+        await vm.runScan()
+        XCTAssertEqual(vm.scanResult?.items.count, 4)
+        let scans = scanArgvs(stub)
+        XCTAssertEqual(scans.count, 1)
+        let scanArgv = scans[0]
+        XCTAssertTrue(scanArgv.contains("--include-global-caches"))
+        XCTAssertEqual(flagValue(scanArgv, "--older-than"), "14")
+        let expectedCategories = CategoryCatalog.defaultCategoryIDs + [
+            "simulator", "gradle-cache", "trash",
+        ]
+        XCTAssertEqual(flagValue(scanArgv, "--category"), expectedCategories.joined(separator: ","))
+
+        await vm.startPreview()
+        vm.previewSetCategory("swift-build", checked: true)
+        await vm.confirmSelection()
+        await vm.confirmClean()
+
+        let dryRuns = cleanArgvs(stub, apply: false)
+        XCTAssertEqual(dryRuns.count, 2, "preview + selection re-check are both dry runs")
+        for argv in dryRuns {
+            XCTAssertTrue(argv.contains("--include-global-caches"))
+            XCTAssertEqual(flagValue(argv, "--older-than"), "14")
+            XCTAssertEqual(flagValue(argv, "--category"), expectedCategories.joined(separator: ","))
+        }
+        let applyRuns = cleanArgvs(stub, apply: true)
+        XCTAssertEqual(applyRuns.count, 1)
+        XCTAssertTrue(applyRuns[0].contains("--include-global-caches"))
+        XCTAssertEqual(flagValue(applyRuns[0], "--older-than"), "14")
+        XCTAssertEqual(flagValue(applyRuns[0], "--category"), expectedCategories.joined(separator: ","))
+        XCTAssertEqual(vm.completion?.deleted.map(\.path), ["/Users/test/Developer/clean-swift/.build"])
+    }
+
+    func testTrashDefaultOffAndMissingOrZeroAgeBlocksScan() async {
+        let vm = makeVM()
+        await vm.bootstrap()
+        XCTAssertFalse(vm.scanPreferences.trashEnabled, "Trash must stay default-off")
+        XCTAssertTrue(vm.canScan)
+
+        vm.setTrashEnabled(true)
+        XCTAssertFalse(vm.canScan)
+        XCTAssertNotNil(vm.scanValidationError)
+        await vm.runScan()
+        XCTAssertNil(vm.scanResult)
+        XCTAssertTrue(scanArgvs(stub).isEmpty, "blocked Trash scan must not launch the engine")
+
+        vm.setTrashAgeText("0")
+        XCTAssertFalse(vm.canScan)
+        await vm.runScan()
+        XCTAssertTrue(scanArgvs(stub).isEmpty)
+        XCTAssertTrue(vm.errorMessage?.contains("Trash") == true)
+
+        vm.setTrashAgeText("30")
+        XCTAssertNil(vm.scanValidationError)
+        XCTAssertTrue(vm.canScan)
+        await vm.runScan()
+        XCTAssertEqual(vm.scanResult?.items.count, 4)
+        let scanArgv = scanArgvs(stub).last!
+        XCTAssertEqual(flagValue(scanArgv, "--older-than"), "30")
+        let cats = flagValue(scanArgv, "--category")?.split(separator: ",").map(String.init) ?? []
+        XCTAssertTrue(cats.contains("trash"))
+        XCTAssertFalse(scanArgv.contains("--include-global-caches"),
+                       "enabling Trash must not silently enable global scope")
+    }
+
+    func testReportOnlyCategoriesNeverSelectableOrSentToApply() async throws {
+        let root = try StubEngine.makeTempDir(testName: "vm-report-only")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let items = """
+        [
+          {"path": "/Users/test/Developer/clean-swift/.build", "category": "swift-build", "bytes": 4096, "file_count": 10, "age_days": 40, "safe": true, "reason": "SwiftPM build directory", "scope": "root"},
+          {"path": "/Users/test/Library/Application Support/MobileSync/Backup/dev1", "category": "ios-backup", "bytes": 8192, "file_count": 20, "age_days": 45, "safe": true, "reason": "report-only decoy that must never become selectable", "scope": "global", "report_only": true},
+          {"path": "/TimeMachineSnapshots/com.apple.TimeMachine.2026-01-01-000000.local", "category": "time-machine-snapshot", "bytes": 2048, "file_count": 0, "age_days": 45, "safe": true, "reason": "report-only decoy that must never become selectable", "scope": "global", "report_only": true}
+        ]
+        """
+        let customStub = try StubEngine.make(in: root, itemsJSON: items)
+        let support = root.appendingPathComponent("support", isDirectory: true)
+        let vm = ScourViewModel(engineOverride: customStub.url.path, supportDir: support,
+                                notifier: notifier, searchDirs: [], bundledCandidates: [])
+        await vm.bootstrap()
+        await vm.runScan()
+        XCTAssertEqual(vm.scanResult?.items.count, 3)
+
+        await vm.startPreview()
+        XCTAssertTrue(vm.showPreview)
+        XCTAssertEqual(vm.preview?.selectedCount, 0)
+        let backupPath = "/Users/test/Library/Application Support/MobileSync/Backup/dev1"
+        let snapshotPath = "/TimeMachineSnapshots/com.apple.TimeMachine.2026-01-01-000000.local"
+        vm.previewSetCategory("ios-backup", checked: true)
+        vm.previewSetCategory("time-machine-snapshot", checked: true)
+        vm.previewToggleItem(path: backupPath)
+        vm.previewToggleItem(path: snapshotPath)
+        XCTAssertEqual(vm.preview?.selectedCount, 0)
+
+        vm.previewSetCategory("swift-build", checked: true)
+        XCTAssertEqual(vm.preview?.selectedPaths, ["/Users/test/Developer/clean-swift/.build"])
+        await vm.confirmSelection()
+        XCTAssertEqual(vm.confirmModel?.items.map(\.path), ["/Users/test/Developer/clean-swift/.build"])
+        await vm.confirmClean()
+        XCTAssertEqual(customStub.applyCount(), 1)
+        XCTAssertEqual(vm.completion?.deleted.map(\.path), ["/Users/test/Developer/clean-swift/.build"])
+        XCTAssertFalse(vm.completion?.deleted.contains { $0.path == backupPath || $0.path == snapshotPath } ?? true)
+        for entry in customStub.logEntries() {
+            guard let argv = entry["argv"] as? [String], argv.first == "clean" else { continue }
+            let sel = entry["selection"] as? [String: Any]
+            let paths = sel?["paths"] as? [String] ?? []
+            XCTAssertFalse(paths.contains(backupPath), "report-only backup path must never be sent")
+            XCTAssertFalse(paths.contains(snapshotPath), "report-only snapshot path must never be sent")
+        }
+    }
 }

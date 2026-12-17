@@ -14,7 +14,7 @@ struct PreviewSelection {
     }
 
     static func isSelectable(_ item: ScanItem) -> Bool {
-        item.safe && item.deleted != true
+        item.safe && item.deleted != true && !item.isReportOnly
     }
 
     func isSelectable(path: String) -> Bool {

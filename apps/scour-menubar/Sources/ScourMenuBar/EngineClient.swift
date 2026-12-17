@@ -213,8 +213,8 @@ final class EngineClient: @unchecked Sendable {
         return result
     }
 
-    func scan(onEvent: @escaping @Sendable (ProgressEvent) -> Void = { _ in }) async throws -> (result: ScanResult, output: EngineRunOutput) {
-        let output = try await run(args: ["scan", "--json", "--progress"], onEvent: onEvent)
+    func scan(options: EngineScanOptions = EngineScanOptions(), onEvent: @escaping @Sendable (ProgressEvent) -> Void = { _ in }) async throws -> (result: ScanResult, output: EngineRunOutput) {
+        let output = try await run(args: ["scan", "--json", "--progress"] + options.arguments, onEvent: onEvent)
         return (try decodeScan(output), output)
     }
 
@@ -233,15 +233,17 @@ final class EngineClient: @unchecked Sendable {
         return result
     }
 
-    func cleanDryRun(selectionFile: String?, onEvent: @escaping @Sendable (ProgressEvent) -> Void = { _ in }) async throws -> (result: ScanResult, output: EngineRunOutput) {
-        var args = ["clean", "--json", "--progress"]
+    func cleanDryRun(selectionFile: String?, options: EngineScanOptions = EngineScanOptions(), onEvent: @escaping @Sendable (ProgressEvent) -> Void = { _ in }) async throws -> (result: ScanResult, output: EngineRunOutput) {
+        var args = ["clean", "--json", "--progress"] + options.arguments
         if let selectionFile { args += ["--selection-file", selectionFile] }
         let output = try await run(args: args, onEvent: onEvent)
         return (try decodeScan(output), output)
     }
 
-    func cleanApply(selectionFile: String, onEvent: @escaping @Sendable (ProgressEvent) -> Void = { _ in }) async throws -> (result: ScanResult, output: EngineRunOutput) {
-        let output = try await run(args: ["clean", "--json", "--progress", "--apply", "--selection-file", selectionFile], onEvent: onEvent)
+    func cleanApply(selectionFile: String, options: EngineScanOptions = EngineScanOptions(), onEvent: @escaping @Sendable (ProgressEvent) -> Void = { _ in }) async throws -> (result: ScanResult, output: EngineRunOutput) {
+        var args = ["clean", "--json", "--progress", "--apply"] + options.arguments
+        args += ["--selection-file", selectionFile]
+        let output = try await run(args: args, onEvent: onEvent)
         return (try decodeScan(output), output)
     }
 

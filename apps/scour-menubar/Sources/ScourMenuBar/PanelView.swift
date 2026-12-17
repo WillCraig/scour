@@ -5,8 +5,13 @@ struct CategoryGroup: Identifiable {
     var category: String
     var items: [ScanItem]
     var id: String { category }
+    var descriptor: CategoryDescriptor? { CategoryCatalog.descriptor(for: category) }
+    var label: String { descriptor?.label ?? category }
+    var isReportOnly: Bool {
+        descriptor?.isReportOnly == true || items.contains { $0.isReportOnly }
+    }
     var totalBytes: UInt64 { items.reduce(UInt64(0)) { $0 + $1.bytes } }
-    var safeItems: [ScanItem] { items.filter { $0.safe } }
+    var safeItems: [ScanItem] { items.filter { $0.safe && !$0.isReportOnly } }
     var safeBytes: UInt64 { safeItems.reduce(UInt64(0)) { $0 + $1.bytes } }
 }
 
@@ -37,6 +42,8 @@ struct PanelView: View {
                     progressCard
                 }
                 actionRow
+                categoryOptionsSection
+                categoryCatalogSection
                 if let result = vm.scanResult {
                     scanResults(result)
                 } else if vm.completion == nil {
@@ -244,6 +251,197 @@ struct PanelView: View {
         }
     }
 
+    // MARK: - category opt-ins (mirrors CLI flags exactly)
+
+    private var categoryOptionsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Scan opt-ins")
+                .font(.caption).bold()
+            Toggle(isOn: Binding(
+                get: { vm.scanPreferences.includeGlobalCaches },
+                set: { vm.setIncludeGlobalCaches($0) })) {
+                Text("Include global caches (--include-global-caches)")
+                    .font(.caption)
+            }
+            .toggleStyle(.checkbox)
+            .disabled(vm.isRunning)
+            Text("Global locations (browser caches, installers, report-only backups, Homebrew/Cargo/npm/pip caches) and every v1.1 opt-in category require this explicit opt-in. Selecting a category never enables global scope.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            ForEach(CategoryCatalog.explicitOptInDescriptors) { desc in
+                Toggle(isOn: Binding(
+                    get: { vm.scanPreferences.enabledOptInCategories.contains(desc.id) },
+                    set: { vm.setOptInCategory(desc.id, enabled: $0) })) {
+                    HStack(spacing: 4) {
+                        Text(desc.label).font(.caption)
+                        Text(desc.id).font(.caption2).monospaced().foregroundStyle(.secondary)
+                        if desc.requiresGlobalCachesOptIn && !vm.scanPreferences.includeGlobalCaches {
+                            Text("needs global opt-in")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+                .toggleStyle(.checkbox)
+                .disabled(vm.isRunning)
+                .help("\(desc.detail). Explicit --category \(desc.id) plus --include-global-caches are both required.")
+            }
+
+            Toggle(isOn: Binding(
+                get: { vm.scanPreferences.trashEnabled },
+                set: { vm.setTrashEnabled($0) })) {
+                HStack(spacing: 4) {
+                    Text("Trash (explicit opt-in, off by default)").font(.caption)
+                    Text("trash").font(.caption2).monospaced().foregroundStyle(.secondary)
+                }
+            }
+            .toggleStyle(.checkbox)
+            .disabled(vm.isRunning)
+            .help("Trash is never default-on. Requires --category trash and an explicit --older-than N (> 0) age rule.")
+
+            HStack(spacing: 6) {
+                Text("Trash age rule (--older-than days, > 0 required):")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                TextField("> 0", text: Binding(
+                    get: { vm.trashAgeText },
+                    set: { vm.setTrashAgeText($0) }))
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                    .frame(width: 56)
+                    .disabled(vm.isRunning)
+            }
+            if let validation = vm.scanValidationError {
+                Text(validation)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    // MARK: - full category catalog (labels, ids, opt-in state, sizes/counts)
+
+    private var categoryCatalogSection: some View {
+        let usages = scourCategoryUsages(result: vm.scanResult)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Categories")
+                    .font(.subheadline).bold()
+                Spacer()
+                Text("\(CategoryCatalog.all.count) known ids · engine decides verdicts")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(CategoryDisplayGroup.allCases) { group in
+                let groupUsages = usages.filter { $0.descriptor.group == group }
+                if !groupUsages.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(group.title)
+                            .font(.caption2).bold()
+                            .foregroundStyle(.secondary)
+                        ForEach(groupUsages) { usage in
+                            categoryUsageRow(usage)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func categoryUsageRow(_ usage: CategoryUsage) -> some View {
+        let d = usage.descriptor
+        return HStack(alignment: .top, spacing: 6) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(d.label).font(.caption)
+                HStack(spacing: 4) {
+                    Text(d.id)
+                        .font(.caption2).monospaced()
+                        .foregroundStyle(.secondary)
+                    if d.requiresExplicitCategory {
+                        tagBadge("opt-in", tint: .blue)
+                    }
+                    if d.isGlobalScope {
+                        tagBadge("global", tint: .secondary)
+                    }
+                    if d.requiresExplicitAgeRule {
+                        tagBadge("age > 0", tint: .orange)
+                    }
+                    if d.isReportOnly {
+                        tagBadge("report-only", tint: .purple)
+                    }
+                }
+                Text(categoryOptInStateText(d))
+                    .font(.caption2)
+                    .foregroundStyle(d.isReportOnly ? Color.purple : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            VStack(alignment: .trailing, spacing: 1) {
+                if usage.hasScanData {
+                    Text("\(usage.itemCount) items")
+                        .font(.caption2).bold()
+                    Text(ScourFormat.bytes(usage.bytes))
+                        .font(.caption2).foregroundStyle(.secondary)
+                    if usage.safeItemCount > 0 {
+                        Text("\(usage.safeItemCount) safe · \(ScourFormat.bytes(usage.safeBytes))")
+                            .font(.caption2).foregroundStyle(.green)
+                    }
+                } else {
+                    Text("—")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .help(d.detail)
+    }
+
+    private func categoryOptInStateText(_ d: CategoryDescriptor) -> String {
+        if d.isReportOnly {
+            return "Report-only — visible for totals, never selectable or deleted"
+        }
+        if d.requiresExplicitAgeRule {
+            if vm.scanPreferences.trashEnabled {
+                if let days = vm.scanPreferences.trashAgeDays, days > 0 {
+                    return "Explicit opt-in on with age rule \(days)d (--category trash --older-than \(days))"
+                }
+                return "Opt-in on but blocked: enter a positive age rule (> 0 days)"
+            }
+            return "Off by default — explicit --category trash plus --older-than N (> 0) required"
+        }
+        if d.requiresExplicitCategory {
+            let on = vm.scanPreferences.enabledOptInCategories.contains(d.id)
+            if !on {
+                return "Opt-in off — requires explicit --category \(d.id)\(d.requiresGlobalCachesOptIn ? " + global caches opt-in" : "")"
+            }
+            if d.requiresGlobalCachesOptIn && !vm.scanPreferences.includeGlobalCaches {
+                return "Category selected, but global scope opt-in is still off (double opt-in not met)"
+            }
+            return "Double opt-in met — --category \(d.id) + global scope enabled"
+        }
+        if d.requiresGlobalCachesOptIn {
+            return vm.scanPreferences.includeGlobalCaches
+                ? "Default category, global scope opt-in on"
+                : "Default category, global scope opt-in off"
+        }
+        return "Default category (root scope)"
+    }
+
+    private func tagBadge(_ text: String, tint: Color) -> some View {
+        Text(text)
+            .font(.caption2)
+            .foregroundStyle(tint)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 1)
+            .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+    }
+
     @ViewBuilder
     private func scanResults(_ result: ScanResult) -> some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -258,7 +456,13 @@ struct PanelView: View {
             ForEach(scourCategoryGroups(result.items)) { group in
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Text(group.category).font(.caption).bold()
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(group.label).font(.caption).bold()
+                            Text(group.category).font(.caption2).monospaced().foregroundStyle(.secondary)
+                        }
+                        if group.isReportOnly {
+                            tagBadge("report-only", tint: .purple)
+                        }
                         Spacer()
                         Text("\(group.items.count) items · \(ScourFormat.bytes(group.totalBytes))")
                             .font(.caption2).foregroundStyle(.secondary)
@@ -267,6 +471,11 @@ struct PanelView: View {
                                 .font(.caption2).bold()
                                 .foregroundStyle(.green)
                         }
+                    }
+                    if group.isReportOnly {
+                        Text("Visible for reporting only — never selectable or deleted by scour.")
+                            .font(.caption2)
+                            .foregroundStyle(.purple)
                     }
                     ForEach(group.items) { item in
                         BrowseItemRow(item: item)
@@ -496,12 +705,14 @@ private struct BrowseItemRow: View {
     }
 
     private var iconName: String {
+        if item.isReportOnly { return "eye.fill" }
         if item.isProtected { return "shield.fill" }
         if item.safe { return "checkmark.circle.fill" }
         return "lock.fill"
     }
 
     private var iconTint: Color {
+        if item.isReportOnly { return .purple }
         if item.isProtected { return .orange }
         if item.safe { return .green }
         return .secondary
@@ -510,6 +721,9 @@ private struct BrowseItemRow: View {
     @ViewBuilder
     private var badges: some View {
         HStack(spacing: 4) {
+            if item.isReportOnly {
+                badge("Report-only")
+            }
             if item.isProtected {
                 badge("Protected")
             }
@@ -518,6 +732,29 @@ private struct BrowseItemRow: View {
             }
             if let containedBy = item.containedBy {
                 badge("in \(containedBy)")
+            }
+            if let browser = item.browser {
+                badge(browser)
+            }
+            if item.browserRunning == true {
+                badge("browser running")
+            }
+            if let installerType = item.installerType {
+                badge(".\(installerType)")
+            }
+            if let simulator = item.simulator {
+                badge(simulator.stateKnown == true ? (simulator.state ?? "state unknown") : "state unknown")
+            }
+            if let deviceName = item.deviceName {
+                badge(deviceName)
+            }
+            if item.category == "orphan-leftover" {
+                if let owner = item.ownerAppName {
+                    badge("owner: \(owner)")
+                }
+                if let basis = item.matchBasis {
+                    badge(basis)
+                }
             }
             if item.scope == "global" {
                 badge("global")
