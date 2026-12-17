@@ -1,0 +1,1387 @@
+#!/usr/bin/env python3
+"""Head-to-head dry-run comparison harness: Mole (`mo`) vs scour.
+
+SAFETY CONTRACT (do not weaken):
+  * Only `mo clean --dry-run`, `mo purge --dry-run`, `mo installer --dry-run`
+    and `scour clean --json` (WITHOUT `--apply`) are ever constructed here.
+  * `assert_safe_argv()` refuses any argv containing apply/confirm flags and
+    requires the dry-run flags; there is no generic "run this command" mode.
+  * Child processes get stdin=/dev/null, a hard timeout, NO_COLOR=1 and
+    MOLE_TEST_NO_AUTH=1, and a temporary PATH shim that blocks `sudo` and
+    `osascript` (credential prompts abort instead of appearing).
+  * Raw stdout/stderr, mo's preview list and metadata containing personal paths
+    go to an untracked directory (default bench/results/...). Only the
+    redacted report is intended for a PR.
+
+Subcommands:
+  collect  Run mo dry-runs FIRST, then scour dry-run immediately after.
+  report   Parse collected raw files and emit a redacted markdown scorecard
+           (plus a local-only details markdown next to the raw data).
+
+Usage:
+  python3 bench/mo-parity/mo_parity.py collect \
+      --out bench/results/mo-parity-$(date -u +%Y%m%dT%H%M%SZ) \
+      [--scour-bin implementations/swift-cpp/.build/release/scour] \
+      [--max-load 25] [--timeout 600] [--categories cat1,cat2] [--force]
+
+  python3 bench/mo-parity/mo_parity.py report \
+      --raw bench/results/mo-parity-20261217T210000Z \
+      --out bench/mo-parity/REPORT.md
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import datetime as _dt
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_SCOUR_BIN = REPO_ROOT / "implementations/swift-cpp/.build/release/scour"
+RAW_FILES = {
+    "mo_clean_stdout": "mo-clean.stdout.txt",
+    "mo_clean_stderr": "mo-clean.stderr.txt",
+    "mo_clean_list": "mo-clean-list.txt",
+    "mo_purge_stdout": "mo-purge.stdout.txt",
+    "mo_purge_stderr": "mo-purge.stderr.txt",
+    "mo_purge_list": "mo-purge-export-list.txt",
+    "mo_installer_stdout": "mo-installer.stdout.txt",
+    "mo_installer_stderr": "mo-installer.stderr.txt",
+    "scour_stdout": "scour.json",
+    "scour_stderr": "scour.stderr.txt",
+    "mo_help": "mo-help.txt",
+    "mo_version": "mo-version.txt",
+    "scour_version": "scour-version.txt",
+}
+ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[()][A-Za-z0-9]|[=>])")
+SIZE_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*(B|KB|MB|GB|TB)$", re.IGNORECASE)
+
+# Categories known at the launch of this harness (base v1 + PR #17 v1.1).
+BASE_CATEGORIES = [
+    "derived-data", "xcresult", "swift-build", "rust-target", "node-modules",
+    "next-build", "git-worktree", "scratch-clone", "homebrew-cache",
+    "cargo-cache", "npm-cache", "pnpm-store", "python-cache",
+]
+V11_CATEGORIES = {
+    "simulator", "xctest-device", "device-support", "gradle-cache",
+    "maven-cache", "bun-cache", "library-caches", "library-logs",
+}
+ALL_KNOWN_CATEGORIES = set(BASE_CATEGORIES) | V11_CATEGORIES
+CATEGORY_ORDER = BASE_CATEGORIES + [
+    "simulator", "xctest-device", "device-support", "gradle-cache",
+    "maven-cache", "bun-cache", "library-caches", "library-logs",
+    "trash", "installer-leftovers", "app-caches", "system-caches",
+    "orphan-leftovers", "other/out-of-scope",
+]
+
+TRASH_REASON = "behavior: Trash default-on in mo; scour never defaults to Trash"
+
+
+# ---------------------------------------------------------------------------
+# Parsing helpers
+# ---------------------------------------------------------------------------
+
+def strip_ansi(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return ANSI_RE.sub("", text)
+
+
+def clean_stdout(text: str) -> List[str]:
+    """Strip ANSI and carriage-return spinner redraws, return lines."""
+    text = strip_ansi(text)
+    lines: List[str] = []
+    for line in text.split("\n"):
+        # Some spinner output uses bare \r before ANSI stripping; keep the tail.
+        if "\r" in line:
+            line = line.split("\r")[-1]
+        lines.append(line.rstrip())
+    return lines
+
+
+def parse_human_size(human: Optional[str]) -> Optional[int]:
+    """Parse mo's bytes_to_human output (base-10 units) to an approximate byte count."""
+    if human is None:
+        return None
+    h = human.strip().replace(" ", "")
+    m = SIZE_RE.match(h)
+    if not m:
+        return None
+    value = float(m.group(1))
+    unit = m.group(2).upper()
+    mult = {"B": 1, "KB": 1_000, "MB": 1_000_000,
+            "GB": 1_000_000_000, "TB": 1_000_000_000_000}[unit]
+    return int(round(value * mult))
+
+
+def normalize_path(path: Optional[str]) -> Optional[str]:
+    if path is None:
+        return None
+    p = path.strip()
+    if not p:
+        return None
+    p = re.sub(r"/+$", "", p)
+    if not p:
+        p = "/"
+    if p.startswith("/private/tmp/"):
+        p = "/tmp/" + p[len("/private/tmp/"):]
+    if p.startswith("/private/var/"):
+        p = "/var/" + p[len("/private/var/"):]
+    return p
+
+
+def basename(path: Optional[str]) -> str:
+    if not path:
+        return ""
+    return path.rstrip("/").rsplit("/", 1)[-1]
+
+
+@dataclasses.dataclass
+class MoItem:
+    origin: str                 # mo-clean | mo-purge | mo-installer
+    section: str
+    path: Optional[str]
+    bytes: Optional[int] = None
+    human: Optional[str] = None
+    nested_count: int = 1
+    covered_by: Optional[str] = None
+    unknown_size: bool = False
+    name: Optional[str] = None  # installer rows lack a full path in non-TTY output
+    source: Optional[str] = None
+
+
+@dataclasses.dataclass
+class ScourItem:
+    path: str
+    category: str
+    bytes: int
+    safe: bool
+    reason: str
+    scope: str = ""
+    age_days: int = -1
+    file_count: int = 0
+    contained_by: Optional[str] = None
+    prune_only: bool = False
+
+
+def parse_mo_clean_preview(text: str) -> List[MoItem]:
+    """Parse ~/.config/mole/clean-list.txt written by `mo clean --dry-run`."""
+    items: List[MoItem] = []
+    section = "clean"
+    for raw in strip_ansi(text).split("\n"):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r"^===\s*(.+?)\s*===$", line)
+        if m:
+            section = m.group(1).strip()
+            continue
+        if "  # " not in line:
+            continue
+        path, meta = line.split("  # ", 1)
+        path = path.strip()
+        if not path:
+            continue
+        meta = meta.strip()
+        covered_by: Optional[str] = None
+        m = re.search(r",\s*counted under\s+(.+)$", meta)
+        if m:
+            covered_by = normalize_path(m.group(1).strip())
+            meta = meta[:m.start()].rstrip()
+        nested = 1
+        m = re.search(r",\s*(\d+)\s+items?$", meta)
+        if m and not m.group(0).startswith(", size"):
+            nested = int(m.group(1))
+            meta = meta[:m.start()].rstrip()
+        unknown = False
+        human: Optional[str] = None
+        size_bytes: Optional[int] = None
+        if meta.lower() in ("size unknown", "unknown"):
+            unknown = True
+        else:
+            token = meta.split(",", 1)[0].strip()
+            human = token
+            size_bytes = parse_human_size(token)
+            if size_bytes is None:
+                unknown = True
+        items.append(MoItem(
+            origin="mo-clean", section=section, path=path,
+            bytes=size_bytes, human=human, nested_count=nested,
+            covered_by=covered_by, unknown_size=unknown,
+        ))
+    return items
+
+
+_DRY_RUN_LINE_RE = re.compile(
+    r"\[DRY RUN\]\s+(.+?),\s*([0-9]+(?:\.[0-9]+)?\s*(?:B|KB|MB|GB|TB))\s*$",
+    re.IGNORECASE,
+)
+
+
+def parse_mo_purge_stdout(text: str) -> List[MoItem]:
+    """Parse `[DRY RUN] <path>, <size>` lines from `mo purge --dry-run`."""
+    items: List[MoItem] = []
+    section = "Project artifacts (mo purge)"
+    for line in clean_stdout(text):
+        m = _DRY_RUN_LINE_RE.search(line)
+        if not m:
+            continue
+        path = m.group(1).strip()
+        human = m.group(2).strip()
+        items.append(MoItem(
+            origin="mo-purge", section=section, path=path,
+            bytes=parse_human_size(human), human=human,
+        ))
+    return items
+
+
+_INSTALLER_ROW_RE = re.compile(
+    r"^\s{2}(.+?)\s+([0-9]+(?:\.[0-9]+)?\s*(?:B|KB|MB|GB|TB))\s+\|\s+(.+?)\s*$",
+    re.IGNORECASE,
+)
+
+
+def parse_mo_installer_stdout(text: str) -> List[MoItem]:
+    """Parse `mo installer --dry-run` non-TTY rows: `  name  size | source`."""
+    items: List[MoItem] = []
+    for line in clean_stdout(text):
+        m = _INSTALLER_ROW_RE.match(line)
+        if not m:
+            continue
+        name = m.group(1).strip()
+        human = m.group(2).strip()
+        source = m.group(3).strip()
+        items.append(MoItem(
+            origin="mo-installer", section="Installers (mo installer)",
+            path=None, name=name, bytes=parse_human_size(human), human=human,
+            source=source,
+        ))
+    return items
+
+
+def parse_scour_json(text: str) -> dict:
+    data = json.loads(text)
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        raise ValueError("unsupported scour JSON (expected schema_version 1)")
+    return data
+
+
+def scour_items_from_json(data: dict) -> List[ScourItem]:
+    out: List[ScourItem] = []
+    for raw in data.get("items", []):
+        out.append(ScourItem(
+            path=normalize_path(raw.get("path", "")) or "",
+            category=str(raw.get("category", "unknown")),
+            bytes=int(raw.get("bytes", 0)),
+            safe=bool(raw.get("safe", False)),
+            reason=str(raw.get("reason", "")),
+            scope=str(raw.get("scope", "")),
+            age_days=int(raw.get("age_days", -1)),
+            file_count=int(raw.get("file_count", 0)),
+            contained_by=normalize_path(raw.get("contained_by")),
+            prune_only=bool(raw.get("prune_only", False)),
+        ))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Collection (mo dry-runs first, scour dry-run immediately after)
+# ---------------------------------------------------------------------------
+
+def utc_now() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def load_avg() -> List[float]:
+    try:
+        return [round(x, 2) for x in os.getloadavg()]
+    except OSError:
+        return []
+
+
+def disk_free_bytes(path: str = "/") -> Optional[int]:
+    try:
+        r = subprocess.run(["/bin/df", "-Pk", path], capture_output=True,
+                           text=True, timeout=10)
+        lines = [l for l in r.stdout.splitlines() if l.strip()]
+        if len(lines) >= 2:
+            cols = lines[-1].split()
+            if len(cols) >= 4 and cols[3].isdigit():
+                return int(cols[3]) * 1024
+    except Exception:
+        pass
+    return None
+
+
+def run_text(argv: Sequence[str], timeout: int = 15, env: Optional[dict] = None) -> Tuple[int, str, str]:
+    try:
+        r = subprocess.run(list(argv), capture_output=True, text=True,
+                           timeout=timeout, stdin=subprocess.DEVNULL, env=env)
+        return r.returncode, r.stdout, r.stderr
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 127, "", str(e)
+
+
+def discover_mo_purge_roots(mo_bin: str, home: Path) -> List[str]:
+    """mo purge search roots: configured purge_paths if present, else help defaults."""
+    roots: List[str] = []
+    cfg = home / ".config/mole/purge_paths"
+    if cfg.is_file():
+        try:
+            for line in cfg.read_text(errors="replace").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                s = os.path.expanduser(s)
+                if os.path.isdir(s):
+                    roots.append(os.path.realpath(s))
+        except OSError:
+            pass
+    if roots:
+        # de-dup preserving order
+        seen = set()
+        return [r for r in roots if not (r in seen or seen.add(r))]
+    rc, out, _ = run_text([mo_bin, "purge", "--help"], timeout=15)
+    if rc == 0:
+        for line in out.splitlines():
+            m = re.match(r"^\s*\*\s+(/\S.*?)\s*$", line)
+            if m:
+                p = os.path.expanduser(m.group(1))
+                if os.path.isdir(p):
+                    roots.append(os.path.realpath(p))
+    seen = set()
+    return [r for r in roots if not (r in seen or seen.add(r))]
+
+
+def merged_pr_state(limit: int = 50) -> dict:
+    """Lightweight gh query used to label the merged set at run time."""
+    out: dict = {"queried_at_utc": utc_now(), "available": False,
+                 "merged": [], "open": [], "prs": []}
+    try:
+        r = subprocess.run(
+            ["gh", "pr", "list", "--state", "all", "--limit", str(limit),
+             "--json", "number,state,title,mergedAt,updatedAt"],
+            capture_output=True, text=True, timeout=30,
+            stdin=subprocess.DEVNULL, cwd=str(REPO_ROOT),
+        )
+        if r.returncode != 0:
+            out["error"] = r.stderr.strip()[:300]
+            return out
+        prs = json.loads(r.stdout)
+        out["available"] = True
+        out["prs"] = prs
+        out["merged"] = sorted(p["number"] for p in prs if p.get("state") == "MERGED")
+        out["open"] = sorted(p["number"] for p in prs if p.get("state") == "OPEN")
+    except Exception as e:
+        out["error"] = str(e)[:300]
+    return out
+
+
+def assert_safe_argv(name: str, argv: Sequence[str]) -> None:
+    """Hard safety gate: refuse anything that could mutate or prompt."""
+    argv = list(argv)
+    forbidden = {"--apply", "--yes", "--permanent", "--with-data", "--selection-file", "--path"}
+    for a in argv:
+        if a in forbidden or a.startswith("--selection-file=") or a.startswith("--path="):
+            raise RuntimeError(f"refusing forbidden argument in {name}: {a}")
+    if name.startswith("mo "):
+        if "--dry-run" not in argv:
+            raise RuntimeError(f"refusing {name}: --dry-run missing")
+        if name == "mo clean" and any(a in ("--whitelist", "--external") for a in argv):
+            raise RuntimeError("refusing mutating/interactive mo clean flag")
+    if name == "scour":
+        if len(argv) < 2 or argv[1] not in ("clean", "scan"):
+            raise RuntimeError("refusing non-scan/clean scour command")
+        if "--json" not in argv:
+            raise RuntimeError("scour command must request --json")
+    if any("sudo" in os.path.basename(a) for a in argv[:1]):
+        raise RuntimeError("refusing to launch sudo")
+
+
+def _write_shims(shim_dir: Path) -> None:
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    log = shim_dir / "blocked-commands.log"
+    for tool in ("sudo", "osascript"):
+        script = shim_dir / tool
+        script.write_text(
+            "#!/bin/sh\n"
+            f"printf 'blocked %s %s\\n' '{tool}' \"$*\" >> '{log}'\n"
+            "echo 'mo-parity harness: interactive credential helper blocked' >&2\n"
+            "exit 1\n"
+        )
+        script.chmod(0o755)
+    log.touch()
+
+
+def _run_capture(argv: List[str], out_path: Path, err_path: Path, timeout: int,
+                 env: dict, cwd: Path) -> dict:
+    start_wall = utc_now()
+    start_mono = time.monotonic()
+    timed_out = False
+    returncode = None
+    with open(out_path, "wb") as out_f, open(err_path, "wb") as err_f:
+        proc = subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f,
+            env=env, cwd=str(cwd), start_new_session=True,
+        )
+        try:
+            returncode = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+            returncode = 124
+    duration = round(time.monotonic() - start_mono, 3)
+    return {
+        "start_utc": start_wall,
+        "end_utc": utc_now(),
+        "duration_s": duration,
+        "returncode": returncode,
+        "timed_out": timed_out,
+        "timeout_s": timeout,
+    }
+
+
+def cmd_collect(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out).resolve()
+    if out_dir.exists() and any(out_dir.iterdir()) and not args.force:
+        print(f"error: raw output dir not empty: {out_dir} (use --force)", file=sys.stderr)
+        return 2
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    mo_bin = shutil.which(args.mo_bin) if not os.path.isabs(args.mo_bin) else args.mo_bin
+    if not mo_bin or not os.access(mo_bin, os.X_OK):
+        print("error: mo not found/executable; NOT installing it (needs Will). "
+              "Pass --mo-bin if installed elsewhere.", file=sys.stderr)
+        return 2
+    scour_bin = str(Path(args.scour_bin).resolve())
+    if not os.access(scour_bin, os.X_OK):
+        print(f"error: scour binary not executable: {scour_bin}\n"
+              "build it first (serialized with /tmp/scour-build.lock)", file=sys.stderr)
+        return 2
+
+    la = load_avg()
+    if la and la[0] > args.max_load and not args.force:
+        print(f"error: load gate closed: 1-min load {la[0]} > {args.max_load}; "
+              "wait for a calmer window (or pass --force and label timing invalid)",
+              file=sys.stderr)
+        return 3
+
+    home = Path.home()
+    shim_dir = Path(tempfile.mkdtemp(prefix="mo-parity-shim-"))
+    _write_shims(shim_dir)
+    env = os.environ.copy()
+    env["PATH"] = f"{shim_dir}:{env.get('PATH', '/usr/bin:/bin')}"
+    env["NO_COLOR"] = "1"
+    env["TERM"] = "dumb"
+    env["MOLE_TEST_NO_AUTH"] = "1"
+    env.pop("MOLE_DRY_RUN", None)
+    env.pop("MOLE_PURGE_YES", None)
+
+    meta: dict = {
+        "schema_version": 1,
+        "collected_at_utc": utc_now(),
+        "host": {
+            "macos": platform.mac_ver()[0] or platform.platform(),
+            "arch": platform.machine(),
+            "python": platform.python_version(),
+            "home": str(home),
+            "load_before": la,
+            "disk_free_before_bytes": disk_free_bytes("/"),
+        },
+        "mo": {"bin": mo_bin, "version": None, "help_flags": {}},
+        "scour": {"bin": scour_bin, "version": None, "git_head": None,
+                  "git_branch": None, "git_dirty": None},
+        "environment": {
+            "NO_COLOR": "1", "TERM": "dumb", "MOLE_TEST_NO_AUTH": "1",
+            "stdin": "/dev/null",
+            "sudo_and_osascript": "blocked via PATH shim",
+            "dry_run_only": True,
+        },
+        "safety": {"apply_used": False, "deletions": 0, "uninstaller": "excluded by design"},
+        "load_gate": {"max_load_1min": args.max_load, "closed": False,
+                      "load_before": la},
+        "commands": [],
+        "commands_display": [],
+        "merged_prs_start": merged_pr_state(),
+        "mo_clean_list": {},
+        "aborted": None,
+    }
+
+    # Preflight metadata (help/version only; no scans, no sudo).
+    rc, ver, verr = run_text([mo_bin, "--version"], timeout=15)
+    (out_dir / RAW_FILES["mo_version"]).write_text(ver + (("\n[stderr]\n" + verr) if verr else ""))
+    meta["mo"]["version"] = ver.splitlines()[0].strip() if ver.strip() else None
+    _, help_out, _ = run_text([mo_bin, "--help"], timeout=15)
+    (out_dir / RAW_FILES["mo_help"]).write_text(help_out)
+    for sub in ("clean", "purge", "installer"):
+        rc, out, _ = run_text([mo_bin, sub, "--help"], timeout=15)
+        meta["mo"]["help_flags"][sub] = {
+            "returncode": rc,
+            "has_dry_run": "--dry-run" in out,
+            "help": out,
+        }
+    rc, sver, sverr = run_text([scour_bin, "--version"], timeout=15)
+    (out_dir / RAW_FILES["scour_version"]).write_text(sver + (("\n[stderr]\n" + sverr) if sverr else ""))
+    meta["scour"]["version"] = sver.strip() or None
+    for key, gargs in (("git_head", ["git", "rev-parse", "HEAD"]),
+                       ("git_branch", ["git", "rev-parse", "--abbrev-ref", "HEAD"]),
+                       ("git_dirty", ["git", "status", "--porcelain"])):
+        rc, out, _ = run_text(gargs, timeout=10, env=env)
+        meta["scour"][key] = out.strip() if rc == 0 else None
+
+    mo_roots = discover_mo_purge_roots(mo_bin, home)
+    meta["mo_purge_roots_count"] = len(mo_roots)
+    meta["mo_purge_roots"] = mo_roots  # raw/local only
+
+    # Back up mo's preview list (mo clean/purge write it even in dry-run).
+    preview_path = home / ".config/mole/clean-list.txt"
+    preview_existed = preview_path.is_file()
+    preview_backup = preview_path.read_bytes() if preview_existed else None
+    meta["mo_clean_list"] = {
+        "path": str(preview_path),
+        "existed_before": preview_existed,
+        "restored": False,
+    }
+
+    categories = [c.strip() for c in (args.categories or "").split(",") if c.strip()]
+    mo_commands: List[Tuple[str, List[str], dict]] = [
+        ("mo clean", [mo_bin, "clean", "--dry-run"], {
+            "stdout": RAW_FILES["mo_clean_stdout"],
+            "stderr": RAW_FILES["mo_clean_stderr"],
+            "preview": RAW_FILES["mo_clean_list"],
+        }),
+        ("mo purge", [mo_bin, "purge", "--dry-run"], {
+            "stdout": RAW_FILES["mo_purge_stdout"],
+            "stderr": RAW_FILES["mo_purge_stderr"],
+            "preview": RAW_FILES["mo_purge_list"],
+        }),
+        ("mo installer", [mo_bin, "installer", "--dry-run"], {
+            "stdout": RAW_FILES["mo_installer_stdout"],
+            "stderr": RAW_FILES["mo_installer_stderr"],
+        }),
+    ]
+    scour_argv = [scour_bin, "clean", "--json", "--include-global-caches"]
+    if categories:
+        scour_argv += ["--category", ",".join(categories)]
+    for root in mo_roots:
+        scour_argv += ["--root", root]
+    scour_display = "scour clean --json --include-global-caches"
+    if categories:
+        scour_display += " --category <" + ",".join(categories) + ">"
+    scour_display += f" --root <each existing mo purge root: {len(mo_roots)} roots>"
+
+    display_map = {
+        "mo clean": "mo clean --dry-run",
+        "mo purge": "mo purge --dry-run",
+        "mo installer": "mo installer --dry-run",
+        "scour": scour_display,
+    }
+
+    try:
+        for name, argv, files in mo_commands:
+            assert_safe_argv(name, argv)
+            record = {
+                "name": name,
+                "argv": argv,
+                "display": display_map[name],
+                "stdout_file": files["stdout"],
+                "stderr_file": files["stderr"],
+                "load_before": load_avg(),
+                "disk_free_before_bytes": disk_free_bytes("/"),
+            }
+            result = _run_capture(argv, out_dir / files["stdout"],
+                                  out_dir / files["stderr"], args.timeout, env, REPO_ROOT)
+            record.update(result)
+            record["load_after"] = load_avg()
+            record["disk_free_after_bytes"] = disk_free_bytes("/")
+            if "preview" in files:
+                preview_bytes = preview_path.read_bytes() if preview_path.is_file() else None
+                if preview_bytes is not None:
+                    (out_dir / files["preview"]).write_bytes(preview_bytes)
+                    record["preview_file"] = files["preview"]
+                    record["preview_bytes"] = len(preview_bytes)
+                else:
+                    record["preview_file"] = None
+                    record["preview_bytes"] = 0
+            meta["commands"].append(record)
+            meta["commands_display"].append(display_map[name])
+            if result["timed_out"]:
+                meta["aborted"] = f"{name} timed out after {args.timeout}s"
+                break
+
+        if not meta["aborted"]:
+            assert_safe_argv("scour", scour_argv)
+            record = {
+                "name": "scour",
+                "argv": scour_argv,
+                "display": display_map["scour"],
+                "stdout_file": RAW_FILES["scour_stdout"],
+                "stderr_file": RAW_FILES["scour_stderr"],
+                "load_before": load_avg(),
+                "disk_free_before_bytes": disk_free_bytes("/"),
+            }
+            result = _run_capture(scour_argv, out_dir / RAW_FILES["scour_stdout"],
+                                  out_dir / RAW_FILES["scour_stderr"], args.timeout,
+                                  env, REPO_ROOT)
+            record.update(result)
+            record["load_after"] = load_avg()
+            record["disk_free_after_bytes"] = disk_free_bytes("/")
+            meta["commands"].append(record)
+            meta["commands_display"].append(display_map["scour"])
+        else:
+            meta["commands_display"].append(scour_display + " (NOT RUN: previous command timed out)")
+    finally:
+        # Restore user's pre-existing preview list (or remove one we created).
+        try:
+            if preview_existed and preview_backup is not None:
+                preview_path.parent.mkdir(parents=True, exist_ok=True)
+                preview_path.write_bytes(preview_backup)
+                meta["mo_clean_list"]["restored"] = True
+            elif not preview_existed and preview_path.exists():
+                preview_path.unlink()
+                meta["mo_clean_list"]["restored"] = True
+            else:
+                meta["mo_clean_list"]["restored"] = True
+        except OSError as e:
+            meta["mo_clean_list"]["restore_error"] = str(e)
+        blocked = shim_dir / "blocked-commands.log"
+        if blocked.is_file():
+            meta["blocked_credential_helper_calls"] = blocked.read_text(errors="replace").splitlines()
+        shutil.rmtree(shim_dir, ignore_errors=True)
+
+    meta["merged_prs_end"] = merged_pr_state()
+    meta["host"]["load_after"] = load_avg()
+    meta["host"]["disk_free_after_bytes"] = disk_free_bytes("/")
+    meta["finished_at_utc"] = utc_now()
+    (out_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    print(f"raw output: {out_dir}")
+    if meta["aborted"]:
+        print(f"aborted: {meta['aborted']}", file=sys.stderr)
+        return 4
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Comparison / classification
+# ---------------------------------------------------------------------------
+
+def fmt_bytes(n: Optional[int]) -> str:
+    if n is None:
+        return "—"
+    if n == 0:
+        return "0 B"
+    sign = "-" if n < 0 else ""
+    n = abs(n)
+    for unit, div in (("TB", 1_000_000_000_000), ("GB", 1_000_000_000),
+                      ("MB", 1_000_000), ("KB", 1_000)):
+        if n >= div:
+            return f"{sign}{n / div:.2f} {unit}"
+    return f"{sign}{n} B"
+
+
+def infer_category(path: Optional[str], section: str = "",
+                   origin: str = "") -> str:
+    if not path:
+        if origin == "mo-installer":
+            return "installer-leftovers"
+        return "other/out-of-scope"
+    p = path.rstrip("/")
+    name = basename(p)
+    sec = section.lower()
+    low = p.lower()
+    if "/.trash/" in low or p.endswith("/.Trash") or "trash" in sec:
+        return "trash"
+    if low.startswith(("/library/", "/system/", "/private/var/")):
+        return "system-caches"
+    if "/library/developer/xcode/deriveddata/" in low:
+        return "derived-data"
+    if name.endswith(".xcresult"):
+        return "xcresult"
+    if name == ".build":
+        return "swift-build"
+    if name == "target":
+        return "rust-target"
+    if name == "node_modules":
+        return "node-modules"
+    if name == ".next":
+        return "next-build"
+    if "/library/caches/homebrew" in low:
+        return "homebrew-cache"
+    if "/.cargo/registry/cache" in low or "/.cargo/git/checkouts" in low:
+        return "cargo-cache"
+    if "/.npm/_cacache" in low or low.endswith("/.npm"):
+        return "npm-cache"
+    if "/pnpm/store" in low or "/.pnpm-store" in low:
+        return "pnpm-store"
+    if "/.cache/uv" in low or "/library/caches/pip" in low:
+        return "python-cache"
+    if "/.gradle/caches" in low:
+        return "gradle-cache"
+    if "/.m2/repository" in low:
+        return "maven-cache"
+    if "/.bun/install/cache" in low:
+        return "bun-cache"
+    if "/coresimulator/devices/" in low:
+        return "simulator"
+    if "xctestdevices" in low:
+        return "xctest-device"
+    if "/devicesupport/" in low:
+        return "device-support"
+    if "/library/logs/" in low:
+        return "library-logs"
+    if low.startswith("/library/caches/"):
+        return "system-caches"
+    if "/library/caches/" in low:
+        return "app-caches"
+    if re.search(r"\.(dmg|pkg|iso|xip|zip)$", name, re.IGNORECASE):
+        return "installer-leftovers"
+    if ("/library/application support/" in low or "/library/containers/" in low
+            or "/library/group containers/" in low):
+        return "orphan-leftovers"
+    if low.startswith("/library/") or low.startswith("/system/") or low.startswith("/private/var/"):
+        return "system-caches"
+    return "other/out-of-scope"
+
+
+def under_path(path: str, parent: str) -> bool:
+    p = normalize_path(path) or ""
+    a = normalize_path(parent) or ""
+    return p == a or p.startswith(a.rstrip("/") + "/")
+
+
+def inside_scour_scope(path: str, roots: Sequence[str], home: str) -> bool:
+    for r in roots:
+        if under_path(path, r):
+            return True
+    global_rel = [
+        "Library/Developer/Xcode/DerivedData", "Library/Caches/Homebrew",
+        ".cargo/registry/cache", ".cargo/git/checkouts", ".npm/_cacache",
+        "Library/pnpm/store", ".cache/uv", "Library/Caches/pip",
+        ".gradle/caches", ".m2/repository", ".bun/install/cache",
+        "Library/Caches", "Library/Logs",
+    ]
+    for rel in global_rel:
+        if under_path(path, os.path.join(home, rel)):
+            return True
+    return False
+
+
+def classify_mo_only(item: MoItem, merged: Sequence[int], roots: Sequence[str],
+                     home: str) -> str:
+    path = item.path
+    expected = infer_category(path, item.section, item.origin)
+    if expected == "trash":
+        return TRASH_REASON
+    if expected == "installer-leftovers":
+        return ("missing-category: installer leftovers (PR #20 not merged)"
+                if 20 not in merged else
+                "candidate-gap: installer leftovers in supported category")
+    if path is None:
+        return "out-of-scope: mo installer row not matchable to a path"
+    low = path.lower()
+    if low.startswith("/library/") or low.startswith("/system/") or low.startswith("/private/var/"):
+        return "system-scope-needs-sudo (mo skips in no-sudo non-interactive dry-run)"
+    if expected in V11_CATEGORIES:
+        if 17 not in merged:
+            return f"missing-category: {expected} (PR #17 not merged)"
+        return f"scour-not-listed: {expected} (opt-in category merged; guard/age/scope difference?)"
+    if expected == "app-caches":
+        if 20 not in merged:
+            return "out-of-scope: app/browser caches (PR #20 not merged)"
+        return "mo-more-aggressive: app/browser cache (scour library-caches guards running/age)"
+    if expected == "orphan-leftovers":
+        if 24 not in merged:
+            return "out-of-scope: orphan app leftovers (PR #24 not merged)"
+        return "mo-more-aggressive: orphan app leftovers (scour guards/age differ)"
+    if expected in BASE_CATEGORIES:
+        if inside_scour_scope(path, roots, home):
+            return f"scour-not-listed: {expected} inside scour scope (candidate gap or guard/age difference)"
+        return f"outside-scour-roots: {expected} (mo scanned a root scour was not given)"
+    if item.origin == "mo-purge":
+        return "mo-more-aggressive: project artifact scour did not classify/scan"
+    return "out-of-scope: mo general cleanup (no scour equivalent)"
+
+
+def classify_scour_only(item: ScourItem, merged: Sequence[int]) -> str:
+    if not item.safe:
+        reason = (item.reason or "unsafe").replace("\n", " ")[:80]
+        return f"scour-lists-unsafe: mo did not list/propose it ({reason})"
+    if item.category in V11_CATEGORIES:
+        return f"mo-scope-narrower: scour opt-in category {item.category} not reported by mo dry-runs"
+    return f"mo-scope-narrower: scour covers {item.category}, mo dry-runs did not report this path"
+
+
+@dataclasses.dataclass
+class Match:
+    mo: MoItem
+    scour: List[ScourItem]
+    kind: str  # exact | scour-ancestor | mo-ancestor | basename
+
+    @property
+    def all_safe(self) -> bool:
+        return bool(self.scour) and all(s.safe for s in self.scour)
+
+    @property
+    def category(self) -> str:
+        cats = {s.category for s in self.scour}
+        return self.scour[0].category if len(cats) == 1 else "mixed"
+
+
+def build_comparison(mo_items: List[MoItem], scour_data: dict,
+                     merged: Sequence[int], home: str = "") -> dict:
+    scour_items = scour_items_from_json(scour_data)
+    primary = [s for s in scour_items if not s.contained_by]
+    contained = [s for s in scour_items if s.contained_by]
+    active_mo = [m for m in mo_items if not m.covered_by]
+    contained_mo = [m for m in mo_items if m.covered_by]
+
+    used = set()
+    matches: List[Match] = []
+    mo_only: List[MoItem] = []
+    by_path: Dict[str, List[int]] = {}
+    for i, s in enumerate(primary):
+        by_path.setdefault(s.path, []).append(i)
+
+    for m in active_mo:
+        matched = False
+        if m.path:
+            p = normalize_path(m.path) or ""
+            exact = [i for i in by_path.get(p, []) if i not in used]
+            if exact:
+                i = exact[0]
+                used.add(i)
+                matches.append(Match(m, [primary[i]], "exact"))
+                matched = True
+            else:
+                # scour item is ancestor of mo path
+                anc = [i for i, s in enumerate(primary)
+                       if i not in used and under_path(p, s.path) and p != s.path]
+                if anc:
+                    i = max(anc, key=lambda k: len(primary[k].path))
+                    used.add(i)
+                    matches.append(Match(m, [primary[i]], "scour-ancestor"))
+                    matched = True
+                else:
+                    # mo item is ancestor of one or more scour items
+                    desc = [i for i, s in enumerate(primary)
+                            if i not in used and under_path(s.path, p) and s.path != p]
+                    if desc:
+                        for i in desc:
+                            used.add(i)
+                        matches.append(Match(m, [primary[i] for i in desc], "mo-ancestor"))
+                        matched = True
+        elif m.name:
+            cands = [i for i, s in enumerate(primary)
+                     if i not in used and basename(s.path) == m.name]
+            if cands:
+                i = cands[0]
+                used.add(i)
+                matches.append(Match(m, [primary[i]], "basename"))
+                matched = True
+        if not matched:
+            mo_only.append(m)
+
+    scour_only = [s for i, s in enumerate(primary) if i not in used]
+
+    roots = scour_data.get("roots", [])
+    mo_only_typed = [(m, classify_mo_only(m, merged, roots, home)) for m in mo_only]
+    scour_only_typed = [(s, classify_scour_only(s, merged)) for s in scour_only]
+
+    summary = scour_data.get("summary", {}) or {}
+    mo_known_bytes = sum((m.bytes or 0) for m in active_mo if not m.unknown_size)
+    mo_unknown = sum(1 for m in active_mo if m.unknown_size or m.bytes is None)
+    matched_mo_items = [mt for mt in matches]
+    matched_mo_bytes = sum((mt.mo.bytes or 0) for mt in matched_mo_items if not mt.mo.unknown_size)
+    matched_safe = [mt for mt in matched_mo_items if mt.all_safe]
+    matched_refused = [mt for mt in matched_mo_items if not mt.all_safe]
+    matched_safe_bytes = sum((mt.mo.bytes or 0) for mt in matched_safe if not mt.mo.unknown_size)
+    matched_refused_bytes = sum((mt.mo.bytes or 0) for mt in matched_refused if not mt.mo.unknown_size)
+    matched_scour_ids = {id(s) for mt in matches for s in mt.scour}
+    matched_scour_safe_bytes = sum(s.bytes for s in primary
+                                   if id(s) in matched_scour_ids and s.safe)
+    matched_scour_refused_bytes = sum(s.bytes for s in primary
+                                      if id(s) in matched_scour_ids and not s.safe)
+
+    rows: Dict[str, dict] = {}
+
+    def row(cat: str) -> dict:
+        return rows.setdefault(cat, {
+            "category": cat, "mo_items": 0, "mo_bytes": 0, "mo_unknown": 0,
+            "scour_items": 0, "scour_bytes": 0, "scour_safe_bytes": 0,
+            "scour_unsafe_bytes": 0, "matched_items": 0,
+            "matched_safe_items": 0, "matched_refused_items": 0,
+            "matched_mo_bytes": 0, "mo_only_items": 0, "mo_only_bytes": 0,
+            "mo_only_unknown": 0, "scour_only_safe_items": 0,
+            "scour_only_safe_bytes": 0, "scour_only_unsafe_items": 0,
+        })
+
+    match_by_mo_id = {id(mt.mo): mt for mt in matches}
+    for m in active_mo:
+        mt = match_by_mo_id.get(id(m))
+        cat = mt.category if mt else infer_category(m.path, m.section, m.origin)
+        r = row(cat)
+        r["mo_items"] += 1
+        if m.unknown_size or m.bytes is None:
+            r["mo_unknown"] += 1
+        else:
+            r["mo_bytes"] += m.bytes
+        if mt:
+            r["matched_items"] += 1
+            if mt.all_safe:
+                r["matched_safe_items"] += 1
+            else:
+                r["matched_refused_items"] += 1
+            r["matched_mo_bytes"] += (mt.mo.bytes or 0) if not mt.mo.unknown_size else 0
+        else:
+            r["mo_only_items"] += 1
+            if m.unknown_size or m.bytes is None:
+                r["mo_only_unknown"] += 1
+            else:
+                r["mo_only_bytes"] += m.bytes
+
+    for s in primary:
+        r = row(s.category)
+        r["scour_items"] += 1
+        r["scour_bytes"] += s.bytes
+        if s.safe:
+            r["scour_safe_bytes"] += s.bytes
+        else:
+            r["scour_unsafe_bytes"] += s.bytes
+        if id(s) not in matched_scour_ids:
+            if s.safe:
+                r["scour_only_safe_items"] += 1
+                r["scour_only_safe_bytes"] += s.bytes
+            else:
+                r["scour_only_unsafe_items"] += 1
+
+    reason_groups: Dict[str, dict] = {}
+    for m, reason in mo_only_typed:
+        g = reason_groups.setdefault(reason, {"items": 0, "bytes": 0, "unknown": 0})
+        g["items"] += 1
+        if m.unknown_size or m.bytes is None:
+            g["unknown"] += 1
+        else:
+            g["bytes"] += m.bytes
+    scour_only_groups: Dict[str, dict] = {}
+    for s, reason in scour_only_typed:
+        g = scour_only_groups.setdefault(reason, {"items": 0, "bytes": 0})
+        g["items"] += 1
+        g["bytes"] += s.bytes
+
+    by_cat_merged = {}
+    for r in rows.values():
+        by_cat_merged[r["category"]] = r
+
+    return {
+        "mo_items_all": mo_items,
+        "mo_items_active": active_mo,
+        "mo_items_contained": contained_mo,
+        "mo_known_bytes": mo_known_bytes,
+        "mo_unknown_count": mo_unknown,
+        "mo_by_origin": {
+            o: {
+                "items": sum(1 for m in active_mo if m.origin == o),
+                "bytes": sum((m.bytes or 0) for m in active_mo if m.origin == o and not m.unknown_size),
+                "unknown": sum(1 for m in active_mo if m.origin == o and (m.unknown_size or m.bytes is None)),
+            } for o in sorted({m.origin for m in active_mo})
+        },
+        "scour_summary": summary,
+        "scour_items_all": scour_items,
+        "scour_primary": primary,
+        "scour_contained": contained,
+        "matches": matches,
+        "mo_only": mo_only_typed,
+        "scour_only": scour_only_typed,
+        "reason_groups": reason_groups,
+        "scour_only_groups": scour_only_groups,
+        "rows": by_cat_merged,
+        "headline": {
+            "mo_items": len(active_mo),
+            "mo_known_bytes": mo_known_bytes,
+            "mo_unknown": mo_unknown,
+            "mo_contained_items": len(contained_mo),
+            "scour_items": len(primary),
+            "scour_contained_items": len(contained),
+            "scour_total_bytes": int(summary.get("total_bytes", sum(s.bytes for s in primary))),
+            "scour_reclaimable_bytes": int(summary.get("reclaimable_bytes",
+                                                       sum(s.bytes for s in primary if s.safe))),
+            "scour_skipped_bytes": int(summary.get("skipped_bytes",
+                                                   sum(s.bytes for s in primary if not s.safe))),
+            "matched_items": len(matched_mo_items),
+            "matched_safe_items": len(matched_safe),
+            "matched_refused_items": len(matched_refused),
+            "matched_mo_bytes": matched_mo_bytes,
+            "matched_safe_mo_bytes": matched_safe_bytes,
+            "matched_refused_mo_bytes": matched_refused_bytes,
+            "matched_scour_safe_bytes": matched_scour_safe_bytes,
+            "matched_scour_refused_bytes": matched_scour_refused_bytes,
+            "mo_only_items": len(mo_only),
+            "mo_only_bytes": sum((m.bytes or 0) for m, _ in mo_only_typed if not m.unknown_size),
+            "mo_only_unknown": sum(1 for m, _ in mo_only_typed if m.unknown_size or m.bytes is None),
+            "scour_only_items": len(scour_only),
+            "scour_only_safe_items": sum(1 for s in scour_only if s.safe),
+            "scour_only_safe_bytes": sum(s.bytes for s in scour_only if s.safe),
+            "scour_only_unsafe_items": sum(1 for s in scour_only if not s.safe),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Report rendering (redacted by default; local details stay untracked)
+# ---------------------------------------------------------------------------
+
+def load_raw_collection(raw_dir: Path) -> Tuple[dict, List[MoItem], Optional[dict], dict]:
+    meta_path = raw_dir / "meta.json"
+    if not meta_path.is_file():
+        raise FileNotFoundError(f"missing {meta_path}")
+    meta = json.loads(meta_path.read_text())
+    mo_items: List[MoItem] = []
+    clean_list = raw_dir / RAW_FILES["mo_clean_list"]
+    if clean_list.is_file():
+        mo_items += parse_mo_clean_preview(clean_list.read_text(errors="replace"))
+    purge_path = raw_dir / RAW_FILES["mo_purge_stdout"]
+    if purge_path.is_file():
+        mo_items += parse_mo_purge_stdout(purge_path.read_text(errors="replace"))
+    inst_path = raw_dir / RAW_FILES["mo_installer_stdout"]
+    if inst_path.is_file():
+        mo_items += parse_mo_installer_stdout(inst_path.read_text(errors="replace"))
+    scour_path = raw_dir / RAW_FILES["scour_stdout"]
+    scour_data = None
+    scour_error = None
+    if scour_path.is_file() and scour_path.stat().st_size > 0:
+        try:
+            scour_data = parse_scour_json(scour_path.read_text(errors="replace"))
+        except Exception as e:
+            scour_error = str(e)
+    return meta, mo_items, scour_data, {"scour_error": scour_error}
+
+
+def merged_from_meta(meta: dict, override: Optional[Sequence[int]] = None) -> List[int]:
+    if override:
+        return sorted(int(x) for x in override)
+    end = meta.get("merged_prs_end") or {}
+    if end.get("available"):
+        return [n for n in end.get("merged", []) if 15 <= n <= 24]
+    start = meta.get("merged_prs_start") or {}
+    return [n for n in start.get("merged", []) if 15 <= n <= 24]
+
+
+def pr_state_lines(meta: dict) -> List[str]:
+    state = meta.get("merged_prs_end") or meta.get("merged_prs_start") or {}
+    if not state.get("available"):
+        return ["- PR state unavailable from `gh pr list` at run time."]
+    merged = [n for n in state.get("merged", []) if 15 <= n <= 24]
+    opened = [n for n in state.get("open", []) if 15 <= n <= 24]
+    lines = [f"- Queried: {state.get('queried_at_utc', 'unknown')} (UTC)"]
+    lines.append(f"- Merged in #15–#24: {', '.join(f'#{n}' for n in merged) if merged else 'none'}")
+    lines.append(f"- Still open in #15–#24: {', '.join(f'#{n}' for n in opened) if opened else 'none'}")
+    return lines
+
+
+def render_report(meta: dict, comp: dict, merged: List[int],
+                  redacted: bool = True) -> str:
+    h = comp["headline"]
+    host = meta.get("host", {})
+    lines: List[str] = []
+    mode_note = "redacted" if redacted else "LOCAL DETAILS (contains personal paths — never commit)"
+    lines.append(f"# Mole vs scour head-to-head dry-run scorecard ({mode_note})")
+    lines.append("")
+    collected = meta.get("collected_at_utc", "unknown")
+    finished = meta.get("finished_at_utc", "unknown")
+    lines.append(f"- Collected (UTC): {collected} → {finished}")
+    lines.append(f"- Host: macOS {host.get('macos', '?')} / {host.get('arch', '?')}")
+    lines.append(f"- mo: {meta.get('mo', {}).get('version') or 'unknown'}")
+    lines.append(f"- scour: {meta.get('scour', {}).get('version') or 'unknown'} "
+                 f"(git {meta.get('scour', {}).get('git_head') or '?'})")
+    if not redacted:
+        lines.append(f"- HOME: {host.get('home', '?')}")
+        lines.append(f"- scour binary: {meta.get('scour', {}).get('bin')}")
+    loads = host.get("load_before", [])
+    loads_after = host.get("load_after", [])
+    lines.append(f"- Load 1/5/15 min: before {loads} → after {loads_after}")
+    before_free = host.get("disk_free_before_bytes")
+    after_free = host.get("disk_free_after_bytes")
+    lines.append(f"- Disk free on /: before {fmt_bytes(before_free)} → after {fmt_bytes(after_free)}")
+    lines.append(f"- Merged PRs at run time (#15–#24): "
+                 f"{', '.join(f'#{n}' for n in merged) if merged else 'none'}")
+    lines.append(f"- Environment: dry-run only; no `--apply`; no deletions; uninstaller excluded; "
+                 f"stdin /dev/null; `NO_COLOR=1`, `MOLE_TEST_NO_AUTH=1`; sudo/osascript blocked.")
+    lines.append("")
+    if loads and loads[0] >= 25:
+        lines.append(f"> **Load warning:** 1-min load was {loads[0]} at start. "
+                     "Timings below are NOT a performance benchmark.")
+        lines.append("")
+    lines.append("## Commands used")
+    lines.append("")
+    for cmd in meta.get("commands_display", []):
+        lines.append(f"- `{cmd}`")
+    lines.append("")
+    lines.append("## Run state / PR state")
+    lines.append("")
+    lines.extend(pr_state_lines(meta))
+    if meta.get("aborted"):
+        lines.append(f"- **ABORTED:** {meta['aborted']}")
+    blocked = meta.get("blocked_credential_helper_calls") or []
+    lines.append(f"- Credential helper calls blocked: {len(blocked)}")
+    lines.append("")
+
+    lines.append("## Headline scorecard")
+    lines.append("")
+    lines.append("| Metric | Items | Bytes |")
+    lines.append("|---|---:|---:|")
+    lines.append(f"| mo dry-run proposed (clean + purge + installer, non-contained rows) "
+                 f"| {h['mo_items']} | {fmt_bytes(h['mo_known_bytes'])} |")
+    lines.append(f"| mo items with unknown size | {h['mo_unknown']} | — |")
+    for origin, st in sorted(comp["mo_by_origin"].items()):
+        lines.append(f"| — {origin} | {st['items']} | {fmt_bytes(st['bytes'])} |")
+    lines.append(f"| mo preview rows counted under an ancestor | {h['mo_contained_items']} | — |")
+    lines.append(f"| scour total listed (non-contained) | {h['scour_items']} | {fmt_bytes(h['scour_total_bytes'])} |")
+    lines.append(f"| scour reclaimable (`safe: true`) | — | {fmt_bytes(h['scour_reclaimable_bytes'])} |")
+    lines.append(f"| scour skipped (`safe: false`) | — | {fmt_bytes(h['scour_skipped_bytes'])} |")
+    lines.append(f"| scour nested/contained rows | {h['scour_contained_items']} | — |")
+    lines.append("")
+    lines.append("| Overlap / gap | Items | Bytes |")
+    lines.append("|---|---:|---:|")
+    lines.append(f"| Matched paths (exact/ancestor/basename) | {h['matched_items']} | {fmt_bytes(h['matched_mo_bytes'])} (mo) |")
+    lines.append(f"| — matched and scour-safe | {h['matched_safe_items']} | {fmt_bytes(h['matched_safe_mo_bytes'])} (mo) / {fmt_bytes(h['matched_scour_safe_bytes'])} (scour) |")
+    lines.append(f"| — matched but scour-refused (unsafe) | {h['matched_refused_items']} | {fmt_bytes(h['matched_refused_mo_bytes'])} (mo) / {fmt_bytes(h['matched_scour_refused_bytes'])} (scour) |")
+    lines.append(f"| mo-only (not matched to any scour item) | {h['mo_only_items']} | {fmt_bytes(h['mo_only_bytes'])} |")
+    lines.append(f"| — mo-only unknown size | {h['mo_only_unknown']} | — |")
+    lines.append(f"| scour-only listed, safe | {h['scour_only_safe_items']} | {fmt_bytes(h['scour_only_safe_bytes'])} |")
+    lines.append(f"| scour-only listed, unsafe | {h['scour_only_unsafe_items']} | — |")
+    lines.append("")
+    denom = h["mo_known_bytes"] or 1
+    lines.append(f"- Share of mo proposed bytes matched by scour paths: "
+                 f"{(100.0 * h['matched_mo_bytes'] / denom):.1f}% "
+                 f"(safe overlap {100.0 * h['matched_safe_mo_bytes'] / denom:.1f}%)")
+    lines.append("")
+
+    lines.append("## Category breakdown")
+    lines.append("")
+    lines.append("| Category | mo items | mo bytes | scour items | scour safe bytes | matched | matched safe | matched refused | mo-only | mo-only bytes | scour-only safe |")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    order = {c: i for i, c in enumerate(CATEGORY_ORDER)}
+    for cat in sorted(comp["rows"], key=lambda c: (order.get(c, 999), c)):
+        r = comp["rows"][cat]
+        lines.append(
+            f"| {cat} | {r['mo_items']} | {fmt_bytes(r['mo_bytes'])} | "
+            f"{r['scour_items']} | {fmt_bytes(r['scour_safe_bytes'])} | "
+            f"{r['matched_items']} | {r['matched_safe_items']} | "
+            f"{r['matched_refused_items']} | {r['mo_only_items']} | "
+            f"{fmt_bytes(r['mo_only_bytes'])} | {r['scour_only_safe_items']} |"
+        )
+    lines.append("")
+
+    lines.append("## Why mo-only items differ (grouped)")
+    lines.append("")
+    if comp["reason_groups"]:
+        lines.append("| Reason group | Items | Bytes | Unknown |")
+        lines.append("|---|---:|---:|---:|")
+        for reason, g in sorted(comp["reason_groups"].items(),
+                                key=lambda kv: (-kv[1]["bytes"], kv[0])):
+            lines.append(f"| {reason} | {g['items']} | {fmt_bytes(g['bytes'])} | {g['unknown']} |")
+    else:
+        lines.append("- No mo-only items.")
+    lines.append("")
+    lines.append("## Why scour-only items differ (grouped)")
+    lines.append("")
+    if comp["scour_only_groups"]:
+        lines.append("| Reason group | Items | Bytes |")
+        lines.append("|---|---:|---:|")
+        for reason, g in sorted(comp["scour_only_groups"].items(),
+                                key=lambda kv: (-kv[1]["bytes"], kv[0])):
+            lines.append(f"| {reason} | {g['items']} | {fmt_bytes(g['bytes'])} |")
+    else:
+        lines.append("- No scour-only items.")
+    lines.append("")
+
+    lines.append("## Matched items refused by scour (correct refusals)")
+    lines.append("")
+    if comp["matches"]:
+        refused = [mt for mt in comp["matches"] if not mt.all_safe]
+        if refused:
+            for mt in refused:
+                label = _item_label(mt.mo, redacted)
+                reason = "; ".join(s.reason for s in mt.scour if not s.safe)
+                lines.append(f"- {label} — scour safe=false: {reason}")
+        else:
+            lines.append("- None.")
+    else:
+        lines.append("- None.")
+    lines.append("")
+
+    lines.append("## Concrete gap list")
+    lines.append("")
+    gaps = []
+    for (m, reason) in comp["mo_only"]:
+        if reason.startswith(("scour-not-listed:", "candidate-gap:", "missing-category:")):
+            gaps.append((m, reason))
+    if gaps:
+        lines.append("| Item | Bytes | Classification |")
+        lines.append("|---|---:|---|")
+        for m, reason in sorted(gaps, key=lambda x: -(x[0].bytes or 0)):
+            lines.append(f"| {_item_label(m, redacted)} | {fmt_bytes(m.bytes)} | {reason} |")
+    else:
+        lines.append("- No mo-only items fell into supported scour categories.")
+    lines.append("")
+
+    lines.append("## Behavior differences (not gaps)")
+    lines.append("")
+    lines.append("- mo clean defaults to moving files to Trash; scour never defaults to Trash "
+                 "(deletion only via `clean --apply` or explicit selection).")
+    lines.append("- mo `clean` also covers general macOS/app caches, logs, system caches (needs sudo), "
+                 "browser caches and orphan app leftovers; scour is an opinionated developer-artifact cleaner "
+                 "plus opt-in dev caches.")
+    lines.append("- mo `uninstall` was not run (excluded by design).")
+    lines.append("- scour reports allocated bytes (`safe` / `reason` per item); mo preview sizes are "
+                 "human-rounded base-10 all-items figures, so byte comparisons are approximate.")
+    lines.append("- mo dry-run with `MOLE_TEST_NO_AUTH=1` does not preview sudo-only system caches.")
+    lines.append("")
+    lines.append("## Caveats")
+    lines.append("")
+    lines.append("- Dry-run scans are IO-heavy; machine load was recorded before/after. "
+                 "Do not read durations as a performance benchmark unless load was calm (<25).")
+    lines.append("- Raw outputs and the local details file contain personal paths and are kept "
+                 "untracked under the raw output directory, never committed.")
+    lines.append("- Only repository-appropriate aggregate summaries appear in this redacted report.")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _item_label(m: MoItem, redacted: bool) -> str:
+    if redacted:
+        cat = infer_category(m.path, m.section, m.origin)
+        kind = "installer" if m.origin == "mo-installer" else cat
+        size = "unknown size" if (m.unknown_size or m.bytes is None) else fmt_bytes(m.bytes)
+        return f"<redacted {kind}, {size}>"
+    label = m.path if m.path else f"{m.name or '?'} ({m.source or '?'})"
+    if m.covered_by:
+        label += f" [counted under {m.covered_by}]"
+    return f"`{label}`"
+
+
+def render_local_details(meta: dict, comp: dict, merged: List[int]) -> str:
+    lines = [render_report(meta, comp, merged, redacted=False)]
+    lines.append("## Local detail: mo-only items")
+    lines.append("")
+    if comp["mo_only"]:
+        lines.append("| Path / name | Origin | Section | mo bytes | Classification |")
+        lines.append("|---|---|---|---:|---|")
+        for m, reason in sorted(comp["mo_only"], key=lambda x: -(x[0].bytes or 0)):
+            label = m.path or f"{m.name} [{m.source or '?'}]"
+            lines.append(f"| `{label}` | {m.origin} | {m.section} | {fmt_bytes(m.bytes)} | {reason} |")
+    else:
+        lines.append("- None.")
+    lines.append("")
+    lines.append("## Local detail: scour-only items")
+    lines.append("")
+    if comp["scour_only"]:
+        lines.append("| Path | Category | Bytes | Safe | Age (d) | Reason | Classification |")
+        lines.append("|---|---|---:|---|---:|---|---|")
+        for s, reason in comp["scour_only"]:
+            lines.append(f"| `{s.path}` | {s.category} | {s.bytes} | {s.safe} | "
+                         f"{s.age_days} | {s.reason} | {reason} |")
+    else:
+        lines.append("- None.")
+    lines.append("")
+    lines.append("## Local detail: matched items")
+    lines.append("")
+    if comp["matches"]:
+        lines.append("| mo path / name | mo bytes | Kind | scour path(s) | scour category | scour safe | scour reason |")
+        lines.append("|---|---:|---|---|---|---|---|")
+        for mt in comp["matches"]:
+            mo_label = mt.mo.path or f"{mt.mo.name} [{mt.mo.source or '?'}]"
+            sp = "<br>".join(f"`{s.path}`" for s in mt.scour)
+            cats = ",".join(sorted({s.category for s in mt.scour}))
+            safe = all(s.safe for s in mt.scour)
+            reasons = "; ".join(s.reason for s in mt.scour)
+            lines.append(f"| `{mo_label}` | {fmt_bytes(mt.mo.bytes)} | {mt.kind} | {sp} | "
+                         f"{cats} | {safe} | {reasons} |")
+    else:
+        lines.append("- None.")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    raw_dir = Path(args.raw).resolve()
+    meta, mo_items, scour_data, extra = load_raw_collection(raw_dir)
+    if scour_data is None:
+        print(f"error: no parseable scour JSON in {raw_dir}: {extra.get('scour_error')}",
+              file=sys.stderr)
+        return 2
+    override = None
+    if args.merged_prs:
+        override = [int(x) for x in args.merged_prs.split(",") if x.strip()]
+    merged = merged_from_meta(meta, override)
+    home = meta.get("host", {}).get("home", "")
+    comp = build_comparison(mo_items, scour_data, merged, home=home)
+    report = render_report(meta, comp, merged, redacted=True)
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(report)
+        print(f"redacted report: {out_path}")
+    else:
+        print(report)
+    local_path = raw_dir / "local-details.md"
+    local_path.write_text(render_local_details(meta, comp, merged))
+    print(f"local details (untracked, contains paths): {local_path}", file=sys.stderr)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    c = sub.add_parser("collect", help="run mo dry-runs then scour dry-run")
+    c.add_argument("--out", required=True, help="untracked output dir (e.g. bench/results/mo-parity-...)")
+    c.add_argument("--mo-bin", default=os.environ.get("MO_BIN", "mo"))
+    c.add_argument("--scour-bin", default=os.environ.get("SCOUR_BIN", str(DEFAULT_SCOUR_BIN)))
+    c.add_argument("--max-load", type=float, default=25.0,
+                   help="refuse to run when 1-min load exceeds this (default 25)")
+    c.add_argument("--timeout", type=int, default=600, help="per-command timeout seconds")
+    c.add_argument("--categories", default="",
+                   help="optional comma list passed to scour --category")
+    c.add_argument("--force", action="store_true",
+                   help="override load gate / non-empty output dir (label timing invalid)")
+    c.set_defaults(func=cmd_collect)
+
+    r = sub.add_parser("report", help="parse raw outputs and emit redacted report")
+    r.add_argument("--raw", required=True, help="raw collect output dir")
+    r.add_argument("--out", default="", help="redacted markdown output path (default stdout)")
+    r.add_argument("--merged-prs", default="",
+                   help="override merged PR numbers for classification")
+    r.set_defaults(func=cmd_report)
+
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
