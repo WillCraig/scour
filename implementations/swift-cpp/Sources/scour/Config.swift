@@ -8,6 +8,11 @@ struct ScourConfig {
     var gitWorktreeDays: Int = 14
     var scratchCloneDays: Int = 14
     var freshBuildDays: Int = 1
+    var simulatorDays: Int = 7
+    var xctestDeviceDays: Int = 7
+    var deviceSupportDays: Int = 30
+    var libraryCachesDays: Int = 14
+    var libraryLogsDays: Int = 30
     var disabledCategories: [String] = []
 
     static func defaults(home: String) -> ScourConfig {
@@ -19,6 +24,11 @@ struct ScourConfig {
             gitWorktreeDays: 14,
             scratchCloneDays: 14,
             freshBuildDays: 1,
+            simulatorDays: 7,
+            xctestDeviceDays: 7,
+            deviceSupportDays: 30,
+            libraryCachesDays: 14,
+            libraryLogsDays: 30,
             disabledCategories: []
         )
     }
@@ -97,6 +107,16 @@ struct ScourConfig {
                 scratchCloneDays = try parseInt(value, path: path, key: key)
             case ("age", "fresh_build_days"):
                 freshBuildDays = try parseInt(value, path: path, key: key)
+            case ("age", "simulator_days"):
+                simulatorDays = try parseInt(value, path: path, key: key)
+            case ("age", "xctest_device_days"):
+                xctestDeviceDays = try parseInt(value, path: path, key: key)
+            case ("age", "device_support_days"):
+                deviceSupportDays = try parseInt(value, path: path, key: key)
+            case ("age", "library_caches_days"):
+                libraryCachesDays = try parseInt(value, path: path, key: key)
+            case ("age", "library_logs_days"):
+                libraryLogsDays = try parseInt(value, path: path, key: key)
             case ("categories", "disabled"):
                 disabledCategories = try parseStringArray(value, path: path)
             default:

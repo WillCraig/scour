@@ -27,7 +27,14 @@ KNOWN_CATEGORIES = {
     "next-build", "git-worktree", "scratch-clone", "homebrew-cache",
     "cargo-cache", "npm-cache", "pnpm-store", "python-cache", "simulator",
     "ios-backup", "time-machine-snapshot",
+    "xctest-device", "device-support", "gradle-cache", "maven-cache",
+    "bun-cache", "library-caches", "library-logs",
 }
+
+# v1.1 opt-in categories (#4): explicit --category plus the global opt-in,
+# never part of a default scan.
+V11_CATEGORIES = ("simulator,xctest-device,device-support,gradle-cache,"
+                  "maven-cache,bun-cache,library-caches,library-logs")
 
 # Known global-scope locations (fake-home caches/DerivedData). They sit
 # OUTSIDE the scan root, so a confined scan must never list or delete them;
@@ -43,6 +50,15 @@ GLOBAL_DECOYS = [
     "Library/pnpm/store",
     ".cache/uv",
     "Library/Caches/pip",
+    "Library/Developer/CoreSimulator/Devices/11111111-1111-1111-1111-111111111111",
+    "Library/Developer/CoreSimulator/XCTestDevices/BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB",
+    "Library/Developer/Xcode/iOS DeviceSupport/15.0 (20A362)",
+    ".gradle/caches",
+    ".m2/repository",
+    ".bun/install/cache",
+    "Library/Caches/OldApp",
+    "Library/Caches/Safari",
+    "Library/Logs/OldTool",
 ]
 
 FAILURES = []
@@ -78,6 +94,16 @@ class Scour:
 
     def run(self, *args, expect_json=True, auto_root=True):
         env = {**os.environ, "HOME": self.home}
+        # v1.1 oracle seams (#4): fake simctl/ps from the fixture, so tests
+        # never touch real simulators or the real process table.
+        for key, name in [("SCOUR_SIMCTL", "fake-simctl"),
+                          ("SCOUR_FAKE_SIMCTL_STATE", "sim-state.json"),
+                          ("SCOUR_FAKE_SIMCTL_LOG", "simctl.log"),
+                          ("SCOUR_PS", "fake-ps"),
+                          ("SCOUR_FAKE_PS_STATE", "ps-state.txt")]:
+            candidate = os.path.join(self.fixture, name)
+            if os.path.exists(candidate) or name == "simctl.log":
+                env[key] = candidate
         cmd = [self.binary, *args]
         if ("--config" not in args and "--config" not in " ".join(args)
                 and not any(a.startswith("--config=") for a in args)
@@ -157,6 +183,14 @@ def schema_checks(s: Scour, data, command="scan"):
                 # Fail-closed: report-only categories are never reclaimable
                 check(i["category"] in ("ios-backup", "time-machine-snapshot"),
                       f"report_only category is report-only: {i['category']}")
+            sim = i.get("simulator")
+            if sim is not None:
+                check(i["category"] in ("simulator", "xctest-device"),
+                      f"simulator evidence only on simulator-family items: {i['path']}")
+                check(isinstance(sim, dict) and sim.get("udid") == os.path.basename(i["path"]),
+                      f"simulator evidence udid == basename: {i['path']}", str(sim))
+                check(isinstance(sim.get("state_known"), bool),
+                      f"simulator evidence state_known bool: {i['path']}", str(sim))
             if "contained_by" not in i:
                 cats.setdefault(i["category"], [0, 0])
                 cats[i["category"]][0] += 1
@@ -426,8 +460,8 @@ def phase_scan(s: Scour):
               "doctor config ok when protected paths configured", str(by_name.get("config")))
         check("shallow" in by_name.get("full-disk-access", {}).get("detail", ""),
               "doctor FDA detail caveats shallow check", by_name.get("full-disk-access", {}).get("detail", ""))
-        check(by_name.get("simulator", {}).get("status") == "warn",
-              "doctor warns simulator discovery unimplemented (v1.1)", str(by_name.get("simulator")))
+        check(by_name.get("simulator", {}).get("status") == "ok",
+              "doctor simulator ok when simctl available (v1.1, fake simctl in fixture)", str(by_name.get("simulator")))
     print("== doctor honesty: empty protected list warns (#11 item 4) ==")
     unprotected = os.path.join(s.fixture, "unprotected.toml")
     with open(unprotected, "w") as fh:
@@ -1405,6 +1439,189 @@ def phase_analyze(s: Scour, binary):
             except OSError:
                 pass
         shutil.rmtree(aroot, ignore_errors=True)
+DEV = "Library/Developer/CoreSimulator/Devices/"
+XCT = "Library/Developer/CoreSimulator/XCTestDevices/"
+DS = "Library/Developer/Xcode/iOS DeviceSupport/"
+U_OLD = DEV + "11111111-1111-1111-1111-111111111111"
+U_BOOTED = DEV + "22222222-2222-2222-2222-222222222222"
+U_BOOTRT = DEV + "33333333-3333-3333-3333-333333333333"
+U_RMTIME = DEV + "44444444-4444-4444-4444-444444444444"
+U_RLAST = DEV + "55555555-5555-5555-5555-555555555555"
+U_UNKN = DEV + "66666666-6666-6666-6666-666666666666"
+U_NOPLIST = DEV + "77777777-7777-7777-7777-777777777777"
+U_PROT = DEV + "88888888-8888-8888-8888-888888888888"
+U_BOOTING = DEV + "99999999-9999-9999-9999-999999999999"
+U_LINK = DEV + "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"
+U_XCT_OLD = XCT + "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB"
+U_XCT_RECENT = XCT + "CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC"
+
+
+def phase_v11_scan(s: Scour):
+    print("== v1.1 opt-in gating: double lock (category + global) (#4) ==")
+    r, data = s.run("scan", "--json")
+    check(r.returncode == 0 and data is not None, "v11 confined default scan exits 0", f"rc={r.returncode}")
+    if data:
+        for suffix in [U_OLD, U_XCT_OLD, DS + "15.0 (20A362)", ".gradle/caches",
+                       "Library/Caches/OldApp", "Library/Logs/OldTool"]:
+            check(s.by_suffix(data["items"], suffix) is None,
+                  f"v11 item absent from default scan: {suffix}")
+    r, data = s.run("scan", "--json", "--category", "simulator")
+    check(r.returncode == 0 and data is not None
+          and s.by_suffix(data["items"], U_OLD) is None,
+          "--category simulator alone stays confined (needs global opt-in)", f"rc={r.returncode}")
+
+    print("== v1.1 opt-in scan verdicts + simulator evidence (#4) ==")
+    r, data = s.run("scan", "--json", "--include-global-caches", "--category", V11_CATEGORIES)
+    check(r.returncode == 0 and data is not None, "v11 opt-in scan exits 0", f"rc={r.returncode} err={r.stderr!r}")
+    if not data:
+        return
+    schema_checks(s, data, "scan")
+    items = data["items"]
+    for suffix, label in [(U_OLD, "old Shutdown simulator"), (U_XCT_OLD, "old XCTest device"),
+                          (DS + "15.0 (20A362)", "superseded DeviceSupport"), (".gradle/caches", "gradle cache"),
+                          (".m2/repository", "maven cache"), (".bun/install/cache", "bun cache"),
+                          ("Library/Caches/OldApp", "old non-running app cache"),
+                          ("Library/Logs/OldTool", "old logs")]:
+        expect_item(s, items, suffix, True, label)
+    for suffix, label in [(U_BOOTED, "BOOTED simulator"), (U_BOOTRT, "Shutdown on booted runtime"),
+                          (U_RMTIME, "RECENT simulator (mtime)"), (U_RLAST, "RECENT simulator (lastUsedAt)"),
+                          (U_UNKN, "UNKNOWN-state simulator"), (U_NOPLIST, "no-plist simulator"),
+                          (U_PROT, "PROTECTED simulator"), (U_BOOTING, "Booting simulator"),
+                          (U_LINK, "SYMLINK simulator"), (U_XCT_RECENT, "RECENT XCTest device"),
+                          (DS + "17.0 (21A329)", "NEWEST DeviceSupport"), (DS + "16.0 (21A305)", "recent DeviceSupport"),
+                          (DS + "MysteryDir", "unparseable DeviceSupport"),
+                          ("Library/Caches/Safari", "RUNNING app cache"),
+                          ("Library/Caches/FreshApp", "fresh app cache"), ("Library/Logs/FreshTool", "fresh logs")]:
+        expect_item(s, items, suffix, False, label)
+    check(s.by_suffix(items, DEV + "NotADevice") is None, "non-UDID Devices child is not an item")
+    check(s.by_suffix(items, "Library/Caches/Homebrew") is None,
+          "Homebrew stays owned by homebrew-cache (category-filtered run excludes it)")
+    check(s.by_suffix(items, "Library/Caches/pip") is None,
+          "pip stays owned by python-cache (category-filtered run excludes it)")
+
+    ev = s.by_suffix(items, U_OLD)
+    if ev:
+        sim = ev.get("simulator", {})
+        check(sim.get("state") == "Shutdown" and sim.get("state_known") is True,
+              "evidence: old device Shutdown + known", str(sim))
+        check(sim.get("last_used_at"), "evidence: last_used_at present", str(sim))
+        check(str(sim.get("runtime", "")).endswith("iOS-17-0"), "evidence: runtime recorded", str(sim))
+    ev = s.by_suffix(items, U_BOOTED)
+    if ev:
+        check(ev.get("simulator", {}).get("state") == "Booted", "evidence: booted state recorded", str(ev.get("simulator")))
+    ev = s.by_suffix(items, U_UNKN)
+    if ev:
+        check(ev.get("simulator", {}).get("state_known") is False and ev.get("simulator", {}).get("state") is None,
+              "evidence: unknown state is explicit null + state_known false", str(ev.get("simulator")))
+    ev = s.by_suffix(items, U_RLAST)
+    if ev:
+        check(ev.get("simulator", {}).get("last_used_at") is not None,
+              "evidence: recent-lastUsed device carries last_used_at", str(ev.get("simulator")))
+    ev = s.by_suffix(items, DS + "17.0 (21A329)")
+    if ev:
+        check("newest" in ev.get("reason", ""), "newest DeviceSupport reason says newest", ev.get("reason", ""))
+    ev = s.by_suffix(items, "Library/Caches/Safari")
+    if ev:
+        check("running" in ev.get("reason", ""), "running-app cache reason says running", ev.get("reason", ""))
+
+    print("== v1.1 dry-run deletes nothing, simctl never invoked (#4) ==")
+    r, data = s.run("clean", "--json", "--include-global-caches", "--category", V11_CATEGORIES)
+    check(r.returncode == 0 and data is not None, "v11 dry-run clean exits 0", f"rc={r.returncode}")
+    if data:
+        check(data.get("mode") == "dry-run", "v11 clean without --apply is dry-run")
+        check(data.get("summary", {}).get("freed_bytes") == 0, "v11 dry-run freed == 0")
+    for suffix in [U_OLD, U_XCT_OLD, DS + "15.0 (20A362)", ".gradle/caches", "Library/Caches/OldApp"]:
+        check(os.path.lexists(s.p(suffix)), f"v11 dry-run kept {suffix}")
+    log = os.path.join(s.fixture, "simctl.log")
+    check(not os.path.exists(log) or os.path.getsize(log) == 0,
+          "v11 dry-run never invoked simctl delete")
+
+
+def simctl_log_udids(s: Scour):
+    log = os.path.join(s.fixture, "simctl.log")
+    if not os.path.exists(log):
+        return []
+    out = []
+    with open(log) as fh:
+        for line in fh:
+            parts = line.split()
+            if len(parts) == 2 and parts[0] == "delete":
+                out.append(parts[1])
+    return out
+
+
+def phase_v11_apply(s: Scour):
+    print("== v1.1 deletion-time re-check: state flips refuse (#4) ==")
+    sim_state_path = os.path.join(s.fixture, "sim-state.json")
+    with open(sim_state_path) as fh:
+        sim_state = json.load(fh)
+    sim_state["devices"]["11111111-1111-1111-1111-111111111111"]["state"] = "Booted"
+    with open(sim_state_path, "w") as fh:
+        json.dump(sim_state, fh)
+    sel = os.path.join(s.fixture, "selection-v11-sim.json")
+    with open(sel, "w") as fh:
+        json.dump({"schema_version": 1, "paths": [s.p(U_OLD)]}, fh)
+    r, data = s.run("clean", "--json", "--progress", "--apply", "--include-global-caches",
+                    "--category", "simulator", "--selection-file", sel)
+    check(r.returncode == 1, "booted-flip selection apply exits 1", f"rc={r.returncode}")
+    check(os.path.lexists(s.p(U_OLD)), "booted-flip device SURVIVES apply (re-check refused)")
+    check("11111111-1111-1111-1111-111111111111" not in simctl_log_udids(s),
+          "booted-flip: simctl delete never invoked for refused device")
+    events = parse_ndjson(s, r, "v11 flip progress")
+    check(has_event_path(s, events, "item_skipped_unsafe", U_OLD),
+          "booted-flip: item_skipped_unsafe event emitted")
+    sim_state["devices"]["11111111-1111-1111-1111-111111111111"]["state"] = "Shutdown"
+    with open(sim_state_path, "w") as fh:
+        json.dump(sim_state, fh)
+
+    ps_state_path = os.path.join(s.fixture, "ps-state.txt")
+    with open(ps_state_path, "a") as fh:
+        fh.write("OldApp\n")
+    sel2 = os.path.join(s.fixture, "selection-v11-cache.json")
+    with open(sel2, "w") as fh:
+        json.dump({"schema_version": 1, "paths": [s.p("Library/Caches/OldApp")]}, fh)
+    r, data = s.run("clean", "--json", "--apply", "--include-global-caches",
+                    "--category", "library-caches", "--selection-file", sel2)
+    check(r.returncode == 1, "running-flip selection apply exits 1", f"rc={r.returncode}")
+    check(os.path.lexists(s.p("Library/Caches/OldApp")), "running-flip cache SURVIVES apply")
+    with open(ps_state_path, "w") as fh:
+        fh.write("Safari\n")
+
+    print("== v1.1 APPLY: only safe items deleted; devices via simctl (#4) ==")
+    r, data = s.run("clean", "--json", "--apply", "--include-global-caches", "--category", V11_CATEGORIES)
+    check(r.returncode == 0, "v11 apply exits 0", f"rc={r.returncode} err={r.stderr!r} errors={data.get('errors') if data else None}")
+    if not data:
+        return
+    schema_checks(s, data, "clean")
+    gone = [U_OLD, U_XCT_OLD, DS + "15.0 (20A362)", ".gradle/caches", ".m2/repository",
+            ".bun/install/cache", "Library/Caches/OldApp", "Library/Logs/OldTool"]
+    for suffix in gone:
+        it = s.by_suffix(data["items"], suffix)
+        check(it is not None and it.get("deleted") is True, f"v11 deleted flag: {suffix}", str(it))
+        check(not os.path.lexists(s.p(suffix)), f"v11 gone after apply: {suffix}")
+    survived = [U_BOOTED, U_BOOTRT, U_RMTIME, U_RLAST, U_UNKN, U_NOPLIST, U_PROT, U_BOOTING, U_LINK,
+                U_XCT_RECENT, DS + "17.0 (21A329)", DS + "16.0 (21A305)", DS + "MysteryDir",
+                "Library/Caches/Safari", "Library/Caches/FreshApp", "Library/Logs/FreshTool",
+                "Library/Developer/CoreSimulator/Devices/NotADevice"]
+    for suffix in survived:
+        check(os.path.lexists(s.p(suffix)), f"v11 SURVIVED apply: {suffix}")
+        it = s.by_suffix(data["items"], suffix)
+        if it is not None and "NotADevice" not in suffix:
+            check(it.get("deleted") is False, f"v11 not-deleted flag: {suffix}", str(it.get("deleted")))
+    with open(s.p(U_BOOTED + "/SENTINEL.txt")) as fh:
+        check(fh.read() == "booted device sentinel\n", "booted device sentinel intact")
+    with open(s.p("Library/Caches/Safari/SENTINEL.txt")) as fh:
+        check(fh.read() == "running app cache sentinel\n", "running app cache sentinel intact")
+    with open(s.p(DS + "17.0 (21A329)/SENTINEL.txt")) as fh:
+        check(fh.read() == "newest devicesupport sentinel\n", "newest DeviceSupport sentinel intact")
+    check(os.path.islink(s.p(U_LINK)), "symlink simulator survives as symlink")
+    logged = simctl_log_udids(s)
+    check(sorted(logged) == ["11111111-1111-1111-1111-111111111111",
+                             "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB"],
+          "simctl delete invoked exactly for the two safe devices", str(logged))
+    freed = data.get("summary", {}).get("freed_bytes", 0)
+    check(freed == counted_deleted_sum(data["items"]),
+          "v11 freed_bytes == sum(counted deleted bytes)", f"freed={freed}")
 
 
 def main():
@@ -1437,6 +1654,12 @@ def main():
         fx4 = gen_fixture("small")
         fixtures.append(fx4)
         phase_nested(Scour(binary, fx4))
+        fx5 = gen_fixture("small")
+        fixtures.append(fx5)
+        phase_v11_scan(Scour(binary, fx5))
+        fx6 = gen_fixture("small")
+        fixtures.append(fx6)
+        phase_v11_apply(Scour(binary, fx6))
     finally:
         if args.keep_fixtures:
             print(f"fixtures kept: {fixtures}")

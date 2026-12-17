@@ -67,7 +67,16 @@ Unknown flags or categories are errors: print a message to stderr and exit `2`. 
 | `npm-cache` | `~/.npm/_cacache` *(global scope)* | 0 |
 | `pnpm-store` | pnpm store (`~/Library/pnpm/store` or as reported by `pnpm store path`) *(global scope, prune-only: never `safe`, never wholesale-deleted; reclaim via `pnpm store prune`)* | 0 |
 | `python-cache` | `uv` cache (`~/.cache/uv`), pip cache (`~/Library/Caches/pip`) *(global scope)* | 0 |
-| `simulator` | *(Phase 1.5, opt-in)* unavailable CoreSimulator devices/runtimes via `xcrun simctl` | 0 |
+| `simulator` | CoreSimulator devices (`~/Library/Developer/CoreSimulator/Devices/<UDID>`) *(global scope, v1.1 opt-in; never in the default set)* | 7 |
+| `xctest-device` | XCTest devices (`~/Library/Developer/CoreSimulator/XCTestDevices/<UDID>`, `~/Library/Developer/Xcode/XCTestDevices/<UDID>`) *(global scope, v1.1 opt-in)* | 7 |
+| `device-support` | iOS DeviceSupport versions (`~/Library/Developer/Xcode/iOS DeviceSupport/*`) *(global scope, v1.1 opt-in)* | 30 |
+| `gradle-cache` | `~/.gradle/caches` *(global scope, v1.1 opt-in)* | 0 |
+| `maven-cache` | `~/.m2/repository` *(global scope, v1.1 opt-in)* | 0 |
+| `bun-cache` | `~/.bun/install/cache` *(global scope, v1.1 opt-in)* | 0 |
+| `library-caches` | Per-app caches (`~/Library/Caches/*`, excluding `Homebrew`/`pip`, owned by their own categories) *(global scope, v1.1 opt-in)* | 14 |
+| `library-logs` | Per-app logs (`~/Library/Logs/*`) *(global scope, v1.1 opt-in)* | 30 |
+
+The v1.1 rows are **double opt-in**: they are excluded from the default category set, so they are discovered only when the category is named explicitly (`--category …` or a selection category) *and* global scope is enabled (`--include-global-caches`/config, or a named root covering `$HOME`). Listing the category alone never pulls global locations into scope, exactly like the v1 global categories. Simulator/XCTest/DeviceSupport/library-cache rules in section 4 below are absolute: no flag (including `--older-than 0`) overrides them, though `--older-than <days>` larger than a category default tightens the age gate. Config `[age]` keys `simulator_days`, `xctest_device_days`, `device_support_days`, `library_caches_days`, `library_logs_days` set the defaults above.
 
 \* Fresh-build guard: `derived-data`, `swift-build`, and `rust-target` items younger than the fresh-build minimum (config `[age] fresh_build_days`, default **1 day**; `--fresh-build-days` overrides; an explicit `--older-than` overrides both) are listed but never `safe` by default — an actively building project must not look reclaimable. Their whole-day age `0` therefore fails the default gate; age `1` passes.
 
@@ -152,6 +161,7 @@ Field definitions:
 | `items[].scope` | string | `"root"` if the item is inside a named root, else `"global"` (known cache/worktree locations; requires the global opt-in). |
 | `items[].contained_by` | string | *(only when nested)* Path of the nearest ancestor candidate containing this item (e.g. a clone's `.build`). Contained items are excluded from `summary` byte totals (except `freed_bytes`, above); in `apply` mode they are deleted with (and counted through) their ancestor when the ancestor is deleted, otherwise judged on their own merits — subject to the containment family rule (invariant 9). |
 | `items[].prune_only` | boolean | *(only when true)* The item must be reclaimed with its tool's own prune command (`pnpm store prune` for `pnpm-store`), never by wholesale deletion. Such items are always `safe: false`; their reclaimable size is prune-bounded and unknown, so their `bytes` are reported (store size) but never counted as reclaimable. |
+| `items[].simulator` | object | *(simulator/xctest-device items only)* State evidence behind the verdict: `{ "udid": string, "state": string \| null, "state_known": boolean, "last_used_at": string \| null, "runtime": string \| null, "name": string \| null }`. `state` is the `simctl` state verbatim; `null` with `state_known: false` means simctl did not report the device and the item is unsafe (fail-closed). `last_used_at` is RFC 3339 UTC. Absent for all other categories. |
 | `items[].safe` | boolean | `true` if the item is eligible for deletion. For nested items this is the *effective* verdict after the containment family rule (invariant 9): a containment family (an item plus everything joined to it by `contained_by`) is safe only if every member is safe on its own merits. |
 | `items[].reason` | string | Human-readable explanation, especially when `safe: false` (protected, dirty git, unpushed commits, too recent, symlink, crosses mount). Wording may differ between implementations; contract tests compare `safe`, not `reason`. |
 | `items[].deleted` | boolean | *(apply mode only)* whether the item was deleted. |
@@ -181,7 +191,7 @@ Field definitions:
 
 `status` is one of `"ok"`, `"warn"`, `"fail"`.
 
-Doctor honesty rules: an **empty protected list** (including a missing config file, where defaults protect nothing) makes the `config` check `"warn"` with an explicit WARNING detail — silence would imply protection that does not exist. The `full-disk-access` check is explicitly **shallow** (top-level directory listings only) and its detail must say so; deeper TCC denials can still surface as per-path scan errors. Until simulator discovery ships (v1.1, #4), doctor carries a `simulator` check at `"warn"` rather than letting the category silently report zero items.
+Doctor honesty rules: an **empty protected list** (including a missing config file, where defaults protect nothing) makes the `config` check `"warn"` with an explicit WARNING detail — silence would imply protection that does not exist. The `full-disk-access` check is explicitly **shallow** (top-level directory listings only) and its detail must say so; deeper TCC denials can still surface as per-path scan errors. The `simulator` check reports whether `simctl` is available: `"ok"` when it is (simulator discovery is then functional under its opt-in rules), `"warn"` when it is not — in that case simulator devices are still listed with unknown state and are never `safe`, which doctor must say rather than letting the category silently report zero items.
 
 ### `analyze`
 
@@ -311,11 +321,31 @@ Where the tool offers its own cleanup command (`brew cleanup`, `pnpm store prune
 
 **pnpm store exception (normative):** the store is *prune-only*. It is never `safe` and never wholesale-deleted (`rm` of the store breaks integrity for every pnpm project). Scans report the store's size with `prune_only: true` and a reason prescribing `pnpm store prune`; its reclaimable bytes are whatever prune frees — prune-bounded and not knowable from the store size alone — so they are never counted in `reclaimable_bytes`. v1 reports and prescribes; it does not invoke `pnpm store prune` itself (freed bytes would require parsing tool output).
 
-### 4. Optional / Phase 1.5: CoreSimulator
+### 4. v1.1: simulators, DeviceSupport, package and Library caches/logs
 
-- Prune unavailable simulators and runtimes via `xcrun simctl` (`simctl delete unavailable`, runtime listing).
-- Opt-in only (`--category simulator`), because these are managed by Xcode.
-- **Do not sum `CoreDevice/DeviceFS` virtual mounted sizes as real disk usage.** Those mounts report virtual sizes that do not correspond to space actually used on disk. Report only real allocated bytes, or skip the path and note it.
+All categories in this section are double opt-in (see the category table) and inherit every safety invariant above. Only the enumerated locations are ever considered; nothing else under `$HOME` is discovered by these categories.
+
+**Simulator and XCTest devices (`simulator`, `xctest-device`).** Items are direct children of the enumerated devices bases whose names are UDID-shaped (`8-4-4-4-12` hex); the bases themselves and non-UDID children are never items. State comes from `xcrun simctl list devices -j`, corroborated by each device's `device.plist` (`lastUsedAt`, runtime, name) for evidence only — the plist alone never establishes known state. A device is `safe` only when **all** hold, and each failure is `safe: false` with the evidence in `reason` and `items[].simulator`:
+
+1. simctl reports the UDID with state exactly `Shutdown`. Unknown, missing, unparseable, `Booted`, or any other state refuses (fail-closed).
+2. The device's runtime has no booted device in the same simctl listing (extra scrutiny for runtimes in use). Runtimes themselves are never items and never deleted in v1.1.
+3. Recency: both the newest-mtime age (`age_days`) and the last-used age (`simctl`/`device.plist` `lastUsedAt`) are at least the effective threshold — the stricter of the category default (`simulator_days`/`xctest_device_days`, default 7) and any explicit `--older-than`. An explicit `--older-than 0` therefore cannot make a recent device safe.
+
+Deletion goes through `simctl delete <UDID>`, never raw file removal, and the deletion-time re-check re-queries simctl, so a device booted since the scan is refused. **Do not sum `CoreDevice/DeviceFS` virtual mounted sizes as real disk usage** — sizes are allocated bytes from the standard walker, never virtual mount sizes.
+
+On systems where `xcodebuild test` clones live directly under `CoreSimulator/Devices` (current Xcode), those devices are covered by the `simulator` category; `xctest-device` enumerates the dedicated XCTestDevices bases where present.
+
+**DeviceSupport (`device-support`).** Items are direct children of `~/Library/Developer/Xcode/iOS DeviceSupport`. The version is the first dotted-numeric token in the directory name (`27.2.1` in `iPad13,1 27.2.1 (24B156)`). The newest parseable version among current siblings is presumed current and is **never** safe; unparseable names and an undeterminable newest version fail closed. Older versions are safe only past `device_support_days` (default 30) and all inherited guards; the newest version is re-read at deletion time.
+
+**Package caches (`gradle-cache`, `maven-cache`, `bun-cache`).** Whole enumerated cache directories (`~/.gradle/caches`, `~/.m2/repository`, `~/.bun/install/cache`), regenerated on demand, under the inherited guards. Existing categories (`homebrew-cache`, `cargo-cache`, `npm-cache` for `~/.npm/_cacache`, `python-cache`) are unchanged; `pnpm-store` remains prune-only.
+
+**Library caches (`library-caches`).** Direct children of `~/Library/Caches` except `Homebrew` and `pip` (owned by their dedicated categories). An item is safe only past `library_caches_days` (default 14) **and** when its app does not appear to be running (process table via `ps`; matching is deliberately over-broad — app name or significant name token present in a running command line — because false positives refuse deletion, the safe direction). If the running-app check cannot be performed, items fail closed. The check re-runs at deletion time.
+
+**Library logs (`library-logs`).** Direct children of `~/Library/Logs`, safe only past `library_logs_days` (default 30) and all inherited guards.
+
+**Testing seams (informational).** `$SCOUR_SIMCTL` (simctl-compatible executable, invoked without the `simctl` prefix; default `/usr/bin/xcrun simctl`) and `$SCOUR_PS` (default `/bin/ps`) let contract tests drive fixtures without touching real devices or processes, mirroring the existing `$HOME` seam. They do not change any verdict rule.
+
+**Not in v1.1:** simulator runtime listing/deletion, bulk `simctl delete unavailable`, a dedicated preview-clone category (clones under `Devices` are covered as `simulator` devices), Docker reporting/pruning, browser caches, Trash emptying, app-uninstall leftovers/orphan preferences, and system optimizers. Each needs its own spec decision; the app uninstaller remains explicitly out of scope.
 
 ## Hard safety invariants
 
@@ -357,6 +387,13 @@ git_worktree_days = 14
 scratch_clone_days = 14
 # Minimum age for DerivedData/.build/target to be safe by default
 fresh_build_days = 1
+# v1.1 opt-in category recency floors (simulator/device recency is the
+# stricter of these and any explicit --older-than; never weakened below)
+simulator_days = 7
+xctest_device_days = 7
+device_support_days = 30
+library_caches_days = 14
+library_logs_days = 30
 
 [categories]
 # Disable categories by id
@@ -367,4 +404,4 @@ A missing config file is fine; defaults apply. An invalid config file is an erro
 
 ## Menu bar app (v1.2, informational)
 
-The macOS menu bar app (`apps/scour-menubar/`) is a consumer of this contract, not a second implementation. It drives the engine only as a subprocess (`scan`/`clean` with `--json --progress`, `doctor --json`, explicit `--selection-file` for cleans), verifies `schema_version: 1` plus the `--progress`/`--selection-file` capabilities before enabling actions, and contains no verdict or deletion logic of its own. Its doctor-attention mapping (presentation only, no change to doctor semantics): `config` warn/fail (notably the empty-protected-list warning), `full-disk-access` warn/fail, `git` fail, and `disk-free` warn/fail drive the attention state; the `simulator` and `category-locations` checks are shown in a details list but never drive attention (the former warns permanently until v1.1). Audit entries derived from deletion events are stored app-locally (JSONL under `~/Library/Application Support/ScourMenuBar/`). The normative contract remains everything above; v2 implementations must satisfy the engine sections exactly as before.
+The macOS menu bar app (`apps/scour-menubar/`) is a consumer of this contract, not a second implementation. It drives the engine only as a subprocess (`scan`/`clean` with `--json --progress`, `doctor --json`, explicit `--selection-file` for cleans), verifies `schema_version: 1` plus the `--progress`/`--selection-file` capabilities before enabling actions, and contains no verdict or deletion logic of its own. Its doctor-attention mapping (presentation only, no change to doctor semantics): `config` warn/fail (notably the empty-protected-list warning), `full-disk-access` warn/fail, `git` fail, and `disk-free` warn/fail drive the attention state; the `simulator` (simctl availability) and `category-locations` checks are shown in a details list but never drive attention. Audit entries derived from deletion events are stored app-locally (JSONL under `~/Library/Application Support/ScourMenuBar/`). The normative contract remains everything above; v2 implementations must satisfy the engine sections exactly as before.

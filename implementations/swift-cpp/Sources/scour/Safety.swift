@@ -51,6 +51,11 @@ struct Item {
     var snapshotDateKnown: Bool = false
     var snapshotSizeKnown: Bool = false
     var snapshotName: String? = nil
+    /// Simulator-family evidence (v1.1): UDID, simctl state (nil =
+    /// unknown), last-used timestamp, runtime and device name. Only set
+    /// for `simulator`/`xctest-device` items; emitted as the `simulator`
+    /// JSON object so age/state evidence is inspectable from output.
+    var simulatorEvidence: SimulatorEvidence? = nil
 }
 
 final class SafetyEvaluator: @unchecked Sendable {
@@ -61,14 +66,29 @@ final class SafetyEvaluator: @unchecked Sendable {
     let includeGlobal: Bool
     let git: String?
     var gitCache: [String: GitGuard.Verdict] = [:]
+    /// v1.1 category oracles. Nil oracles fail closed for their
+    /// categories. At deletion time callers pass freshly constructed
+    /// oracles, so re-checks re-query simctl/ps/current versions.
+    let simOracle: SimctlOracle?
+    let runningApps: RunningAppsProvider?
+    let deviceSupportNewestVersion: [Int]?
+    let simulatorFloorDays: Int
+    let xctestFloorDays: Int
 
-    init(home: String, roots: [String], protectedPaths: [String], scratchDirs: [String], includeGlobal: Bool, git: String?) {
+    init(home: String, roots: [String], protectedPaths: [String], scratchDirs: [String], includeGlobal: Bool, git: String?,
+         simOracle: SimctlOracle? = nil, runningApps: RunningAppsProvider? = nil,
+         deviceSupportNewestVersion: [Int]? = nil, simulatorFloorDays: Int = 7, xctestFloorDays: Int = 7) {
         self.home = home
         self.roots = roots
         self.protectedPaths = protectedPaths
         self.scratchDirs = scratchDirs
         self.includeGlobal = includeGlobal
         self.git = git
+        self.simOracle = simOracle
+        self.runningApps = runningApps
+        self.deviceSupportNewestVersion = deviceSupportNewestVersion
+        self.simulatorFloorDays = simulatorFloorDays
+        self.xctestFloorDays = xctestFloorDays
     }
 
     /// Evaluate git guards for `repos` concurrently (bounded by GCD's pool)
@@ -89,12 +109,19 @@ final class SafetyEvaluator: @unchecked Sendable {
     func knownBases() -> [String] {
         [
             home + "/Library/Developer/Xcode/DerivedData",
+            home + "/Library/Developer/CoreSimulator",
+            home + "/Library/Developer/Xcode/iOS DeviceSupport",
+            home + "/Library/Developer/Xcode/XCTestDevices",
             home + "/Library/Caches",
             home + "/Library/Application Support/MobileSync",
+            home + "/Library/Logs",
             home + "/.cargo",
             home + "/.npm",
             home + "/Library/pnpm",
             home + "/.cache",
+            home + "/.gradle",
+            home + "/.m2",
+            home + "/.bun",
         ] + scratchDirs
     }
 
@@ -217,6 +244,47 @@ final class SafetyEvaluator: @unchecked Sendable {
                 if !recheck { gitCache[repo] = verdict }
             }
             if !verdict.ok { return (false, verdict.reason) }
+        }
+        // v1.1 category-specific guards (all fail-closed, all absolute:
+        // no flag overrides them). Simulator recency uses the stricter
+        // of the effective threshold and the configured floor, so an
+        // explicit `--older-than 0` can never make a recent device safe.
+        let base = ScourPaths.basename(of: p)
+        switch category {
+        case .simulator, .xctestDevice:
+            guard let oracle = simOracle else {
+                return (false, "simulator state checker unavailable; failing closed")
+            }
+            let floor = category == .simulator ? simulatorFloorDays : xctestFloorDays
+            if let refusal = oracle.refusal(udid: base, path: p, thresholdDays: max(ageThreshold, floor)) {
+                return refusal
+            }
+        case .deviceSupport:
+            guard let version = DeviceSupportVersion.parse(base) else {
+                return (false, "unparseable DeviceSupport version in '\(base)'; failing closed")
+            }
+            guard let newest = deviceSupportNewestVersion else {
+                return (false, "could not determine newest DeviceSupport version; failing closed")
+            }
+            if DeviceSupportVersion.compare(version, newest) == 0 {
+                return (false, "newest DeviceSupport version (\(base)) is presumed current and is never deleted")
+            }
+        case .libraryCaches:
+            guard let provider = runningApps else {
+                return (false, "running-app check unavailable for \(base); failing closed")
+            }
+            let check = provider.check(appName: base)
+            if !check.known {
+                return (false, "running-app check failed for \(base); failing closed")
+            }
+            if check.running {
+                return (false, "app appears to be running (\(base)); its cache is refused")
+            }
+        case .derivedData, .xcresult, .swiftBuild, .rustTarget, .nodeModules, .nextBuild,
+             .gitWorktree, .scratchClone, .homebrewCache, .cargoCache, .npmCache, .pnpmStore,
+             .pythonCache, .gradleCache, .mavenCache, .bunCache, .libraryLogs,
+             .iosBackup, .timeMachineSnapshot:
+            break
         }
         if ageDays < ageThreshold {
             return (false, "too recent: newest file is \(ageDays)d old, threshold is \(ageThreshold)d")

@@ -44,6 +44,10 @@ SAFETY: dry-run by default; discovery is confined to the named roots unless
 --include-global-caches is given; protected paths, dirty/unpushed git state,
 symlinks, and unknown-age items are never deleted. Analyze is read-only and
 confined to its target path: it never follows symlinks or crosses mounts.
+v1.1 categories (simulator, xctest-device, device-support, gradle-cache,
+maven-cache, bun-cache, library-caches, library-logs) are opt-in only:
+explicit --category plus --include-global-caches, Shutdown/recency checks
+for simulators, running-app refusal for Library caches.
 See docs/SPEC.md.
 """
 
@@ -235,8 +239,19 @@ func ageThreshold(for category: Category, explicit: Int?, config: ScourConfig, f
     // overrides this like every other default.
     case .derivedData, .swiftBuild, .rustTarget:
         return freshBuildDays
+    case .simulator:
+        return config.simulatorDays
+    case .xctestDevice:
+        return config.xctestDeviceDays
+    case .deviceSupport:
+        return config.deviceSupportDays
+    case .libraryCaches:
+        return config.libraryCachesDays
+    case .libraryLogs:
+        return config.libraryLogsDays
     case .xcresult, .nodeModules, .nextBuild,
-         .homebrewCache, .cargoCache, .npmCache, .pnpmStore, .pythonCache, .simulator,
+         .homebrewCache, .cargoCache, .npmCache, .pnpmStore, .pythonCache,
+         .gradleCache, .mavenCache, .bunCache,
          .iosBackup, .timeMachineSnapshot:
         return 0
     }
@@ -280,6 +295,18 @@ func collectItems(
         // Report-only categories (issue #8) — global scope, inherit confinement.
         discovery.scanIOSBackups(home: home, enabled: enabledSet, roots: roots, includeGlobal: globalDiscovery)
         discovery.scanTMSnapshots(enabled: enabledSet, roots: roots, includeGlobal: globalDiscovery)
+        // v1.1 opt-in categories (#4): each scan no-ops unless its
+        // category was explicitly requested, and this whole block only
+        // runs under the global opt-in (or a root covering $HOME).
+        discovery.scanDeviceChildren(base: home + "/Library/Developer/CoreSimulator/Devices", category: .simulator, enabled: enabledSet)
+        discovery.scanXCTestDevices(home: home, enabled: enabledSet)
+        discovery.scanDeviceSupport(home: home, enabled: enabledSet)
+        discovery.scanKnownItem(path: home + "/.gradle/caches", category: .gradleCache, enabled: enabledSet)
+        discovery.scanKnownItem(path: home + "/.m2/repository", category: .mavenCache, enabled: enabledSet)
+        discovery.scanKnownItem(path: home + "/.bun/install/cache", category: .bunCache, enabled: enabledSet)
+        // Homebrew/pip stay owned by their dedicated categories above.
+        discovery.scanLibraryChildren(base: home + "/Library/Caches", category: .libraryCaches, enabled: enabledSet, exclude: ["Homebrew", "pip"])
+        discovery.scanLibraryChildren(base: home + "/Library/Logs", category: .libraryLogs, enabled: enabledSet, exclude: [])
     } else {
         // Even without global opt-in, report-only categories obey the same
         // confinement helper (they check includeGlobal internally), so call
@@ -309,9 +336,15 @@ func collectItems(
     }
     reporter.phaseProgress("git-check", currentPath: roots.first)
 
+    // Oracles load lazily on first use: default scans (no v1.1
+    // categories enabled) never spawn simctl/ps at all.
+    let simOracle = SimctlOracle()
     let evaluator = SafetyEvaluator(
         home: home, roots: roots, protectedPaths: config.protectedPaths,
-        scratchDirs: config.scratchDirs, includeGlobal: globalDiscovery, git: git
+        scratchDirs: config.scratchDirs, includeGlobal: globalDiscovery, git: git,
+        simOracle: simOracle, runningApps: RunningAppsProvider(),
+        deviceSupportNewestVersion: DeviceSupportVersion.newest(home: home),
+        simulatorFloorDays: config.simulatorDays, xctestFloorDays: config.xctestDeviceDays
     )
     let candidateRepos = discovery.candidates.compactMap {
         GitGuard.enclosingRepo(for: $0.path, home: home)
@@ -443,6 +476,10 @@ func collectItems(
             // and reason enrichment, not via errors[] (which would make the whole scan exit 1).
             // The item remains present with null fields for unknown values — never guessed.
         }
+        if cand.category == .simulator || cand.category == .xctestDevice {
+            item.simulatorEvidence = simOracle.evidence(
+                udid: ScourPaths.basename(of: cand.path), path: cand.path)
+        }
         items.append(item)
         // Contained candidates are walked but excluded from bytes_found
         // (their bytes are already counted in their ancestor's).
@@ -563,9 +600,16 @@ func deleteItem(_ item: Item, family: [Item] = [], config: ScourConfig, roots: [
     // item that flipped unsafe since the scan blocks this deletion even
     // when this item's own guards still pass.
     let home = ScourPaths.home()
+    // Fresh oracles per deletion: the re-check re-queries simctl and ps
+    // and re-reads the current DeviceSupport version, so state flipped
+    // since the scan (booted device, started app, new OS support)
+    // refuses deletion here even if the scan verdict was safe.
     let evaluator = SafetyEvaluator(
         home: home, roots: roots, protectedPaths: config.protectedPaths,
-        scratchDirs: config.scratchDirs, includeGlobal: includeGlobal, git: git
+        scratchDirs: config.scratchDirs, includeGlobal: includeGlobal, git: git,
+        simOracle: SimctlOracle(), runningApps: RunningAppsProvider(),
+        deviceSupportNewestVersion: DeviceSupportVersion.newest(home: home),
+        simulatorFloorDays: config.simulatorDays, xctestFloorDays: config.xctestDeviceDays
     )
     let threshold = ageThreshold(for: item.category, explicit: explicitOlderThan, config: config, freshBuildDays: freshBuildDays)
     let (safe, reason) = evaluator.evaluate(
@@ -598,6 +642,17 @@ func deleteItem(_ item: Item, family: [Item] = [], config: ScourConfig, roots: [
             errors.append(ScourErrorEntry(path: item.path, message: "git worktree remove failed"))
             return DeleteOutcome(deleted: false, verdict: "failed", reason: "git worktree remove failed")
         }
+    }
+    if item.category == .simulator || item.category == .xctestDevice {
+        // Simulator devices are CoreSimulator-managed entities: delete
+        // via `simctl delete <UDID>`, never raw rm (issue #4).
+        let udid = ScourPaths.basename(of: item.path)
+        let result = SimctlRunner.run(["delete", udid], timeoutSeconds: 120)
+        if result.exitCode == 0, !result.timedOut, !ScourPaths.exists(item.path) {
+            return DeleteOutcome(deleted: true, verdict: "deleted", reason: "")
+        }
+        errors.append(ScourErrorEntry(path: item.path, message: "simctl delete \(udid) failed"))
+        return DeleteOutcome(deleted: false, verdict: "failed", reason: "simctl delete \(udid) failed")
     }
     do {
         try FileManager.default.removeItem(atPath: item.path)
@@ -768,13 +823,25 @@ func runDoctor(json: Bool, configPath: String) -> Int32 {
         home + "/.cache/uv",
         home + "/Library/Caches/pip",
         home + "/Library/Application Support/MobileSync/Backup",
+        home + "/Library/Developer/CoreSimulator/Devices",
+        home + "/Library/Developer/Xcode/iOS DeviceSupport",
+        home + "/.gradle/caches",
+        home + "/.m2/repository",
+        home + "/.bun/install/cache",
+        home + "/Library/Caches",
+        home + "/Library/Logs",
     ]
     let present = known.filter { ScourPaths.exists($0) }.count
     checks.append((name: "category-locations", status: present > 0 ? "ok" : "warn", detail: "\(present) of \(known.count) known cache/DerivedData locations present under \(home)"))
 
-    // The simulator category validates but is not discovered until v1.1
-    // (#4). Warn instead of staying silently at zero (#11).
-    checks.append((name: "simulator", status: "warn", detail: "simulator category recognized but discovery not implemented until v1.1 (#4); scans report no simulator items"))
+    // v1.1 (#4): simulator discovery ships, but it is useless without
+    // simctl — say so plainly instead of silently reporting zero safe
+    // devices (unknown state fails closed in scans either way).
+    if SimctlRunner.available() {
+        checks.append((name: "simulator", status: "ok", detail: "simctl available; simulator/xctest-device categories are opt-in (--category + --include-global-caches) and require known Shutdown state past the recency threshold"))
+    } else {
+        checks.append((name: "simulator", status: "warn", detail: "simctl unavailable; simulator devices are reported with unknown state and are never safe (fail-closed)"))
+    }
 
     // Report-only categories (issue #8): doctor reports their discoverability.
     let backupRoot = home + "/Library/Application Support/MobileSync/Backup"

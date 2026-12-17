@@ -18,6 +18,16 @@ enum Category: String, CaseIterable {
     case simulator = "simulator"
     case iosBackup = "ios-backup"
     case timeMachineSnapshot = "time-machine-snapshot"
+    // v1.1 opt-in categories (issue #4). Deliberately absent from
+    // `defaultOrder`: each requires an explicit `--category` plus the
+    // global-scope opt-in, on top of every inherited guard.
+    case xctestDevice = "xctest-device"
+    case deviceSupport = "device-support"
+    case gradleCache = "gradle-cache"
+    case mavenCache = "maven-cache"
+    case bunCache = "bun-cache"
+    case libraryCaches = "library-caches"
+    case libraryLogs = "library-logs"
 
     /// SPEC table order, excluding the Phase 1.5 opt-in category.
     /// Report-only categories (ios-backup, time-machine-snapshot) are
@@ -35,10 +45,12 @@ enum Category: String, CaseIterable {
     var isGlobalCategory: Bool {
         switch self {
         case .derivedData, .homebrewCache, .cargoCache, .npmCache, .pnpmStore, .pythonCache,
-             .iosBackup, .timeMachineSnapshot:
+             .iosBackup, .timeMachineSnapshot,
+             .simulator, .xctestDevice, .deviceSupport, .gradleCache, .mavenCache, .bunCache,
+             .libraryCaches, .libraryLogs:
             return true
         case .xcresult, .swiftBuild, .rustTarget, .nodeModules, .nextBuild,
-             .gitWorktree, .scratchClone, .simulator:
+             .gitWorktree, .scratchClone:
             return false
         }
     }
@@ -68,7 +80,14 @@ enum Category: String, CaseIterable {
         case .npmCache: return "npm cache (~/.npm/_cacache)"
         case .pnpmStore: return "pnpm store (prune-only via `pnpm store prune`; never wholesale-deleted)"
         case .pythonCache: return "Python package cache (uv/pip)"
-        case .simulator: return "unavailable simulator (Phase 1.5)"
+        case .simulator: return "shut-down simulator device past recency threshold"
+        case .xctestDevice: return "stale XCTest device (Shutdown, past recency threshold)"
+        case .deviceSupport: return "superseded iOS DeviceSupport version"
+        case .gradleCache: return "Gradle cache (~/.gradle/caches); regenerated on demand"
+        case .mavenCache: return "Maven local repository cache (~/.m2/repository)"
+        case .bunCache: return "Bun install cache (~/.bun/install/cache)"
+        case .libraryCaches: return "per-app Library cache (app not running)"
+        case .libraryLogs: return "per-app logs past age threshold"
         case .iosBackup: return "iOS device backup (report-only; see ~/Library/Application Support/MobileSync/Backup)"
         case .timeMachineSnapshot: return "Time Machine local snapshot (report-only; thin via `sudo tmutil thinlocalsnapshots`)"
         }

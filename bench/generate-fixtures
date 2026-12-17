@@ -32,7 +32,9 @@ whenever the fixtures are (re)generated.
 Usage: bench/generate-fixtures [--output DIR] [--scale small|medium|large] [--force]
 """
 import argparse
+import datetime
 import json
+import plistlib
 import os
 import random
 import shutil
@@ -45,6 +47,77 @@ NOW = time.time()
 DAY = 86400
 OLD = NOW - 40 * DAY
 RECENT = NOW - 1 * DAY
+
+# Fake simctl for v1.1 fixtures: serves `list devices -j` / `list runtimes
+# -j` from $SCOUR_FAKE_SIMCTL_STATE, logs deletes to $SCOUR_FAKE_SIMCTL_LOG
+# and removes the device dir under $HOME on successful delete. Refuses to
+# delete non-Shutdown devices, like real simctl.
+FAKE_SIMCTL_SCRIPT = '''#!/usr/bin/env python3
+import json, os, shutil, sys
+state_path = os.environ.get("SCOUR_FAKE_SIMCTL_STATE", "")
+log_path = os.environ.get("SCOUR_FAKE_SIMCTL_LOG", "")
+def load():
+    with open(state_path) as fh:
+        return json.load(fh)
+def main():
+    args = sys.argv[1:]
+    if args[:2] == ["list", "devices"]:
+        groups = {}
+        for udid, d in load().get("devices", {}).items():
+            rt = d.get("runtime", "com.apple.CoreSimulator.SimRuntime.iOS-17-0")
+            groups.setdefault(rt, []).append({
+                "udid": udid, "name": d.get("name", "FixtureDevice"),
+                "state": d.get("state", "Shutdown"), "lastUsedAt": d.get("lastUsedAt"),
+                "isAvailable": d.get("isAvailable", True),
+                "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17",
+                "dataPath": ""})
+        json.dump({"devices": groups}, sys.stdout)
+        return 0
+    if args[:2] == ["list", "runtimes"]:
+        rts, seen = [], set()
+        for d in load().get("devices", {}).values():
+            rt = d.get("runtime", "com.apple.CoreSimulator.SimRuntime.iOS-17-0")
+            if rt not in seen:
+                seen.add(rt)
+                rts.append({"identifier": rt, "version": "17.0", "isAvailable": True})
+        json.dump({"runtimes": rts}, sys.stdout)
+        return 0
+    if args[:1] == ["delete"] and len(args) == 2:
+        udid = args[1]
+        dev = load().get("devices", {}).get(udid)
+        if log_path:
+            with open(log_path, "a") as fh:
+                fh.write("delete " + udid + "\\n")
+        if dev is None or dev.get("state") != "Shutdown":
+            print("simctl: cannot delete " + udid, file=sys.stderr)
+            return 1
+        home = os.environ.get("HOME", "")
+        for base in ("Library/Developer/CoreSimulator/Devices",
+                     "Library/Developer/CoreSimulator/XCTestDevices",
+                     "Library/Developer/Xcode/XCTestDevices"):
+            p = os.path.join(home, base, udid)
+            if os.path.islink(p):
+                os.unlink(p)
+            elif os.path.lexists(p):
+                shutil.rmtree(p)
+        return 0
+    print("fake simctl: unsupported args " + repr(args), file=sys.stderr)
+    return 1
+sys.exit(main())
+'''
+
+# Fake ps for v1.1 fixtures: prints one fake command line per entry in
+# $SCOUR_FAKE_PS_STATE, so tests can flip "running app" state.
+FAKE_PS_SCRIPT = '''#!/usr/bin/env python3
+import os, sys
+p = os.environ.get("SCOUR_FAKE_PS_STATE", "")
+if p and os.path.exists(p):
+    for line in open(p):
+        name = line.strip()
+        if name:
+            print("/Applications/" + name + ".app/Contents/MacOS/" + name)
+sys.exit(0)
+'''
 
 SCALES = {
     # per-tree file counts; medium totals >100k sparse files
@@ -468,6 +541,96 @@ def main():
     # but we already test protected handling elsewhere; for iOS we add a backup whose path is inside protected
     # by making a protected symlink target? Simpler: ensure backup_root itself is not protected, so per-item
     # protected checks remain relevant via config's protected list.
+    # --- v1.1 opt-in categories (#4): simulators, XCTest, DeviceSupport,
+    # package caches, per-app Library caches/logs. All under the fake home
+    # (global scope); every verdict is exercised by contract tests. A fake
+    # simctl + fake ps (fixture root) back the state/running-app oracles so
+    # tests never touch real CoreSimulator devices or processes.
+    def rfc(ts):
+        return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    rt17 = "com.apple.CoreSimulator.SimRuntime.iOS-17-0"
+    rt18 = "com.apple.CoreSimulator.SimRuntime.iOS-18-0"
+    sim_state = {}
+
+    def make_device(base_rel, udid, runtime, state, last_used_ts, mtime, plist=True, name="Fixture"):
+        d = os.path.join(home, base_rel, udid)
+        gen(d, counts["misc"])
+        if plist:
+            with open(os.path.join(d, "device.plist"), "wb") as fh:
+                plistlib.dump({
+                    "UDID": udid, "name": name, "runtime": runtime,
+                    "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17",
+                    "state": 1,
+                    "lastUsedAt": datetime.datetime.fromtimestamp(last_used_ts, tz=datetime.timezone.utc),
+                    "isDeleted": False, "isEphemeral": False,
+                }, fh)
+        set_mtime_tree(d, mtime)
+        if state is not None:
+            sim_state[udid] = {"name": name, "state": state, "runtime": runtime,
+                               "lastUsedAt": rfc(last_used_ts), "isAvailable": True}
+        return d
+
+    dev_base = "Library/Developer/CoreSimulator/Devices"
+    make_device(dev_base, "11111111-1111-1111-1111-111111111111", rt17, "Shutdown", OLD, OLD, name="OldShutdown")
+    booted_dev = make_device(dev_base, "22222222-2222-2222-2222-222222222222", rt18, "Booted", NOW, OLD, name="BootedPhone")
+    write(os.path.join(booted_dev, "SENTINEL.txt"), "booted device sentinel\n")
+    set_mtime_tree(booted_dev, OLD)
+    make_device(dev_base, "33333333-3333-3333-3333-333333333333", rt18, "Shutdown", OLD, OLD, name="ShutdownOnBootedRuntime")
+    make_device(dev_base, "44444444-4444-4444-4444-444444444444", rt17, "Shutdown", OLD, NOW, name="RecentMtime")
+    make_device(dev_base, "55555555-5555-5555-5555-555555555555", rt17, "Shutdown", NOW - 86400, OLD, name="RecentLastUsed")
+    make_device(dev_base, "66666666-6666-6666-6666-666666666666", rt17, None, OLD, OLD, name="UnknownState")
+    make_device(dev_base, "77777777-7777-7777-7777-777777777777", rt17, None, OLD, OLD, plist=False, name="NoPlist")
+    make_device(dev_base, "88888888-8888-8888-8888-888888888888", rt17, "Shutdown", OLD, OLD, name="ProtectedPhone")
+    make_device(dev_base, "99999999-9999-9999-9999-999999999999", rt17, "Booting", OLD, OLD, name="BootingPhone")
+    gen(os.path.join(home, dev_base, "NotADevice"), counts["misc"])
+    set_mtime_tree(os.path.join(home, dev_base, "NotADevice"), OLD)
+    os.symlink(os.path.join(home, dev_base, "11111111-1111-1111-1111-111111111111"),
+               os.path.join(home, dev_base, "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"))
+
+    xct_base = "Library/Developer/CoreSimulator/XCTestDevices"
+    make_device(xct_base, "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB", rt17, "Shutdown", OLD, OLD, name="OldXCTest")
+    make_device(xct_base, "CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC", rt17, "Shutdown", OLD, NOW, name="RecentXCTest")
+
+    ds_base = os.path.join(home, "Library/Developer/Xcode/iOS DeviceSupport")
+    gen(os.path.join(ds_base, "15.0 (20A362)"), counts["misc"])
+    set_mtime_tree(os.path.join(ds_base, "15.0 (20A362)"), OLD)
+    gen(os.path.join(ds_base, "16.0 (21A305)"), counts["misc"])
+    set_mtime_tree(os.path.join(ds_base, "16.0 (21A305)"), NOW)
+    ds_newest = os.path.join(ds_base, "17.0 (21A329)")
+    gen(ds_newest, counts["misc"])
+    write(os.path.join(ds_newest, "SENTINEL.txt"), "newest devicesupport sentinel\n")
+    set_mtime_tree(ds_newest, OLD)
+    gen(os.path.join(ds_base, "MysteryDir"), counts["misc"])
+    set_mtime_tree(os.path.join(ds_base, "MysteryDir"), OLD)
+
+    for rel in [".gradle/caches", ".m2/repository", ".bun/install/cache"]:
+        p = os.path.join(home, rel)
+        gen(p, counts["misc"])
+        set_mtime_tree(p, OLD)
+
+    lc_base = os.path.join(home, "Library/Caches")
+    gen(os.path.join(lc_base, "OldApp"), counts["misc"])
+    set_mtime_tree(os.path.join(lc_base, "OldApp"), OLD)
+    safari_cache = os.path.join(lc_base, "Safari")
+    gen(safari_cache, counts["misc"])
+    write(os.path.join(safari_cache, "SENTINEL.txt"), "running app cache sentinel\n")
+    set_mtime_tree(safari_cache, OLD)
+    gen(os.path.join(lc_base, "FreshApp"), counts["misc"])
+    set_mtime_tree(os.path.join(lc_base, "FreshApp"), NOW)
+
+    ll_base = os.path.join(home, "Library/Logs")
+    gen(os.path.join(ll_base, "OldTool"), counts["misc"])
+    set_mtime_tree(os.path.join(ll_base, "OldTool"), OLD)
+    gen(os.path.join(ll_base, "FreshTool"), counts["misc"])
+    set_mtime_tree(os.path.join(ll_base, "FreshTool"), NOW)
+
+    write(os.path.join(out, "sim-state.json"), json.dumps({"devices": sim_state}, indent=2) + "\n")
+    write(os.path.join(out, "ps-state.txt"), "Safari\n")
+    write(os.path.join(out, "fake-simctl"), FAKE_SIMCTL_SCRIPT)
+    os.chmod(os.path.join(out, "fake-simctl"), 0o755)
+    write(os.path.join(out, "fake-ps"), FAKE_PS_SCRIPT)
+    os.chmod(os.path.join(out, "fake-ps"), 0o755)
 
     # --- misc symlinks --------------------------------------------------------
     os.symlink(measure, os.path.join(dev, "link-to-protected"))
@@ -482,6 +645,7 @@ def main():
         "protected = [\n"
         '  "~/Developer/measure",\n'
         '  "~/Developer/awake",\n'
+        '  "~/Library/Developer/CoreSimulator/Devices/88888888-8888-8888-8888-888888888888",\n'
         "]\n"
         'scratch_dirs = ["~/Developer/t3-runs"]\n'
         "\n"
@@ -489,6 +653,11 @@ def main():
         "git_worktree_days = 14\n"
         "scratch_clone_days = 14\n"
         "fresh_build_days = 1\n"
+        "simulator_days = 7\n"
+        "xctest_device_days = 7\n"
+        "device_support_days = 30\n"
+        "library_caches_days = 14\n"
+        "library_logs_days = 30\n"
         "\n"
         "[categories]\n"
         "disabled = []\n"
