@@ -30,10 +30,15 @@ struct ScanSummary: Codable {
     var byCategory: [String: CategorySummary]?
     var byScope: [String: CategorySummary]?
 
-    /// Sum of bytes over the given items, excluding contained items
-    /// (mirrors the engine's summary accounting).
+    /// Sum of bytes over the given items the way the engine credits
+    /// freed bytes (#14): a contained item counts only when its
+    /// containing item is not also in the set (else its bytes are
+    /// already inside the ancestor's).
     static func countedBytes(of items: [ScanItem]) -> UInt64 {
-        items.filter { $0.containedBy == nil }.reduce(UInt64(0)) { $0 + $1.bytes }
+        let paths = Set(items.map(\.path))
+        return items
+            .filter { $0.containedBy == nil || !paths.contains($0.containedBy!) }
+            .reduce(UInt64(0)) { $0 + $1.bytes }
     }
 
     enum CodingKeys: String, CodingKey {

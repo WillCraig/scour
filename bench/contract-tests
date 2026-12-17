@@ -163,6 +163,24 @@ def schema_checks(s: Scour, data, command="scan"):
         for scope, (n, b) in scopes.items():
             got = summ.get("by_scope", {}).get(scope, {})
             check(got.get("item_count") == n and got.get("bytes") == b, f"by_scope[{scope}] sums")
+        # Containment family rule (#14): items joined by contained_by
+        # share ONE effective verdict. A mixed family (a safe item nested
+        # in/with an unsafe one) is the live bug: it claims deletability
+        # its summary accounting denies.
+        by_path = {i["path"]: i for i in items}
+        families = {}
+        for i in items:
+            cur, seen = i, set()
+            while "contained_by" in cur and cur["contained_by"] in by_path and cur["path"] not in seen:
+                seen.add(cur["path"])
+                cur = by_path[cur["contained_by"]]
+            families.setdefault(cur["path"], []).append(i)
+        for root, members in families.items():
+            if len(members) > 1:
+                verdicts = {m["safe"] for m in members}
+                check(len(verdicts) == 1,
+                      f"containment family shares one verdict: {root}",
+                      f"verdicts={[(m['path'], m['safe']) for m in members]}")
 
 
 def expect_item(s: Scour, items, suffix, safe, label):
@@ -302,6 +320,48 @@ def phase_scan(s: Scour):
                   f"parent={parent['bytes']} child={child['bytes']}")
     # schema_checks already proved summary totals exclude contained bytes.
 
+    print("== containment family verdicts (#14) ==")
+    # safe-in-safe: the pairs above keep independent safe verdicts, so a
+    # contained item may still be deleted on its own merits (S2 below).
+    for inner in ["Developer/t3-runs/scratch-clean-old/.build",
+                  "Developer/worktrees/wt-clean/.build"]:
+        child = s.by_suffix(items, inner)
+        check(child is not None and child["safe"] is True,
+              f"safe-in-safe child stays safe: {inner}", str(child))
+    # safe-in-unsafe (the live repro): the .build passes its own 1d gate
+    # at 2d old, but its clone fails the 14d scratch gate. It must be
+    # reported UNSAFE — never `safe: true` while excluded from totals.
+    recent = expect_item(s, items, "Developer/t3-runs/scratch-clean-recent", False,
+                         "safe-in-unsafe ancestor (too-recent clone)")
+    recent_build = expect_item(s, items, "Developer/t3-runs/scratch-clean-recent/.build", False,
+                               "safe-in-unsafe child blocked by family rule")
+    if recent_build:
+        check(s.rel(recent_build.get("contained_by", "")).endswith("scratch-clean-recent"),
+              "safe-in-unsafe child contained_by recent clone", str(recent_build.get("contained_by")))
+        check("contained in unsafe item" in recent_build.get("reason", ""),
+              "safe-in-unsafe reason names the blocking ancestor", recent_build.get("reason", ""))
+    if recent and recent_build:
+        check(recent["bytes"] >= recent_build["bytes"],
+              "safe-in-unsafe ancestor bytes cover child (counted once as skipped)")
+    # unsafe-in-safe: a would-be-safe old clone containing an unknown-age
+    # bundle. The bundle keeps its own unsafe reason; the clone and its
+    # otherwise-safe .build are blocked by the family rule.
+    inner_zero = expect_item(s, items, "Developer/t3-runs/scratch-family-blocked/InnerZero.xcresult",
+                             False, "unsafe-in-safe bundle (unknown age)")
+    if inner_zero:
+        check(inner_zero["age_days"] == -1 and "age unknown" in inner_zero.get("reason", ""),
+              "unsafe-in-safe bundle keeps its own unknown-age reason", str(inner_zero))
+    fam = expect_item(s, items, "Developer/t3-runs/scratch-family-blocked", False,
+                      "unsafe-in-safe ancestor blocked by family rule")
+    if fam:
+        check("contains unsafe item" in fam.get("reason", ""),
+              "unsafe-in-safe ancestor reason names the blocking descendant", fam.get("reason", ""))
+    fam_build = expect_item(s, items, "Developer/t3-runs/scratch-family-blocked/.build", False,
+                            "unsafe-in-safe sibling .build blocked by family rule")
+    if fam_build:
+        check("unsafe item" in fam_build.get("reason", ""),
+              "unsafe-in-safe sibling reason names an unsafe relative", fam_build.get("reason", ""))
+
     print("== global opt-in scan (#11 items 1+3) ==")
     r, dg = s.run("scan", "--json", "--include-global-caches")
     check(r.returncode == 0 and dg is not None, "opt-in scan exits 0", f"rc={r.returncode} err={r.stderr!r}")
@@ -397,7 +457,12 @@ def phase_scan(s: Scour):
 
 
 def counted_deleted_sum(items):
-    return sum(i["bytes"] for i in items if i.get("deleted") and "contained_by" not in i)
+    # freed_bytes rule (#14): each deleted byte once — non-contained
+    # deletions plus contained items deleted on their own (ancestor not
+    # deleted); contained-through-ancestor adds 0.
+    deleted_paths = {i["path"] for i in items if i.get("deleted")}
+    return sum(i["bytes"] for i in items if i.get("deleted")
+               and ("contained_by" not in i or i["contained_by"] not in deleted_paths))
 
 
 def phase_apply(s: Scour):
@@ -433,7 +498,13 @@ def phase_apply(s: Scour):
         "Developer/fresh-swift/.build", "Developer/fresh-rust/target",
         "Developer/results/ZeroMtime.xcresult",
         "Developer/t3-runs/scratch-dirty-old", "Developer/t3-runs/scratch-clean-recent",
+        "Developer/t3-runs/scratch-clean-recent/.build",
         "Developer/t3-runs/scratch-unpushed-old",
+        # Whole unsafe family survives legacy apply (#14): no member is
+        # carved out and the otherwise-safe ancestor is not deleted either.
+        "Developer/t3-runs/scratch-family-blocked",
+        "Developer/t3-runs/scratch-family-blocked/.build",
+        "Developer/t3-runs/scratch-family-blocked/InnerZero.xcresult",
         "Developer/worktrees/wt-dirty",
         "Developer/rust-no-marker/target", "Developer/node-no-marker/node_modules",
         "Developer/real-modules-data/SENTINEL.txt",
@@ -810,7 +881,11 @@ def phase_selection(s: Scour):
     for suffix in ["Developer/dirty-swift/.build", "Developer/repos-unpushed/.build",
                    "Developer/repos-stash/.build", "Developer/repos-noremote/.build",
                    "Developer/repos-untracked/.build", "Developer/fresh-swift/.build",
-                   "Developer/measure/.build", "Developer/awake/.build"]:
+                   "Developer/measure/.build", "Developer/awake/.build",
+                   # Family-blocked nested swift-builds (#14): category
+                   # expansion must never carve them out of unsafe clones.
+                   "Developer/t3-runs/scratch-clean-recent/.build",
+                   "Developer/t3-runs/scratch-family-blocked/.build"]:
         check(os.path.lexists(s.p(suffix)), f"category apply: unsafe swift-build survives: {suffix}")
     check(len([e for e in events if e.get("event") == "item_skipped_unsafe"]) == 0,
           "category apply: no skipped_unsafe events (expansion is safe-only)")
@@ -889,6 +964,141 @@ def phase_selection(s: Scour):
           "empty selection deleted nothing")
 
 
+def write_selection(s: Scour, name, payload):
+    path = os.path.join(s.fixture, name)
+    with open(path, "w") as fh:
+        json.dump({"schema_version": 1, **payload}, fh)
+    return path
+
+
+def deleted_event_bytes_freed(s: Scour, events, suffix):
+    suffix = s.rel(suffix)
+    for e in events:
+        if e.get("event") == "item_deleted" and s.rel(e.get("path", "")).endswith(suffix):
+            return e.get("bytes_freed")
+    return None
+
+
+def phase_nested(s: Scour):
+    print("== #14 nested selection: safe-in-unsafe child refused by explicit path ==")
+    recent_build = "Developer/t3-runs/scratch-clean-recent/.build"
+    sel = write_selection(s, "sel-nested-unsafe.json", {"paths": [s.p(recent_build)]})
+    r, data = s.run("clean", "--json", "--selection-file", sel)
+    check(r.returncode == 1, "nested-unsafe dry-run exits 1 (refused)", f"rc={r.returncode}")
+    if data:
+        schema_checks(s, data, "clean")
+        it = s.by_suffix(data["items"], recent_build)
+        check(it is not None and it.get("selected") is True and it["safe"] is False,
+              "nested-unsafe dry-run: selected but locked (safe false)", str(it))
+        check(any(s.rel(e["path"]).endswith(recent_build) for e in data.get("errors", [])),
+              "nested-unsafe dry-run: refusal in errors[]")
+    check(os.path.lexists(s.p(recent_build)), "nested-unsafe dry-run deleted nothing")
+    r, data = s.run("clean", "--json", "--progress", "--apply", "--selection-file", sel)
+    check(r.returncode == 1, "nested-unsafe apply exits 1 (refused)", f"rc={r.returncode}")
+    events = parse_ndjson(s, r, "nested-unsafe apply")
+    check(has_event_path(s, events, "item_skipped_unsafe", recent_build),
+          "nested-unsafe apply: item_skipped_unsafe event")
+    check(os.path.lexists(s.p(recent_build))
+          and os.path.lexists(s.p("Developer/t3-runs/scratch-clean-recent")),
+          "nested-unsafe apply: child and ancestor survive")
+    if data:
+        check(data["summary"]["freed_bytes"] == counted_deleted_sum(data["items"]) == 0,
+              "nested-unsafe apply: freed_bytes == 0", str(data["summary"]))
+
+    print("== #14 nested selection: unsafe family refused at every level ==")
+    family_paths = ["Developer/t3-runs/scratch-family-blocked",
+                    "Developer/t3-runs/scratch-family-blocked/.build",
+                    "Developer/t3-runs/scratch-family-blocked/InnerZero.xcresult"]
+    for i, target in enumerate(family_paths):
+        sel_f = write_selection(s, f"sel-family-{i}.json", {"paths": [s.p(target)]})
+        r, data = s.run("clean", "--json", "--apply", "--selection-file", sel_f)
+        check(r.returncode == 1, f"family apply refused for {target}", f"rc={r.returncode}")
+        for member in family_paths:
+            check(os.path.lexists(s.p(member)), f"family member survives selection of {target}: {member}")
+
+    print("== #14 nested selection: child of safe family deleted on its own, credited once ==")
+    child_suffix = "Developer/t3-runs/scratch-clean-old/.build"
+    ancestor_suffix = "Developer/t3-runs/scratch-clean-old"
+    sel_child = write_selection(s, "sel-nested-child.json", {"paths": [s.p(child_suffix)]})
+    r, preview = s.run("clean", "--json", "--selection-file", sel_child)
+    check(r.returncode == 0 and preview is not None, "nested-child dry-run exits 0", f"rc={r.returncode}")
+    child_bytes = None
+    if preview:
+        child_item = s.by_suffix(preview["items"], child_suffix)
+        check(child_item is not None and child_item.get("selected") is True and child_item["safe"] is True,
+              "nested-child dry-run: selected+safe within safe family", str(child_item))
+        child_bytes = child_item["bytes"] if child_item else None
+        check(child_bytes is not None and child_bytes >= 262144,
+              "nested-child fixture bytes are real (>= 256 KiB)", str(child_bytes))
+    r, data = s.run("clean", "--json", "--progress", "--apply", "--selection-file", sel_child)
+    check(r.returncode == 0, "nested-child apply exits 0", f"rc={r.returncode} err={r.stderr[:160]!r}")
+    events = parse_ndjson(s, r, "nested-child apply")
+    check(not os.path.lexists(s.p(child_suffix)), "nested-child apply: child deleted")
+    check(os.path.lexists(s.p(ancestor_suffix)) and os.path.lexists(s.p(ancestor_suffix + "/work")),
+          "nested-child apply: ancestor (and rest of clone) survives")
+    if data and child_bytes is not None:
+        check(data["summary"]["freed_bytes"] == child_bytes,
+              "nested-child apply: freed_bytes credits child exactly once",
+              f"freed={data['summary']['freed_bytes']} child={child_bytes}")
+        check(data["summary"]["freed_bytes"] == counted_deleted_sum(data["items"]),
+              "nested-child apply: freed == counted deleted sum")
+        check(deleted_event_bytes_freed(s, events, child_suffix) == child_bytes,
+              "nested-child apply: item_deleted.bytes_freed == child bytes")
+        anc = s.by_suffix(data["items"], ancestor_suffix)
+        check(anc is not None and anc.get("deleted") is False, "nested-child apply: ancestor deleted=false")
+    term = check_terminal(s, events, data, "clean_completed", "nested-child apply")
+    if term is not None:
+        check(term.get("deleted_count") == 1, "nested-child apply: deleted_count == 1", str(term.get("deleted_count")))
+
+    print("== #14 nested selection: selecting the ancestor frees through it once ==")
+    wt_suffix = "Developer/worktrees/wt-clean"
+    wt_child = "Developer/worktrees/wt-clean/.build"
+    sel_wt = write_selection(s, "sel-nested-ancestor.json", {"paths": [s.p(wt_suffix)]})
+    r, preview = s.run("clean", "--json", "--selection-file", sel_wt)
+    check(r.returncode == 0 and preview is not None, "nested-ancestor dry-run exits 0", f"rc={r.returncode}")
+    wt_bytes = None
+    if preview:
+        wt_item = s.by_suffix(preview["items"], wt_suffix)
+        wt_bytes = wt_item["bytes"] if wt_item else None
+    r, data = s.run("clean", "--json", "--progress", "--apply", "--selection-file", sel_wt)
+    check(r.returncode == 0, "nested-ancestor apply exits 0", f"rc={r.returncode} err={r.stderr[:160]!r}")
+    events = parse_ndjson(s, r, "nested-ancestor apply")
+    check(not os.path.lexists(s.p(wt_suffix)) and not os.path.lexists(s.p(wt_child)),
+          "nested-ancestor apply: ancestor and contained child gone")
+    if data and wt_bytes is not None:
+        check(data["summary"]["freed_bytes"] == wt_bytes,
+              "nested-ancestor apply: freed == ancestor bytes (no double count)",
+              f"freed={data['summary']['freed_bytes']} ancestor={wt_bytes}")
+        check(data["summary"]["freed_bytes"] == counted_deleted_sum(data["items"]),
+              "nested-ancestor apply: freed == counted deleted sum")
+        child_item = s.by_suffix(data["items"], wt_child)
+        check(child_item is not None and child_item.get("deleted") is True,
+              "nested-ancestor apply: child deleted flag true (with ancestor)", str(child_item))
+        check(deleted_event_bytes_freed(s, events, wt_suffix) == wt_bytes,
+              "nested-ancestor apply: ancestor event bytes_freed == ancestor bytes")
+        check(deleted_event_bytes_freed(s, events, wt_child) == 0,
+              "nested-ancestor apply: child event bytes_freed == 0 (counted through ancestor)")
+
+    print("== #14 nested selection: category expansion never carves out an unsafe family ==")
+    sel_cat = write_selection(s, "sel-nested-cat.json", {"categories": ["swift-build"]})
+    r, data = s.run("clean", "--json", "--progress", "--apply", "--selection-file", sel_cat)
+    check(r.returncode == 0, "nested category apply exits 0", f"rc={r.returncode} err={r.stderr[:160]!r}")
+    events = parse_ndjson(s, r, "nested category apply")
+    check(not os.path.lexists(s.p("Developer/clean-swift/.build")),
+          "nested category apply: expansion still deletes a plain safe swift-build")
+    for suffix in [recent_build, "Developer/t3-runs/scratch-family-blocked/.build"]:
+        check(os.path.lexists(s.p(suffix)), f"nested category apply: family-blocked child survives: {suffix}")
+        if data:
+            it = s.by_suffix(data["items"], suffix)
+            check(it is not None and it.get("selected") is False and it.get("deleted") is False,
+                  f"nested category apply: family-blocked child not selected: {suffix}", str(it))
+    check(len([e for e in events if e.get("event") == "item_skipped_unsafe"]) == 0,
+          "nested category apply: no skipped events (expansion is safe-only)")
+    if data:
+        check(data["summary"]["freed_bytes"] == counted_deleted_sum(data["items"]),
+              "nested category apply: freed == counted deleted sum")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", default=os.environ.get("SCOUR_BIN"))
@@ -915,6 +1125,9 @@ def main():
         fx3 = gen_fixture("small")
         fixtures.append(fx3)
         phase_selection(Scour(binary, fx3))
+        fx4 = gen_fixture("small")
+        fixtures.append(fx4)
+        phase_nested(Scour(binary, fx4))
     finally:
         if args.keep_fixtures:
             print(f"fixtures kept: {fixtures}")

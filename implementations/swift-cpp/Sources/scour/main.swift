@@ -331,8 +331,9 @@ func collectItems(
 
 /// Mark each item that lives inside another candidate (e.g. a scratch
 /// clone's `.build`, a worktree's `.xcresult`) as contained in its nearest
-/// candidate ancestor. Contained items keep their own verdict for display
-/// but are excluded from summary byte totals (no double-counting).
+/// candidate ancestor. Contained items are excluded from summary byte
+/// totals (no double-counting), and containment then decides the
+/// *effective* verdict (see `applyContainmentSafety`).
 func markContained(_ items: inout [Item]) {
     for i in items.indices {
         var nearest: String? = nil
@@ -346,6 +347,68 @@ func markContained(_ items: inout [Item]) {
         }
         items[i].containedBy = nearest
     }
+    applyContainmentSafety(&items)
+}
+
+/// Root (outermost candidate) of the containment family `item` belongs
+/// to: follow `containedBy` links to the top. Items with the same root
+/// form one family.
+func containmentRoot(of item: Item, byPath: [String: Item]) -> String {
+    var cur = item
+    var seen: Set<String> = [cur.path]
+    while let parentPath = cur.containedBy, let parent = byPath[parentPath], seen.insert(parent.path).inserted {
+        cur = parent
+    }
+    return cur.path
+}
+
+/// Containment family rule (#14, fail-closed). Ancestors and their
+/// contained descendants are counted as one item in every summary total,
+/// so they must also share one effective verdict: a family is deletable
+/// only when *every* member is safe on its own merits. Without this, a
+/// child that passes its own (lower) gate — e.g. a 2-day-old `.build`
+/// inside a scratch clone that fails the 14-day clone gate — is reported
+/// `safe: true` while its bytes are excluded from the totals, and could
+/// be carved out of a subtree the same report calls unsafe. Blocked
+/// items name the nearest relative whose own verdict blocks the family.
+/// The rule applies between candidates listed in the same scan; an item
+/// whose containing candidate is not itself listed (e.g. its category
+/// was not enabled) is judged standalone, as before.
+func applyContainmentSafety(_ items: inout [Item]) {
+    let byPath = Dictionary(items.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+    var families: [String: [Int]] = [:]
+    for idx in items.indices {
+        families[containmentRoot(of: items[idx], byPath: byPath), default: []].append(idx)
+    }
+    func distance(_ a: String, _ b: String) -> Int {
+        let ac = a.split(separator: "/").map(String.init)
+        let bc = b.split(separator: "/").map(String.init)
+        var common = 0
+        while common < min(ac.count, bc.count), ac[common] == bc[common] { common += 1 }
+        return (ac.count - common) + (bc.count - common)
+    }
+    let ownSafe = items.map(\.safe)
+    let ownReason = items.map(\.reason)
+    for (root, members) in families where members.contains(where: { !ownSafe[$0] }) {
+        for idx in members where ownSafe[idx] {
+            let blockers = members.filter { $0 != idx && !ownSafe[$0] }
+            guard let blocker = blockers.min(by: {
+                let d0 = distance(items[idx].path, items[$0].path)
+                let d1 = distance(items[idx].path, items[$1].path)
+                return d0 != d1 ? d0 < d1 : byteOrderLess(items[$0].path, items[$1].path)
+            }) else { continue }
+            let blockerPath = items[blocker].path
+            let blockerReason = ownReason[blocker]
+            items[idx].safe = false
+            if ScourPaths.isInside(child: items[idx].path, parent: blockerPath) {
+                items[idx].reason = "contained in unsafe item \(blockerPath): \(blockerReason); a contained item is never deleted while its containing item is unsafe"
+            } else if ScourPaths.isInside(child: blockerPath, parent: items[idx].path) {
+                items[idx].reason = "contains unsafe item \(blockerPath): \(blockerReason); an item is never deleted while an item it contains is unsafe"
+            } else {
+                items[idx].reason = "shares containing item \(root) with unsafe item \(blockerPath): \(blockerReason); nested items are deleted only when every item in the containing item is safe"
+            }
+        }
+    }
 }
 
 struct DeleteOutcome {
@@ -355,11 +418,15 @@ struct DeleteOutcome {
     var reason: String
 }
 
-func deleteItem(_ item: Item, config: ScourConfig, roots: [String], includeGlobal: Bool, freshBuildDays: Int, explicitOlderThan: Int?, git: String?, errors: inout [ScourErrorEntry]) -> DeleteOutcome {
+func deleteItem(_ item: Item, family: [Item] = [], config: ScourConfig, roots: [String], includeGlobal: Bool, freshBuildDays: Int, explicitOlderThan: Int?, git: String?, errors: inout [ScourErrorEntry]) -> DeleteOutcome {
     // Re-check every guard immediately before deletion (SPEC invariant 7).
     // The re-check uses the same effective scope/freshness settings as the
     // scan that marked the item safe, so nothing the scan confined or
-    // freshness-guarded can slip through at deletion time either.
+    // freshness-guarded can slip through at deletion time either. The
+    // containment family rule (#14) is re-checked too: every other member
+    // of the item's family is re-evaluated, so a containing (or contained)
+    // item that flipped unsafe since the scan blocks this deletion even
+    // when this item's own guards still pass.
     let home = ScourPaths.home()
     let evaluator = SafetyEvaluator(
         home: home, roots: roots, protectedPaths: config.protectedPaths,
@@ -373,6 +440,18 @@ func deleteItem(_ item: Item, config: ScourConfig, roots: [String], includeGloba
     guard safe else {
         errors.append(ScourErrorEntry(path: item.path, message: "skipped at deletion time: \(reason)"))
         return DeleteOutcome(deleted: false, verdict: "skipped_unsafe", reason: reason)
+    }
+    for member in family where member.path != item.path {
+        let memberThreshold = ageThreshold(for: member.category, explicit: explicitOlderThan, config: config, freshBuildDays: freshBuildDays)
+        let (memberSafe, memberReason) = evaluator.evaluate(
+            path: member.path, category: member.category, ageDays: member.ageDays,
+            ageThreshold: memberThreshold, recheck: true
+        )
+        guard memberSafe else {
+            let familyReason = "nested item \(member.path) is unsafe at deletion time: \(memberReason); nested items are deleted only when every item in the containing item is safe"
+            errors.append(ScourErrorEntry(path: item.path, message: "skipped at deletion time: \(familyReason)"))
+            return DeleteOutcome(deleted: false, verdict: "skipped_unsafe", reason: familyReason)
+        }
     }
     if item.category == .gitWorktree, let git {
         // Remove via git so the parent repo's worktree list stays consistent.
@@ -427,11 +506,12 @@ func humanScan(command: String, mode: String, items: [Item], errors: [ScourError
         }
     }
     // Totals count non-contained items only (no ancestor/descendant
-    // double-counting).
+    // double-counting); freed bytes use the JSON summary rule so a
+    // contained item deleted on its own is credited exactly once.
     let counted = items.filter { $0.containedBy == nil }
     let total = counted.reduce(UInt64(0)) { $0 + $1.bytes }
     let reclaimable = counted.filter(\.safe).reduce(UInt64(0)) { $0 + $1.bytes }
-    let freed = counted.filter { $0.deleted == true }.reduce(UInt64(0)) { $0 + $1.bytes }
+    let freed = JSONOut.summaryCounts(items).freed
     print("\(items.count) items (\(counted.count) counted, \(items.count - counted.count) contained), \(total) bytes total, \(reclaimable) reclaimable, \(freed) freed")
     for item in items where item.pruneOnly {
         print("pnpm store: \(item.bytes) bytes at \(item.path) — prune-only via `pnpm store prune`; reclaimable is prune-bounded/unknown and is not counted as reclaimable")
@@ -617,6 +697,13 @@ if opts.command == "clean", opts.apply {
     // ancestor was deleted is already gone with it (its bytes were freed
     // as part of the ancestor and are excluded from freed_bytes).
     var deletedByPath: [String: Bool] = [:]
+    // Containment families for the deletion-time recheck (#14): deleting
+    // any member re-evaluates every other member of its family.
+    let itemsByPath = Dictionary(items.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+    var familyByRoot: [String: [Item]] = [:]
+    for item in items {
+        familyByRoot[containmentRoot(of: item, byPath: itemsByPath), default: []].append(item)
+    }
     let orderedIndices = items.indices.filter { items[$0].containedBy == nil }
         + items.indices.filter { items[$0].containedBy != nil }
     for idx in orderedIndices {
@@ -648,15 +735,17 @@ if opts.command == "clean", opts.apply {
             continue
         }
         reporter.itemDeleteStarted(item)
-        let outcome = deleteItem(item, config: config, roots: roots, includeGlobal: effectiveIncludeGlobal, freshBuildDays: effectiveFreshBuildDays, explicitOlderThan: opts.olderThan, git: git, errors: &errors)
+        let family = familyByRoot[containmentRoot(of: item, byPath: itemsByPath)] ?? [item]
+        let outcome = deleteItem(item, family: family, config: config, roots: roots, includeGlobal: effectiveIncludeGlobal, freshBuildDays: effectiveFreshBuildDays, explicitOlderThan: opts.olderThan, git: git, errors: &errors)
         items[idx].deleted = outcome.deleted
         deletedByPath[item.path] = outcome.deleted
         switch outcome.verdict {
         case "deleted":
-            // Contained items report 0 freed bytes in events: their bytes
-            // are counted through their ancestor (or excluded from
-            // freed_bytes entirely), keeping sum(bytes_freed) == freed_bytes.
-            reporter.itemDeleted(item, bytesFreed: isContained ? 0 : item.bytes)
+            // This item was deleted on its own merits (the with-ancestor
+            // case returned earlier with 0), so its bytes are freed
+            // exactly once here — including for a contained item whose
+            // ancestor survives. Keeps sum(bytes_freed) == freed_bytes.
+            reporter.itemDeleted(item, bytesFreed: item.bytes)
         case "failed":
             reporter.itemDeleteFailed(item, reason: outcome.reason)
         case "skipped_unsafe":

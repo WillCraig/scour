@@ -151,6 +151,31 @@ final class PreviewSelectionTests: XCTestCase {
         XCTAssertEqual(preview.sortedSelectedPaths, ["/c/node_modules", "/c/node_modules/.inner"])
     }
 
+    func testContainedItemCountedWhenSelectedAlone() {
+        // #14: selecting just the nested item (its safe ancestor stays)
+        // must show the nested item's real bytes, matching the engine's
+        // freed_bytes credit — not 0.
+        let parent = item("/repo/clone", category: "scratch-clone", bytes: 4096, safe: true)
+        let child = item("/repo/clone/.build", category: "swift-build", bytes: 512, safe: true,
+                         containedBy: "/repo/clone")
+        var preview = PreviewSelection(items: [parent, child])
+        preview.toggleItem(path: "/repo/clone/.build")
+        XCTAssertEqual(preview.selectedCount, 1)
+        XCTAssertEqual(preview.countedBytes, 512)
+        XCTAssertEqual(preview.grossBytes, 512)
+        // Selecting the ancestor too must not double-count the child.
+        preview.toggleItem(path: "/repo/clone")
+        XCTAssertEqual(preview.countedBytes, 4096)
+        XCTAssertEqual(preview.grossBytes, 4096 + 512)
+        // An unsafe (family-blocked) contained item is locked, as the
+        // engine reports it safe == false.
+        let blocked = item("/repo/recent/.build", category: "swift-build", bytes: 512, safe: false,
+                           containedBy: "/repo/recent")
+        var locked = PreviewSelection(items: [blocked])
+        locked.toggleItem(path: "/repo/recent/.build")
+        XCTAssertEqual(locked.selectedCount, 0)
+    }
+
     func testDeletedItemsNotSelectable() {
         var deleted = item("/a/.build", category: "swift-build", bytes: 1, safe: true)
         deleted.deleted = true
