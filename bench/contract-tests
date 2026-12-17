@@ -29,6 +29,7 @@ KNOWN_CATEGORIES = {
     "ios-backup", "time-machine-snapshot",
     "xctest-device", "device-support", "gradle-cache", "maven-cache",
     "bun-cache", "library-caches", "library-logs",
+    "browser-cache", "trash", "installer",
 }
 
 # v1.1 opt-in categories (#4): explicit --category plus the global opt-in,
@@ -93,7 +94,9 @@ class Scour:
         self.config = os.path.join(fixture, "config.toml")
 
     def run(self, *args, expect_json=True, auto_root=True):
-        env = {**os.environ, "HOME": self.home}
+        # Keep tmutil out of fixture runs: no real snapshots/commands.
+        env = {**os.environ, "HOME": self.home,
+               "SCOUR_FAKE_TMUTIL_OUTPUT": "", "SCOUR_TMUTIL": "/usr/bin/true"}
         # v1.1 oracle seams (#4): fake simctl/ps from the fixture, so tests
         # never touch real simulators or the real process table.
         for key, name in [("SCOUR_SIMCTL", "fake-simctl"),

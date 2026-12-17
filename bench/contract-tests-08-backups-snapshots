@@ -31,7 +31,9 @@ KNOWN_CATEGORIES = {
     "derived-data", "xcresult", "swift-build", "rust-target", "node-modules",
     "next-build", "git-worktree", "scratch-clone", "homebrew-cache",
     "cargo-cache", "npm-cache", "pnpm-store", "python-cache", "simulator",
-    "ios-backup", "time-machine-snapshot",
+    "ios-backup", "time-machine-snapshot", "xctest-device", "device-support",
+    "gradle-cache", "maven-cache", "bun-cache", "library-caches", "library-logs",
+    "browser-cache", "trash", "installer",
 }
 
 FAILURES = []
@@ -64,7 +66,9 @@ class Scour:
         self.extra_env = extra_env or {}
 
     def run(self, *args, expect_json=True, auto_root=True, env_overrides=None):
-        env = {**os.environ, "HOME": self.home}
+        # Default fixture runs never consult the host's real tmutil/snapshots
+        # (a fake/true tmutil yields no snapshots unless a test overrides it).
+        env = {**os.environ, "HOME": self.home, "SCOUR_TMUTIL": "/usr/bin/true"}
         env.update(self.extra_env)
         if env_overrides:
             env.update(env_overrides)

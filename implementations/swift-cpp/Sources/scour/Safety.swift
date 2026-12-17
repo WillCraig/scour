@@ -27,6 +27,14 @@ struct Item {
     /// deleted, even with --apply. The item is visible for totals but
     /// excluded from reclaimable_bytes.
     var reportOnly: Bool = false
+    /// Optional browser-cache metadata (issue #5): browser name and whether
+    /// the browser was detected running at scan time. Running browsers are
+    /// fail-closed unsafe (cache not touched) and re-checked at delete time.
+    var browser: String? = nil
+    var browserRunning: Bool? = nil
+    /// Optional installer metadata (issue #5): lowercase extension
+    /// ("dmg", "pkg", "iso").
+    var installerType: String? = nil
     var deleted: Bool? = nil
     var isSymlink: Bool = false
     /// Selection-mode verdict (SPEC "Selection"): nil when no selection
@@ -215,6 +223,45 @@ final class SafetyEvaluator: @unchecked Sendable {
                 return (false, "report-only (\(base)): never auto-deleted")
             }
         }
+        // Browser caches (issue #5): only the explicitly enumerated cache
+        // directories; a running browser is fail-closed (cache not touched,
+        // skip that browser entirely). Re-checked at deletion time too.
+        if category == .browserCache {
+            guard let loc = BrowserCaches.find(path: p, home: home) else {
+                return (false, "browser cache path is not one of the explicitly enumerated browser cache directories")
+            }
+            if BrowserCaches.isRunning(browser: loc.browser, bundleID: loc.bundleID) {
+                return (false, "browser \(loc.browser) is running; cache not touched")
+            }
+        }
+        // Trash (issue #5): direct children of ~/.Trash only; the Trash
+        // directory itself is never a candidate. Emptying requires an
+        // explicit age rule (--older-than N with N > 0); never blind-empty.
+        if category == .trash {
+            let base = TrashInstallerRules.trashBase(home: home)
+            if p == ScourPaths.normalize(base) || !TrashInstallerRules.isDirectChild(path: p, of: base) {
+                return (false, "trash item is not a direct child of ~/.Trash (the Trash directory itself is never deleted)")
+            }
+            if ageDays >= 0, ageThreshold <= 0 {
+                return (false, "trash item: no age rule given; pass --older-than <days> (>0) to empty only items older than that threshold (never blind-empty)")
+            }
+            if ageDays >= 0, ageDays < ageThreshold {
+                return (false, "does not match trash rule: item is \(ageDays)d old, threshold is \(ageThreshold)d — left untouched")
+            }
+        }
+        // Installer leftovers (issue #5): only .dmg/.pkg/.iso directly in
+        // ~/Downloads or ~/Desktop; file age + type only.
+        if category == .installer {
+            let direct = TrashInstallerRules.installerBases(home: home).contains {
+                TrashInstallerRules.isDirectChild(path: p, of: $0)
+            }
+            if !direct {
+                return (false, "installer is not a direct child of ~/Downloads or ~/Desktop")
+            }
+            if TrashInstallerRules.installerExtension(path: p) == nil {
+                return (false, "not an installer file type (.dmg/.pkg/.iso)")
+            }
+        }
         // Zero/unknown newest mtime => age unknown => unsafe. An unknown
         // age must never pass an age gate (the 20799-day fail-open bug).
         if ageDays < 0 {
@@ -231,6 +278,8 @@ final class SafetyEvaluator: @unchecked Sendable {
             let insideKnownGlobal = knownBases().contains { ScourPaths.isInside(child: p, parent: $0) }
                 || category == .gitWorktree
                 || category == .scratchClone
+                || category == .trash
+                || category == .installer
             if !insideKnownGlobal {
                 return (false, "outside named roots and known global locations")
             }
@@ -283,10 +332,14 @@ final class SafetyEvaluator: @unchecked Sendable {
         case .derivedData, .xcresult, .swiftBuild, .rustTarget, .nodeModules, .nextBuild,
              .gitWorktree, .scratchClone, .homebrewCache, .cargoCache, .npmCache, .pnpmStore,
              .pythonCache, .gradleCache, .mavenCache, .bunCache, .libraryLogs,
-             .iosBackup, .timeMachineSnapshot:
+             .iosBackup, .timeMachineSnapshot,
+             .browserCache, .trash, .installer:
             break
         }
         if ageDays < ageThreshold {
+            if category == .installer {
+                return (false, "does not match installer rule: file is \(ageDays)d old, threshold is \(ageThreshold)d — left untouched")
+            }
             return (false, "too recent: newest file is \(ageDays)d old, threshold is \(ageThreshold)d")
         }
         return (true, category.displayReason)
