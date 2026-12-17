@@ -1,0 +1,60 @@
+# Example protected-path configuration for scour.
+# Copy to ~/.config/scour/config.toml ONLY after reviewing with Will.
+# This file is documentation/example only — no thread writes the live config.
+#
+# Format matches docs/SPEC.md: TOML with [age], [categories], and a
+# top-level protected array of paths. ~ expands to $HOME.
+# Protected paths are never deleted, nor anything inside them; a candidate
+# that *contains* a protected path is also skipped.
+
+protected = [
+  # --- Active workspaces / checkouts: never reclaim project trees here ---
+  "~/Developer",
+  "~/actions-runner",
+
+  # --- T3 Code worktrees and shared harness state ---
+  "~/.t3",
+
+  # --- CoreSimulator: devices/runtimes are stateful; protect until explicitly
+  #     reviewed. Remove only the lines Will wants to make eligible. ---
+  "~/Library/Developer/CoreSimulator",
+  "~/Library/Developer/Xcode/iOS DeviceSupport",
+
+  # --- Library state generally: allow only reviewed cache/log categories ---
+  "~/Library/Caches/Safari",
+  "~/Library/Caches/Mail",
+  "~/Library/Caches/CloudKit",
+  "~/Library/Logs/DiagnosticReports",
+  "~/Library/Logs/CrashReporter",
+
+  # --- Credentials/config stores (never cache-deleted) ---
+  "~/.ssh",
+  "~/.gnupg",
+  "~/.config",
+  "~/.aws",
+  "~/.kube",
+  "~/.docker",
+
+  # --- Version-control and package-store metadata ---
+  "~/.gitconfig",
+  "~/.npm",
+  "~/Library/pnpm",
+  "~/.gradle/gradle.properties",
+  "~/.m2/settings.xml",
+  "~/.cargo/credentials.toml",
+]
+
+# Recency floors (defaults shown; deletion of v1.1 categories stays opt-in
+# via --category + --include-global-caches).
+[age]
+git_worktree_days = 14
+scratch_clone_days = 14
+fresh_build_days = 1
+simulator_days = 7
+xctest_device_days = 7
+device_support_days = 30
+library_caches_days = 14
+library_logs_days = 30
+
+[categories]
+disabled = []
