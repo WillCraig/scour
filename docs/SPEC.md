@@ -12,6 +12,7 @@ This document defines the **contract** every implementation of scour must satisf
 |---|---|
 | `scour scan` | Find reclaimable items and report sizes. Never modifies anything. |
 | `scour clean` | Same discovery as `scan`, then delete the safe items **only if `--apply` is given**. Dry run by default. |
+| `scour analyze` | Read-only largest-paths tree over a target path. Never modifies anything; no deletion from within analyze. |
 | `scour doctor` | Check the environment: config file validity, protected paths, `git` availability, Full Disk Access, free disk space, and known category locations. Never modifies anything. |
 
 Running `scour` with no command prints help and exits `0`. `scour --version` prints the version and exits `0`.
@@ -27,13 +28,17 @@ Running `scour` with no command prints help and exits `0`. `scour --version` pri
 | `<root>` (positional) | `scan`, `clean` | Positional root directory or directories, equivalent to `--root` (e.g. `scour scan ~/Developer`). Must follow the command. |
 | `--include-global-caches` | `scan`, `clean` | Also discharge *global scope*: known cache/DerivedData locations under `$HOME`, scratch dirs and secondary worktrees outside the named roots. Without it (and without `include_global_caches = true` in config), discovery is confined to the named roots and `--apply` refuses to delete anything outside them. Listing a global-only category with `--category` does **not** imply this opt-in. The pnpm store stays prune-only even with the opt-in. |
 | `--fresh-build-days <days>` | `scan`, `clean` | Minimum age (whole days) for `derived-data`/`swift-build`/`rust-target` items to be safe by default. Default: config `[age] fresh_build_days`, else `1`. An explicit `--older-than` overrides it. |
+| `--top <n>` | `analyze` | Max children kept per tree level, largest first (`1`–`100`, default `10`). Out-of-range values are usage errors (exit `2`). |
+| `--depth <n>` | `analyze` | Max tree depth (`0`–`10`, default `3`); `0` reports only the target aggregate. Out-of-range values are usage errors (exit `2`). |
+| `<path>` (positional) | `analyze` | The single target path to explore (default: current directory). `--root <dir>` is accepted as a synonym. |
+| `--apply` on `analyze` | `analyze` | Always a usage error (exit `2`): analyze is report-only in this slice. |
 | `--apply` | `clean` | Actually delete. Without it, `clean` reports what *would* be deleted. |
 | `--progress` | `scan`, `clean` | Emit NDJSON progress events on **stderr** (see "Progress stream" below). Stdout is unchanged: with `--json` it still carries exactly one JSON document. Without `--progress`, no events are emitted and behavior is byte-identical to before. |
 | `--selection-file <path>` | `clean` | Explicit non-interactive selection for this clean (see "Selection" below). Malformed selection input exits `2` and deletes nothing. |
 | `--path <path>` | `clean` | One explicitly selected item path. Repeatable; equivalent to adding the path to a selection file's `paths`. |
 | `--config <path>` | all | Config file path. Default: `~/.config/scour/config.toml`. |
 
-Unknown flags or categories are errors: print a message to stderr and exit `2`. `--progress`, `--selection-file`, and `--path` on `doctor`, and `--selection-file`/`--path` on `scan`, are usage errors (exit `2`).
+Unknown flags or categories are errors: print a message to stderr and exit `2`. `--progress`, `--selection-file`, and `--path` on `doctor`, and `--selection-file`/`--path` on `scan`, are usage errors (exit `2`). `--top`/`--depth` are only valid for `analyze`; `--category`/`--older-than`/`--include-global-caches`/`--fresh-build-days`/`--progress`/`--selection-file`/`--path`/`--apply` on `analyze` are usage errors (exit `2`).
 
 **Scope.** Every item belongs to exactly one scope. *Root scope* items lie inside a named root (a `--root`/positional root, or a config root when none is given). *Global scope* items lie outside every named root at a known location: DerivedData and package caches under `$HOME`, scratch clones under a `scratch_dirs` entry outside the roots, and secondary git worktrees outside the roots. Global scope is discovered and deletable only with the explicit opt-in above; the human-readable output groups items by scope, and `summary.by_scope` reports per-scope totals. When a named root covers `$HOME` (e.g. `--root ~`), global locations inside it are root scope.
 
@@ -177,6 +182,45 @@ Field definitions:
 `status` is one of `"ok"`, `"warn"`, `"fail"`.
 
 Doctor honesty rules: an **empty protected list** (including a missing config file, where defaults protect nothing) makes the `config` check `"warn"` with an explicit WARNING detail — silence would imply protection that does not exist. The `full-disk-access` check is explicitly **shallow** (top-level directory listings only) and its detail must say so; deeper TCC denials can still surface as per-path scan errors. Until simulator discovery ships (v1.1, #4), doctor carries a `simulator` check at `"warn"` rather than letting the category silently report zero items.
+
+### `analyze`
+
+`scour analyze [--json] [--top <n>] [--depth <n>] [<path>]` emits the largest-paths tree over exactly one target path (default: current directory). It is read-only: it never deletes, moves, or modifies anything, and `--apply` is a usage error. Without `--json` it prints the same tree as indented plain text (name, allocated bytes, file count, depth, path); with `--json`, stdout carries exactly one document:
+
+```json
+{
+  "schema_version": 1,
+  "tool": { "name": "scour", "version": "0.1.0", "implementation": "swift-cpp" },
+  "command": "analyze",
+  "mode": "report",
+  "generated_at": "2026-12-11T16:00:00Z",
+  "target": "/abs/path",
+  "top": 10,
+  "depth": 3,
+  "filters": { "top": 10, "depth": 3 },
+  "summary": { "total_bytes": 40960, "file_count": 9, "node_count": 7, "error_count": 0 },
+  "tree": {
+    "name": "path", "path": "/abs/path", "bytes": 40960, "file_count": 9,
+    "depth": 0, "kind": "directory", "is_symlink": false,
+    "children": [], "children_truncated": false, "omitted_children": 0, "omitted_bytes": 0
+  },
+  "root": "<same node as tree>",
+  "errors": []
+}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `target` | string | Absolute, normalized target path. Confinement: nothing outside it is read. |
+| `top` / `filters.top` | integer | Effective per-level child bound (largest first; ties broken by path byte order for determinism). |
+| `depth` / `filters.depth` | integer | Effective depth bound. Nodes at the bound are walker-sized aggregates with empty `children`. |
+| `summary.total_bytes` / `summary.file_count` | integer | Allocated bytes / regular-file count of the whole target; always equal `tree.bytes` / `tree.file_count`. |
+| `summary.node_count` | integer | Nodes emitted in the (bounded) tree. |
+| `summary.error_count` | integer | `errors` length; a non-empty list exits `1` while still emitting the tree. |
+| `tree` (alias `root`) | object | Root node. Each node has `name`, `path`, `bytes` (allocated bytes, walker semantics), `file_count`, `depth` (`0` at the target), `kind` (`directory`/`file`/`symlink`/`other`), `is_symlink`, `children`, `children_truncated`, `omitted_children`, `omitted_bytes`. A parent's `bytes`/`file_count` are full subtree totals (computed before truncation), so `children` may sum to less than the parent exactly by `omitted_bytes`. |
+| `errors` | object[] | `{ "path": string, "message": string }` for unreadable/un-stat-able entries (fail-closed reporting; the run exits `1`). |
+
+Size accounting is the walker's — there is no second method: regular files and symlinks contribute allocated blocks, directories contribute only their contents, frontier directories are sized by the walker itself, and hardlinked entries are counted per directory entry exactly as the walker counts them. Symlinks are never followed (a symlink, including the target itself, is a leaf with its own allocated size), directories on a different device than the target are never crossed (reported as zero-byte leaves), and a file target reports a single leaf node. A nonexistent target reports one error and exits `1`.
 
 ## Progress stream (`--progress`, schema_version 1)
 

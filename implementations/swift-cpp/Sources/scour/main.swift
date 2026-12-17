@@ -9,11 +9,13 @@ scour — fast, safe cleanup of macOS developer disk junk
 USAGE:
     scour scan [--json] [--progress] [--category <list>] [--older-than <days>] [--root <dir>]... [<root>...] [--include-global-caches] [--config <path>]
   scour clean [--json] [--apply] [--progress] [--selection-file <path>] [--path <path>]... [--category <list>] [--older-than <days>] [--root <dir>]... [<root>...] [--include-global-caches] [--config <path>]
+  scour analyze [--json] [--top <n>] [--depth <n>] [--config <path>] [<path>]
   scour doctor [--json] [--config <path>]
 
 COMMANDS:
   scan     Find reclaimable items and report sizes. Never modifies anything.
   clean    Like scan, then delete safe items only if --apply is given (dry run by default).
+  analyze  Read-only largest-paths tree over a target path (never modifies anything).
   doctor   Check config, git, Full Disk Access, disk space, and known locations.
 
 FLAGS:
@@ -28,6 +30,8 @@ FLAGS:
                           The pnpm store stays prune-only either way (`pnpm store prune`).
   --fresh-build-days <n>  DerivedData/target/.build younger than <n> days are not safe
                           by default (default from config, else 1).
+  --top <n>               analyze only: max children per level, largest first (1-100, default 10).
+  --depth <n>             analyze only: max tree depth (0-10, default 3).
   --apply                 clean only: actually delete. Without it, clean is a dry run.
   --progress              scan/clean: NDJSON progress events on stderr (stdout unchanged).
   --selection-file <path> clean only: JSON selection {"schema_version":1,"paths":[...],"categories":[...]}.
@@ -38,7 +42,9 @@ FLAGS:
 
 SAFETY: dry-run by default; discovery is confined to the named roots unless
 --include-global-caches is given; protected paths, dirty/unpushed git state,
-symlinks, and unknown-age items are never deleted. See docs/SPEC.md.
+symlinks, and unknown-age items are never deleted. Analyze is read-only and
+confined to its target path: it never follows symlinks or crosses mounts.
+See docs/SPEC.md.
 """
 
 struct Options {
@@ -55,6 +61,9 @@ struct Options {
     var olderThan: Int? = nil
     var rootsArg: [String] = []
     var configPath: String? = nil
+    var analyzeTargets: [String] = []
+    var top: Int? = nil
+    var maxDepth: Int? = nil
 }
 
 func failUsage(_ message: String) -> Never {
@@ -75,7 +84,7 @@ func parseArgs(_ args: [String]) -> Options {
         case "--help", "-h", "help":
             print(helpText)
             exit(0)
-        case "scan", "clean", "doctor":
+        case "scan", "clean", "doctor", "analyze":
             if sawCommand { failUsage("multiple commands given") }
             sawCommand = true
             opts.command = arg
@@ -101,6 +110,18 @@ func parseArgs(_ args: [String]) -> Options {
                 failUsage("--fresh-build-days requires a non-negative integer")
             }
             opts.freshBuildDays = v
+        case "--top":
+            i += 1
+            guard i < args.count, let v = Int(args[i]) else {
+                failUsage("--top requires an integer")
+            }
+            opts.top = v
+        case "--depth":
+            i += 1
+            guard i < args.count, let v = Int(args[i]) else {
+                failUsage("--depth requires an integer")
+            }
+            opts.maxDepth = v
         case "--category":
             i += 1
             guard i < args.count else { failUsage("--category requires a value") }
@@ -138,8 +159,16 @@ func parseArgs(_ args: [String]) -> Options {
                 opts.selectionFile = String(arg.dropFirst("--selection-file=".count))
             } else if arg.hasPrefix("--path=") {
                 opts.selectionPaths.append(String(arg.dropFirst("--path=".count)))
+            } else if arg.hasPrefix("--top=") {
+                guard let v = Int(arg.dropFirst("--top=".count)) else { failUsage("--top requires an integer") }
+                opts.top = v
+            } else if arg.hasPrefix("--depth=") {
+                guard let v = Int(arg.dropFirst("--depth=".count)) else { failUsage("--depth requires an integer") }
+                opts.maxDepth = v
             } else if arg.hasPrefix("-") {
                 failUsage("unknown flag '\(arg)'")
+            } else if sawCommand, opts.command == "analyze" {
+                opts.analyzeTargets.append(arg)
             } else if sawCommand, opts.command == "scan" || opts.command == "clean" {
                 // Positional root(s): `scour scan ~/Developer` == `--root ~/Developer`.
                 opts.rootsArg.append(arg)
@@ -165,6 +194,26 @@ func parseArgs(_ args: [String]) -> Options {
     }
     if opts.command == "scan", hasSelection {
         failUsage("--selection-file/--path are only valid for clean")
+    }
+    if opts.command != "analyze", opts.top != nil || opts.maxDepth != nil {
+        failUsage("--top/--depth are only valid for analyze")
+    }
+    if opts.command == "analyze" {
+        if opts.hasCategoryArg || opts.olderThan != nil || opts.includeGlobalCaches || opts.freshBuildDays != nil || opts.progress || hasSelection {
+            failUsage("--category/--older-than/--include-global-caches/--fresh-build-days/--progress/--selection-file/--path are only valid for scan/clean")
+        }
+        if let top = opts.top, !(1...100).contains(top) {
+            failUsage("--top must be between 1 and 100")
+        }
+        if let depth = opts.maxDepth, !(0...10).contains(depth) {
+            failUsage("--depth must be between 0 and 10")
+        }
+        if opts.analyzeTargets.count + (opts.analyzeTargets.isEmpty ? opts.rootsArg.count : 0) > 1 {
+            failUsage("analyze takes at most one target path")
+        }
+        if !opts.analyzeTargets.isEmpty && !opts.rootsArg.isEmpty {
+            failUsage("analyze takes at most one target path")
+        }
     }
     // Validate categories against the known set (including Phase 1.5 simulator).
     for raw in opts.categoriesArg {
@@ -615,6 +664,13 @@ let configPath = opts.configPath.map { ScourPaths.absolutize($0) } ?? (home + "/
 
 if opts.command == "doctor" {
     exit(runDoctor(json: opts.json, configPath: configPath))
+}
+
+if opts.command == "analyze" {
+    let analyzeTarget = opts.analyzeTargets.first ?? opts.rootsArg.first
+    exit(runAnalyze(json: opts.json, targetRaw: analyzeTarget,
+                    top: opts.top ?? 10, maxDepth: opts.maxDepth ?? 3,
+                    configPath: configPath))
 }
 
 let config: ScourConfig
