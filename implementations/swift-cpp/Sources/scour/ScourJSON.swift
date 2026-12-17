@@ -110,13 +110,74 @@ enum JSONOut {
         }
         lines.append("    \"by_scope\": { \(byScopeParts.joined(separator: ", ")) }")
         lines.append("  },")
+        // Report-only totals (issue #8): per-device and overall for ios-backup, plus snapshot totals.
+        // Kept additive so existing summary checks (total_bytes etc.) still hold.
+        var iosByDevice: [String: (count: Int, bytes: UInt64)] = [:]
+        var iosOverallCount = 0
+        var iosOverallBytes: UInt64 = 0
+        var iosDeviceDetails: [String: [Item]] = [:]
+        var tmCount = 0
+        var tmTotalBytes: UInt64 = 0
+        var tmKnownBytes: UInt64 = 0
+        for item in items where item.containedBy == nil {
+            if item.category == .iosBackup {
+                let dev = item.deviceNameKnown ? (item.deviceName ?? "unknown") : "unknown"
+                var e = iosByDevice[dev] ?? (0, 0)
+                e.count += 1; e.bytes += item.bytes
+                iosByDevice[dev] = e
+                iosOverallCount += 1; iosOverallBytes += item.bytes
+                iosDeviceDetails[dev, default: []].append(item)
+            }
+            if item.category == .timeMachineSnapshot {
+                tmCount += 1
+                tmTotalBytes += item.bytes
+                if item.snapshotSizeKnown { tmKnownBytes += item.bytes }
+            }
+        }
+        // Only emit report-only summary keys when relevant categories were enabled or items present,
+        // to avoid cluttering every scan but keep JSON deterministic.
+        let hasIOS = items.contains { $0.category == .iosBackup } || categories.contains(.iosBackup)
+        let hasTM = items.contains { $0.category == .timeMachineSnapshot } || categories.contains(.timeMachineSnapshot)
+        if hasIOS || hasTM {
+            lines.append("  \"report_only_summary\": {")
+            var roParts: [String] = []
+            if hasIOS {
+                let byDeviceStr = iosByDevice.keys.sorted().map { dev -> String in
+                    let e = iosByDevice[dev]!
+                    return "\(escape(dev)): { \"item_count\": \(e.count), \"bytes\": \(e.bytes) }"
+                }.joined(separator: ", ")
+                roParts.append("    \"ios_backups\": { \"item_count\": \(iosOverallCount), \"total_bytes\": \(iosOverallBytes), \"by_device\": { \(byDeviceStr) } }")
+            }
+            if hasTM {
+                // Count snapshots with unknown size
+                var unknownSizeCount = 0
+                for it in items where it.category == .timeMachineSnapshot && !it.snapshotSizeKnown { unknownSizeCount += 1 }
+                roParts.append("    \"time_machine_snapshots\": { \"item_count\": \(tmCount), \"total_bytes\": \(tmTotalBytes), \"total_bytes_known\": \(tmKnownBytes), \"unknown_size_count\": \(unknownSizeCount) }")
+            }
+            lines.append(roParts.joined(separator: ",\n"))
+            lines.append("  },")
+        }
         lines.append("  \"items\": [")
         for (idx, item) in items.enumerated() {
             var s = "    { \"path\": \(escape(item.path)), \"category\": \(escape(item.category.rawValue)), \"bytes\": \(item.bytes), \"file_count\": \(item.fileCount), \"age_days\": \(item.ageDays), \"safe\": \(item.safe), \"reason\": \(escape(item.reason)), \"scope\": \(escape(item.scope))"
             if let containedBy = item.containedBy { s += ", \"contained_by\": \(escape(containedBy))" }
             if item.pruneOnly { s += ", \"prune_only\": true" }
+            if item.reportOnly { s += ", \"report_only\": true" }
             if let selected = item.selected { s += ", \"selected\": \(selected)" }
             if let deleted = item.deleted { s += ", \"deleted\": \(deleted)" }
+            // iOS backup metadata (fail-soft, never guessed)
+            if item.category == .iosBackup {
+                if let dn = item.deviceName { s += ", \"device_name\": \(escape(dn))" } else { s += ", \"device_name\": null" }
+                s += ", \"device_name_known\": \(item.deviceNameKnown)"
+                if let bd = item.backupDate { s += ", \"backup_date\": \(escape(bd))" } else { s += ", \"backup_date\": null" }
+                s += ", \"backup_date_known\": \(item.backupDateKnown)"
+            }
+            if item.category == .timeMachineSnapshot {
+                if let sd = item.snapshotDate { s += ", \"snapshot_date\": \(escape(sd))" } else { s += ", \"snapshot_date\": null" }
+                s += ", \"snapshot_date_known\": \(item.snapshotDateKnown)"
+                s += ", \"snapshot_size_known\": \(item.snapshotSizeKnown)"
+                if let sn = item.snapshotName { s += ", \"snapshot_name\": \(escape(sn))" }
+            }
             s += " }"
             if idx < items.count - 1 { s += "," }
             lines.append(s)

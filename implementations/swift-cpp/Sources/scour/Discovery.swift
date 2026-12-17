@@ -16,11 +16,17 @@ enum Category: String, CaseIterable {
     case pnpmStore = "pnpm-store"
     case pythonCache = "python-cache"
     case simulator = "simulator"
+    case iosBackup = "ios-backup"
+    case timeMachineSnapshot = "time-machine-snapshot"
 
     /// SPEC table order, excluding the Phase 1.5 opt-in category.
+    /// Report-only categories (ios-backup, time-machine-snapshot) are
+    /// appended after the default cache group; they are global scope and
+    /// inherit every safety guard but never delete (issue #8).
     static let defaultOrder: [Category] = [
         .derivedData, .xcresult, .swiftBuild, .rustTarget, .nodeModules, .nextBuild,
         .gitWorktree, .scratchClone, .homebrewCache, .cargoCache, .npmCache, .pnpmStore, .pythonCache,
+        .iosBackup, .timeMachineSnapshot,
     ]
 
     /// Categories discovered at known locations under $HOME rather than
@@ -28,11 +34,22 @@ enum Category: String, CaseIterable {
     /// requires the global opt-in unless a named root covers the location.
     var isGlobalCategory: Bool {
         switch self {
-        case .derivedData, .homebrewCache, .cargoCache, .npmCache, .pnpmStore, .pythonCache:
+        case .derivedData, .homebrewCache, .cargoCache, .npmCache, .pnpmStore, .pythonCache,
+             .iosBackup, .timeMachineSnapshot:
             return true
         case .xcresult, .swiftBuild, .rustTarget, .nodeModules, .nextBuild,
              .gitWorktree, .scratchClone, .simulator:
             return false
+        }
+    }
+
+    /// True for categories that are report-only: never safe, never deleted,
+    /// even with --apply. Issue #8 (backups/snapshots) is the first such
+    /// group; its items are visible but always skipped.
+    var isReportOnly: Bool {
+        switch self {
+        case .iosBackup, .timeMachineSnapshot: return true
+        default: return false
         }
     }
 
@@ -52,6 +69,8 @@ enum Category: String, CaseIterable {
         case .pnpmStore: return "pnpm store (prune-only via `pnpm store prune`; never wholesale-deleted)"
         case .pythonCache: return "Python package cache (uv/pip)"
         case .simulator: return "unavailable simulator (Phase 1.5)"
+        case .iosBackup: return "iOS device backup (report-only; see ~/Library/Application Support/MobileSync/Backup)"
+        case .timeMachineSnapshot: return "Time Machine local snapshot (report-only; thin via `sudo tmutil thinlocalsnapshots`)"
         }
     }
 }

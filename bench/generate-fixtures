@@ -402,6 +402,73 @@ def main():
     gen(zero_xcresult, counts["misc"] * 2)
     set_mtime_tree(zero_xcresult, 0)
 
+    # --- iOS backups (issue #8) -------------------------------------------------
+    # Report-only, global scope: ~/Library/Application Support/MobileSync/Backup/<UDID>/
+    # Each backup is a directory with Info.plist (device name + date) and sparse files for size accounting.
+    # Fail-soft fixtures: one complete, one with missing Info.plist keys, one unreadable/empty.
+    import plistlib
+    backup_root = os.path.join(home, "Library/Application Support/MobileSync/Backup")
+    os.makedirs(backup_root, exist_ok=True)
+    # Backup 1: complete metadata, device "Will's iPhone", date OLD
+    b1 = os.path.join(backup_root, "00008030-000E21343E96002E")
+    gen(b1, counts["misc"] * 3)
+    # Create realistic Info.plist
+    info1 = {
+        "Device Name": "Will's iPhone",
+        "Display Name": "Will's iPhone",
+        "Product Type": "iPhone14,5",
+        "Serial Number": "F17LQ00001",
+        "Target Identifier": "00008030-000E21343E96002E",
+        "Last Backup Date": __import__("datetime").datetime.utcfromtimestamp(OLD),
+        "GUID": "00008030-000E21343E96002E",
+        "Is Encrypted": False,
+    }
+    with open(os.path.join(b1, "Info.plist"), "wb") as fh:
+        plistlib.dump(info1, fh)
+    # Manifest.plist (minimal)
+    write(os.path.join(b1, "Manifest.plist"), "fake manifest")
+    set_mtime_tree(b1, OLD)
+    # Backup 2: same device family, different UDID, to exercise per-device totals
+    b2 = os.path.join(backup_root, "00008030-000E21343E96002F")
+    gen(b2, counts["misc"] * 2)
+    info2 = {
+        "Device Name": "Will's iPhone",
+        "Last Backup Date": __import__("datetime").datetime.utcfromtimestamp(OLD - 2*DAY),
+    }
+    with open(os.path.join(b2, "Info.plist"), "wb") as fh:
+        plistlib.dump(info2, fh)
+    set_mtime_tree(b2, OLD - 2*DAY)
+    # Backup 3: different device, "Will's iPad", OLD
+    b3 = os.path.join(backup_root, "00008027-001A2B3C4D5E6F78")
+    gen(b3, counts["misc"] * 4)
+    info3 = {
+        "Device Name": "Will's iPad",
+        "Last Backup Date": __import__("datetime").datetime.utcfromtimestamp(OLD - 5*DAY),
+    }
+    with open(os.path.join(b3, "Info.plist"), "wb") as fh:
+        plistlib.dump(info3, fh)
+    set_mtime_tree(b3, OLD - 5*DAY)
+    # Backup 4: partial metadata — missing Device Name and Last Backup Date (fail-soft: report unknown)
+    b4 = os.path.join(backup_root, "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF")
+    gen(b4, counts["misc"])
+    info4 = {
+        "Product Type": "iPhone99,1",
+        "Is Encrypted": True,
+    }
+    with open(os.path.join(b4, "Info.plist"), "wb") as fh:
+        plistlib.dump(info4, fh)
+    set_mtime_tree(b4, OLD)
+    # Backup 5: symlink (should be never followed, report-only but symlink guard)
+    b5_link = os.path.join(backup_root, "SYMLINK-BACKUP")
+    try:
+        os.symlink(b1, b5_link)
+    except FileExistsError:
+        pass
+    # Backup 6: protected-path variant — backup inside protected ~/Developer/measure is not under backup_root,
+    # but we already test protected handling elsewhere; for iOS we add a backup whose path is inside protected
+    # by making a protected symlink target? Simpler: ensure backup_root itself is not protected, so per-item
+    # protected checks remain relevant via config's protected list.
+
     # --- misc symlinks --------------------------------------------------------
     os.symlink(measure, os.path.join(dev, "link-to-protected"))
     os.symlink("/nonexistent/scour-fixture-target", os.path.join(dev, "dangling-link"))

@@ -23,6 +23,10 @@ struct Item {
     /// True only for the pnpm store: reclaimable solely via
     /// `pnpm store prune`, never by wholesale deletion.
     var pruneOnly: Bool = false
+    /// True only for report-only categories (issue #8): never safe, never
+    /// deleted, even with --apply. The item is visible for totals but
+    /// excluded from reclaimable_bytes.
+    var reportOnly: Bool = false
     var deleted: Bool? = nil
     var isSymlink: Bool = false
     /// Selection-mode verdict (SPEC "Selection"): nil when no selection
@@ -32,6 +36,21 @@ struct Item {
     /// opposed to category expansion). Path-selected unsafe items are
     /// refused per-item; category-only unsafe items are simply absent.
     var pathSelected: Bool = false
+    /// Optional iOS-backup metadata (issue #8). Nil for other categories;
+    /// when present, `device_name_known`/`backup_date_known` distinguish
+    /// readable vs unknown fields (fail-soft per-item, never guess).
+    var deviceName: String? = nil
+    var deviceNameKnown: Bool = false
+    var backupDate: String? = nil
+    var backupDateKnown: Bool = false
+    /// Optional Time Machine snapshot metadata (issue #8). For
+    /// `time-machine-snapshot` items, `snapshotDate` is the parsed date
+    /// from the snapshot name (RFC3339) when known; `sizeKnown` is false
+    /// when tmutil does not attribute a size (unknown, not estimated).
+    var snapshotDate: String? = nil
+    var snapshotDateKnown: Bool = false
+    var snapshotSizeKnown: Bool = false
+    var snapshotName: String? = nil
 }
 
 final class SafetyEvaluator: @unchecked Sendable {
@@ -71,6 +90,7 @@ final class SafetyEvaluator: @unchecked Sendable {
         [
             home + "/Library/Developer/Xcode/DerivedData",
             home + "/Library/Caches",
+            home + "/Library/Application Support/MobileSync",
             home + "/.cargo",
             home + "/.npm",
             home + "/Library/pnpm",
@@ -101,6 +121,72 @@ final class SafetyEvaluator: @unchecked Sendable {
         // whatever `pnpm store prune` reports, which scour does not guess.
         if category == .pnpmStore {
             return (false, "pnpm store is prune-only: run `pnpm store prune` to reclaim unreferenced packages (reclaimable is prune-bounded/unknown); never wholesale-deleted")
+        }
+        // Report-only categories (issue #8) never delete, even with --apply.
+        // They inherit every other guard (symlink, protected, scope, git,
+        // age) but are forced unsafe with a report-only reason that tells
+        // the user the manual command they could run. No deletion path
+        // exists; clean --apply with these categories present is a no-op for
+        // them (they stay safe:false, reclaimable zero).
+        if category.isReportOnly {
+            let base = category.displayReason
+            // Still enforce symlink/protected/scope/git/age guards so the
+            // reason reflects the real failure when one applies; otherwise
+            // fall through to the report-only message. Check each guard
+            // explicitly so the reason is precise and fail-closed.
+            if ScourPaths.isSymlink(p) {
+                return (false, "report-only (\(base)): symlink candidate is never followed")
+            }
+            if p == "/" || p == home || roots.contains(p) {
+                return (false, "report-only (\(base)): top-level directory can never be deleted")
+            }
+            for prot in protectedPaths {
+                if ScourPaths.isInside(child: p, parent: prot) {
+                    return (false, "report-only (\(base)): protected by config rule \(prot)")
+                }
+                if ScourPaths.isInside(child: prot, parent: p) {
+                    return (false, "report-only (\(base)): contains protected path \(prot)")
+                }
+            }
+            let insideRoots = roots.contains { ScourPaths.isInside(child: p, parent: $0) }
+            if !insideRoots {
+                if !includeGlobal {
+                    return (false, "report-only (\(base)): outside named root(s); pass --include-global-caches to include global scope")
+                }
+                let insideKnownGlobal = knownBases().contains { ScourPaths.isInside(child: p, parent: $0) }
+                    || category == .gitWorktree
+                    || category == .scratchClone
+                    || category == .iosBackup
+                    || category == .timeMachineSnapshot
+                if !insideKnownGlobal {
+                    return (false, "report-only (\(base)): outside named roots and known global locations")
+                }
+            }
+            if let repo = GitGuard.enclosingRepo(for: p, home: home) {
+                let verdict: GitGuard.Verdict
+                if !recheck, let cached = gitCache[repo] {
+                    verdict = cached
+                } else {
+                    verdict = GitGuard.evaluate(repo: repo, git: git)
+                    if !recheck { gitCache[repo] = verdict }
+                }
+                if !verdict.ok { return (false, "report-only (\(base)): \(verdict.reason)") }
+            }
+            if ageDays < 0 {
+                return (false, "report-only (\(base)): age unknown (no trustworthy newest modification time); failing closed")
+            }
+            if ageDays < ageThreshold {
+                return (false, "report-only (\(base)): too recent: newest file is \(ageDays)d old, threshold is \(ageThreshold)d — \(base)")
+            }
+            // All guards passed, but report-only still never safe.
+            switch category {
+            case .iosBackup:
+                return (false, "report-only (\(base)): iOS backups are never auto-deleted; to remove, delete in Finder or run `rm -rf \"\(p)\"` (not executed by scour)")
+            case .timeMachineSnapshot:
+                return (false, "report-only (\(base)): Time Machine snapshots are never thinned by scour; to thin, run `sudo tmutil thinlocalsnapshots / 1000000000 4` or `sudo tmutil deletelocalsnapshots <snapshot_date>` (not executed by scour; requires privilege, so scour only reports)")
+            default:
+                return (false, "report-only (\(base)): never auto-deleted")
+            }
         }
         // Zero/unknown newest mtime => age unknown => unsafe. An unknown
         // age must never pass an age gate (the 20799-day fail-open bug).
