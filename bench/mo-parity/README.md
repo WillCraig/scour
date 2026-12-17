@@ -118,3 +118,24 @@ python3 bench/mo-parity/mo_parity.py report \
 - `test_mo_parity.py` — fixture tests (parsers, containment matching, refusal
   accounting, redaction leak check, high-load warning, safety gate).
 - `fixtures/` — synthetic sample outputs (`/Users/example/...` only).
+
+## Phase 2 scorecard (2026-12-17)
+
+The first real back-to-back dry-run comparison (mo 1.76.0 vs scour built from
+merged `origin/main` `b4d24ed`) is in [`REPORT.md`](REPORT.md). It is the
+redacted scorecard only: raw outputs stayed in a local untracked directory,
+no `--apply`/`--yes`/deletion ran, and the uninstaller was excluded by design.
+
+Harness update notes from that run:
+- mo purge prints `~/...` paths; the parser now expands them against the run's
+  HOME so overlap with scour's absolute paths is detected.
+- One scour ancestor can cover multiple mo descendant rows (for example, mo
+  lists individual files under a directory scour reports once); ancestor
+  matches may be reused while exact matches stay one-to-one.
+- Category inference covers all merged main ids (`browser-cache`, `installer`,
+  `ios-backup`, `time-machine-snapshot`, `orphan-leftover`).
+- Redacted reports scrub paths, usernames, bundle ids, device ids and app
+  names from free-text reasons; per-command load/disk/timing and run caveats
+  are rendered from metadata.
+
+Fixture tests: `python3 bench/mo-parity/test_mo_parity.py` — 21 passed, 0 failed.

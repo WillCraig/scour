@@ -103,6 +103,13 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(items[1].name, "old.dmg")
         self.assertEqual(items[1].bytes, 12_000)
 
+    def test_parse_purge_expands_tilde_and_version(self):
+        items = mp.parse_mo_purge_stdout("[DRY RUN] ~/Developer/app/target, 1.0GB\n", home="/Users/example")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].path, "/Users/example/Developer/app/target")
+        self.assertEqual(mp.extract_mo_version("\nMole version 1.76.0\nmacOS: 27\n"), "Mole version 1.76.0")
+        self.assertEqual(mp.extract_mo_version(""), None)
+
     def test_parse_scour_json_and_containment(self):
         data = mp.parse_scour_json((FIX / "scour.json.sample").read_text())
         items = mp.scour_items_from_json(data)
@@ -162,16 +169,20 @@ class ComparisonTests(unittest.TestCase):
         self.assertIn("dirty", refused[0].scour[0].reason)
         reasons = {m.path or m.name: r for m, r in c["mo_only"]}
         self.assertEqual(reasons["/Users/example/.Trash/old.dmg"], mp.TRASH_REASON)
-        self.assertIn("PR #20", reasons["/Users/example/Library/Caches/com.example.app"])
-        self.assertNotIn("installer-leftovers", reasons["/Users/example/Library/Caches/com.example.app"])
+        self.assertIn("library-caches", reasons["/Users/example/Library/Caches/com.example.app"])
         self.assertIn("PR #20", reasons["Xcode_16.xip"])
         self.assertIn("PR #20", reasons["old.dmg"])
-        # merged PR #20 changes the classification, not the raw counts
-        c2 = mp.build_comparison(self.mo_items, self.scour, [16, 17, 20, 24], home="/Users/example")
+        # PR #20 gates installers/browser caches; merged PR #20 changes those
+        # classifications but not the raw counts.
+        browser = mp.MoItem(origin="mo-clean", section="Browsers",
+                            path="/Users/example/Library/Caches/Google/Chrome", bytes=100)
+        c_b = mp.build_comparison([browser], self.scour, [16, 17], home="/Users/example")
+        self.assertIn("PR #20", c_b["mo_only"][0][1])
+        c2 = mp.build_comparison(self.mo_items + [browser], self.scour, [16, 17, 20, 24], home="/Users/example")
         reasons2 = {m.path or m.name: r for m, r in c2["mo_only"]}
         self.assertIn("candidate-gap", reasons2["Xcode_16.xip"])
-        self.assertIn("mo-more-aggressive", reasons2["/Users/example/Library/Caches/com.example.app"])
-        self.assertEqual(c["headline"]["mo_only_items"], c2["headline"]["mo_only_items"])
+        self.assertIn("mo-more-aggressive", reasons2["/Users/example/Library/Caches/Google/Chrome"])
+        self.assertEqual(c["headline"]["mo_only_items"] + 1, c2["headline"]["mo_only_items"])
 
     def test_v11_category_classification(self):
         mo = [mp.MoItem(origin="mo-clean", section="Dev caches",
@@ -214,6 +225,27 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(c["headline"]["mo_only_items"], 0)
         self.assertEqual(c["headline"]["scour_only_items"], 0)
 
+    def test_one_scour_ancestor_covers_many_mo_children(self):
+        mo = [
+            mp.MoItem(origin="mo-clean", section="Dev", path="/Users/example/Library/Caches/Homebrew/a", bytes=10),
+            mp.MoItem(origin="mo-clean", section="Dev", path="/Users/example/Library/Caches/Homebrew/b", bytes=20),
+        ]
+        data = {
+            "schema_version": 1, "roots": [],
+            "summary": {"item_count": 1, "total_bytes": 30, "reclaimable_bytes": 30,
+                        "skipped_bytes": 0},
+            "items": [
+                {"path": "/Users/example/Library/Caches/Homebrew", "category": "homebrew-cache",
+                 "bytes": 30, "safe": True, "reason": "Homebrew download cache", "scope": "global"},
+            ],
+        }
+        c = mp.build_comparison(mo, data, [15, 16, 17, 18, 19, 20, 21, 22, 23, 24],
+                                home="/Users/example")
+        self.assertEqual(c["headline"]["matched_items"], 2)
+        self.assertEqual(c["headline"]["mo_only_items"], 0)
+        self.assertEqual(c["headline"]["scour_only_items"], 0)
+        self.assertTrue(all(mt.kind == "scour-ancestor" for mt in c["matches"]))
+
     def test_category_inference(self):
         self.assertEqual(mp.infer_category("/Users/x/Library/Developer/Xcode/DerivedData/App-a"), "derived-data")
         self.assertEqual(mp.infer_category("/Users/x/Dev/proj/.build"), "swift-build")
@@ -223,10 +255,16 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(mp.infer_category("/Users/x/Dev/Test.xcresult"), "xcresult")
         self.assertEqual(mp.infer_category("/Users/x/.Trash/a.dmg"), "trash")
         self.assertEqual(mp.infer_category("/Users/x/Library/Caches/Homebrew"), "homebrew-cache")
-        self.assertEqual(mp.infer_category("/Users/x/Library/Caches/com.foo"), "app-caches")
+        self.assertEqual(mp.infer_category("/Users/x/Library/Caches/com.foo"), "library-caches")
         self.assertEqual(mp.infer_category("/Users/x/Library/Logs/foo.log"), "library-logs")
         self.assertEqual(mp.infer_category("/Library/Caches/foo.cache"), "system-caches")
-        self.assertEqual(mp.infer_category(None, origin="mo-installer"), "installer-leftovers")
+        self.assertEqual(mp.infer_category(None, origin="mo-installer"), "installer")
+        self.assertEqual(mp.infer_category("/Users/x/Library/Caches/Google/Chrome"), "browser-cache")
+        self.assertEqual(mp.infer_category("/Users/x/Library/Application Support/MobileSync/Backup/dev1"), "ios-backup")
+        self.assertEqual(mp.infer_category("/TimeMachineSnapshots/com.apple.TimeMachine.2026-01-01-000000.local"),
+                         "time-machine-snapshot")
+        self.assertEqual(mp.infer_category("/Users/x/Downloads/old.dmg"), "installer")
+        self.assertEqual(mp.infer_category("/Users/x/Library/Application Support/Google"), "orphan-leftover")
 
 
 class ReportTests(unittest.TestCase):
@@ -270,6 +308,62 @@ class ReportTests(unittest.TestCase):
         comp = mp.build_comparison(mo_items, scour, [16, 17], home="/Users/example")
         report = mp.render_report(meta, comp, [16, 17], redacted=True)
         self.assertIn("NOT a performance benchmark", report)
+        self.assertNotIn("/Users/example", report)
+
+    def test_redacted_report_scrubs_reason_paths_and_app_ids(self):
+        mo = [mp.MoItem(origin="mo-clean", section="Dev",
+                        path="/Users/example/Developer/SecretRepo/node_modules", bytes=100)]
+        data = {
+            "schema_version": 1, "roots": ["/Users/example/Developer"],
+            "summary": {"item_count": 2, "total_bytes": 200, "reclaimable_bytes": 0,
+                        "skipped_bytes": 200},
+            "items": [
+                {"path": "/Users/example/Developer/SecretRepo/node_modules", "category": "node-modules",
+                 "bytes": 100, "safe": False,
+                 "reason": "unpushed commits in /Users/example/Developer/SecretProject"},
+                {"path": "/Users/example/Library/Caches/com.example.SecretApp", "category": "library-caches",
+                 "bytes": 100, "safe": False,
+                 "reason": "app appears to be running (com.example.SecretApp); its cache is refused"},
+            ],
+        }
+        meta = sample_meta()
+        comp = mp.build_comparison(mo, data, [15, 16, 17, 18, 19, 20, 21, 22, 23, 24],
+                                   home="/Users/example")
+        report = mp.render_report(meta, comp, [15, 16, 17, 18, 19, 20, 21, 22, 23, 24], redacted=True)
+        for needle in ("/Users/example", "SecretProject", "SecretRepo", "SecretApp",
+                       "com.example.SecretApp"):
+            self.assertNotIn(needle, report)
+        self.assertIn("<path>", report)
+
+    def test_report_shows_commands_notes_and_timing_caveat(self):
+        meta = sample_meta()
+        meta["mo"]["version"] = "Mole version 1.76.0"
+        meta["scour"]["engine_source"] = "b4d24ed"
+        meta["host"]["load_max_during_1min"] = 99.5
+        meta["host"]["timing_caveat"] = "Load spiked during the run;"
+        meta["commands"] = [{
+            "name": "mo clean", "display": "mo clean --dry-run",
+            "start_utc": "2026-12-17T12:00:00Z", "end_utc": "2026-12-17T12:01:00Z",
+            "duration_s": 60.0, "returncode": 0, "timed_out": False,
+            "load_before": [2.0, 2.5, 3.0], "load_after": [3.0, 2.7, 2.8],
+            "load_during_min_1min": 2.0, "load_during_max_1min": 4.5,
+            "disk_free_before_bytes": 22_000_000_000,
+            "disk_free_after_bytes": 22_000_000_000,
+        }]
+        meta["run_notes"] = ["mo installer exited 1 (incomplete)."]
+        meta["attempt_history"] = ["Attempt 1 timed out; retried once."]
+        mo_items = (mp.parse_mo_clean_preview((FIX / "mo-clean-list.sample").read_text())
+                    + mp.parse_mo_purge_stdout((FIX / "mo-purge.stdout.sample").read_text())
+                    + mp.parse_mo_installer_stdout((FIX / "mo-installer.stdout.sample").read_text()))
+        scour = mp.parse_scour_json((FIX / "scour.json.sample").read_text())
+        comp = mp.build_comparison(mo_items, scour, [16, 17], home="/Users/example")
+        report = mp.render_report(meta, comp, [16, 17], redacted=True)
+        self.assertIn("## Command runs (redacted)", report)
+        self.assertIn("mo installer exited 1", report)
+        self.assertIn("Attempt 1 timed out", report)
+        self.assertIn("Timing caveat", report)
+        self.assertIn("NOT a performance benchmark", report)
+        self.assertIn("engine source b4d24ed", report)
         self.assertNotIn("/Users/example", report)
 
     def test_pr_state_lines_from_meta(self):
