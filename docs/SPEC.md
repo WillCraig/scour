@@ -15,6 +15,7 @@ This document defines the **contract** every implementation of scour must satisf
 | `scour analyze` | Read-only largest-paths tree over a target path. Never modifies anything; no deletion from within analyze. |
 | `scour doctor` | Check the environment: config file validity, protected paths, `git` availability, Full Disk Access, free disk space, and known category locations. Never modifies anything. |
 | `scour optimize <task>` | Run one named maintenance task (issue #7). Dry run by default; `--apply` required to mutate cache tasks. Privileged/system-managed tasks are report-only. Never invokes sudo. |
+| `scour status` | Read-only status readout: local disk volumes + free space, memory pressure, CPU load averages, battery (when present), thermal state (when exposed), and top scan-engine pressure sources. Never modifies anything; no daemon/polling/notifications; no sudo. |
 
 Running `scour` with no command prints help and exits `0`. `scour --version` prints the version and exits `0`.
 
@@ -22,7 +23,7 @@ Running `scour` with no command prints help and exits `0`. `scour --version` pri
 
 | Flag | Applies to | Meaning |
 |---|---|---|
-| `--json` | `scan`, `clean`, `doctor` | Emit the JSON schema below on stdout instead of the human-readable table. |
+| `--json` | `scan`, `clean`, `doctor`, `status` | Emit the JSON schema below on stdout instead of the human-readable table. |
 | `--category <list>` | `scan`, `clean` | Comma-separated category ids to include. Default: all enabled categories. |
 | `--older-than <days>` | `scan`, `clean` | Only consider items whose newest modification time is at least `<days>` old. Default depends on category (see below); `0` means no age filter. An explicit value `> 0` excludes items (including unknown-age items, which cannot prove they are old enough); category defaults instead list too-recent items as `safe: false`. |
 | `--root <dir>` | `scan`, `clean` | Root directory to scan for project-local artifacts. May be repeated, and may be combined with positional roots. Default: config `roots`, else `~/Developer`. The named roots **confine** discovery (see scope below and invariant 6). |
@@ -237,6 +238,52 @@ Doctor honesty rules: an **empty protected list** (including a missing config fi
 | `errors` | object[] | `{ "path": string, "message": string }` for unreadable/un-stat-able entries (fail-closed reporting; the run exits `1`). |
 
 Size accounting is the walker's — there is no second method: regular files and symlinks contribute allocated blocks, directories contribute only their contents, frontier directories are sized by the walker itself, and hardlinked entries are counted per directory entry exactly as the walker counts them. Symlinks are never followed (a symlink, including the target itself, is a leaf with its own allocated size), directories on a different device than the target are never crossed (reported as zero-byte leaves), and a file target reports a single leaf node. A nonexistent target reports one error and exits `1`.
+
+### `status`
+
+Read-only (`command: "status"`, `schema_version: 1`, no mutation of any kind; `--apply`/`--progress`/`--selection-file`/`--path`/`--category`/`--older-than`/`--root`/`--include-global-caches`/`--fresh-build-days` are usage errors, exit `2`). Only `--json` and `--config` apply. Plain text output carries the same data as the JSON document.
+
+```json
+{
+  "schema_version": 1,
+  "tool": { "name": "scour", "version": "0.1.0", "implementation": "swift-cpp" },
+  "command": "status",
+  "generated_at": "2026-12-17T16:00:00Z",
+  "volumes": [
+    { "mount": "/", "name": "Macintosh HD", "total_bytes": 494384795648, "free_bytes": 50000000000, "used_bytes": 444384795648, "used_percent": 90 }
+  ],
+  "memory": {
+    "total_bytes": 34359738368, "used_bytes": 20000000000, "free_bytes": 1000000000,
+    "active_bytes": 15000000000, "inactive_bytes": 2000000000,
+    "wired_bytes": 3000000000, "compressed_bytes": 2000000000,
+    "pressure": "normal"
+  },
+  "cpu": { "load_averages": [1.2, 0.9, 0.8], "logical_cores": 10 },
+  "battery": { "percentage": 87, "charging": false, "state": "discharging" },
+  "thermal": { "state": "nominal" },
+  "top_pressure_sources": {
+    "budget_ms": 400,
+    "truncated": false,
+    "largest": [ { "path": "/Users/willy/Developer/app/.build", "category": "swift-build", "bytes": 1234, "age_days": 40, "safe": true } ],
+    "oldest": [ { "path": "/Users/willy/Developer/app/.build", "category": "swift-build", "bytes": 1234, "age_days": 40, "safe": true } ]
+  },
+  "errors": []
+}
+```
+
+Field notes:
+
+| Field | Meaning |
+|---|---|
+| `volumes[]` | Local user-visible volumes (`/` and `/Volumes/*`) with total/free/used allocated bytes and used percent. |
+| `memory` | Total physical memory, used (active+wired+compressed), free, active, inactive, wired, compressed, and pressure level from `kern.memorystatus_vm_pressure_level` (`normal`/`warning`/`critical`/`unknown`). |
+| `cpu` | Three load averages from `getloadavg` and logical CPU count. |
+| `battery` | Present only when a battery is exposed (`pmset -g batt` reports a percentage); omitted (never faked) on desktops. `charging` is boolean; `state` is `charging`/`discharging`/`charged`/`ac-attached`/`unknown`. |
+| `thermal` | Present only when `ProcessInfo.thermalState` exposes a state (`nominal`/`fair`/`serious`/`critical`); omitted otherwise, never faked. |
+| `top_pressure_sources` | Reuses the scan engine (`collectItems`: existing Discovery + C++ walker) over the configured roots/categories with a short sizing budget (default 400ms; `budget_ms` echoed, `truncated: true` if candidate sizing stopped at the deadline). Lists up to 5 largest (bytes desc) and 5 oldest (age desc) non-contained items found so far. It is never a mutation and never acts on the results. |
+| `errors[]` | Same shape as scan/clean errors. Exit `0` when empty, `1` if partial errors occurred. |
+
+`status` targets a **<1s** readout; its top-pressure-source scan is bounded (no multi-second full crawl), contains no daemon/background polling/notifications, and never invokes sudo.
 
 ## Progress stream (`--progress`, schema_version 1)
 
