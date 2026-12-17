@@ -14,6 +14,7 @@ This document defines the **contract** every implementation of scour must satisf
 | `scour clean` | Same discovery as `scan`, then delete the safe items **only if `--apply` is given**. Dry run by default. |
 | `scour analyze` | Read-only largest-paths tree over a target path. Never modifies anything; no deletion from within analyze. |
 | `scour doctor` | Check the environment: config file validity, protected paths, `git` availability, Full Disk Access, free disk space, and known category locations. Never modifies anything. |
+| `scour optimize <task>` | Run one named maintenance task (issue #7). Dry run by default; `--apply` required to mutate cache tasks. Privileged/system-managed tasks are report-only. Never invokes sudo. |
 
 Running `scour` with no command prints help and exits `0`. `scour --version` prints the version and exits `0`.
 
@@ -406,6 +407,22 @@ disabled = []
 ```
 
 A missing config file is fine; defaults apply. An invalid config file is an error (exit `2`).
+
+## Optimize tasks (issue #7)
+
+Named, one-at-a-time maintenance tasks (Mole `optimize` parity). There is **no "optimize all"** in v1: `scour optimize` with no task prints task help and exits `0`; more than one task, an unknown task, or `all` exits `2`. Scan/clean-only flags are usage errors on optimize. `--json`, `--apply`, and `--config` are supported.
+
+| Task | Behavior | Notes |
+|---|---|---|
+| `flush-dns` | Report-only | Requires privilege; reports `manual_command` (`dscacheutil`/`mDNSResponder`) and never runs it. |
+| `rebuild-launch-services` | Report-only | System-managed Launch Services database; reports the `lsregister` command and never runs it. |
+| `clear-font-caches` | User cache removal (`--apply`) | Fixed targets `$HOME/Library/Caches/com.apple.FontRegistry` and `$HOME/Library/Caches/com.apple.ATS`. |
+| `reset-quicklook-cache` | User cache removal (`--apply`) | Fixed target `$HOME/Library/Caches/com.apple.QuickLook.thumbnailcache`. |
+| `clear-icon-cache` | User cache removal (`--apply`) | Fixed target `$HOME/Library/Caches/com.apple.iconservices.store`. |
+
+Shared safety model for every task: dry run by default (`mode: "dry-run"`); only `--apply` may mutate, and report-only tasks still mutate nothing under `--apply`; no sudo is ever invoked (privileged/system-managed work is reported as `manual_command`, never executed); targets are fixed enumerated user cache paths under `$HOME/Library/Caches` (never user-supplied paths, never system locations, never outside the fixed cache root); config `protected` paths are honored for the target, anything inside it, or an ancestor; symlinks — the target itself, any path ancestor, or entries inside a tree — are never followed/traversed (internal symlinks are unlinked only); mount crossings and running-process conflicts (a process holding a file inside the target open) refuse fail-closed; every guard is re-checked immediately before deletion; a task that needs privilege reports the command and exits without mutating. Running `scour optimize` is a separate command from scan/clean: scan/clean contracts and behavior are unchanged. Explicitly excluded and never offered as tasks: Spotlight index rebuild and inactive-memory purge.
+
+`optimize --json` emits a `schema_version: 1` document with `command: "optimize"`, `task`, `mode`, `generated_at`, task docs (`description`, `useful_when`, `risk`), `requires_privilege`, `report_only`, `manual_command` (string or `null`), `targets` (sorted by path; each `{path, action, safe, reason, exists, bytes, file_count, deleted}` where `action` is `absent|would_remove|removed|skipped|failed`), `summary` (`target_count`, `total_bytes` over would_remove/removed targets, `freed_bytes` over deleted targets), and `errors` (`{path, message}`). Exit `0` on success/report-only/skips, `1` on per-path errors/delete failures, `2` on usage/config errors. Contract proof lives in `bench/contract-tests-07-optimize` and runs on fixtures only.
 
 ## Menu bar app (v1.2, informational)
 

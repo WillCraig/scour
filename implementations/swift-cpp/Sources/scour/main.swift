@@ -11,12 +11,14 @@ USAGE:
   scour clean [--json] [--apply] [--progress] [--selection-file <path>] [--path <path>]... [--category <list>] [--older-than <days>] [--root <dir>]... [<root>...] [--include-global-caches] [--config <path>]
   scour analyze [--json] [--top <n>] [--depth <n>] [--config <path>] [<path>]
   scour doctor [--json] [--config <path>]
+  scour optimize <task> [--json] [--apply] [--config <path>]
 
 COMMANDS:
   scan     Find reclaimable items and report sizes. Never modifies anything.
   clean    Like scan, then delete safe items only if --apply is given (dry run by default).
   analyze  Read-only largest-paths tree over a target path (never modifies anything).
   doctor   Check config, git, Full Disk Access, disk space, and known locations.
+  optimize Named, one-at-a-time maintenance tasks (dry run by default; see `scour optimize`).
 
 FLAGS:
   --json                  Emit schema_version 1 JSON on stdout.
@@ -68,6 +70,7 @@ struct Options {
     var analyzeTargets: [String] = []
     var top: Int? = nil
     var maxDepth: Int? = nil
+    var optimizeTask: String? = nil
 }
 
 func failUsage(_ message: String) -> Never {
@@ -88,7 +91,7 @@ func parseArgs(_ args: [String]) -> Options {
         case "--help", "-h", "help":
             print(helpText)
             exit(0)
-        case "scan", "clean", "doctor", "analyze":
+        case "scan", "clean", "doctor", "analyze", "optimize":
             if sawCommand { failUsage("multiple commands given") }
             sawCommand = true
             opts.command = arg
@@ -176,6 +179,11 @@ func parseArgs(_ args: [String]) -> Options {
             } else if sawCommand, opts.command == "scan" || opts.command == "clean" {
                 // Positional root(s): `scour scan ~/Developer` == `--root ~/Developer`.
                 opts.rootsArg.append(arg)
+            } else if sawCommand, opts.command == "optimize" {
+                if opts.optimizeTask != nil {
+                    failUsage("optimize runs exactly one task at a time; there is no 'optimize all'")
+                }
+                opts.optimizeTask = arg
             } else {
                 failUsage("unknown command '\(arg)'")
             }
@@ -186,8 +194,8 @@ func parseArgs(_ args: [String]) -> Options {
         print(helpText)
         exit(0)
     }
-    if opts.apply && opts.command != "clean" {
-        failUsage("--apply is only valid for clean")
+    if opts.apply && opts.command != "clean" && opts.command != "optimize" {
+        failUsage("--apply is only valid for clean/optimize")
     }
     let hasSelection = opts.selectionFile != nil || !opts.selectionPaths.isEmpty
     if opts.command == "doctor", opts.includeGlobalCaches || opts.freshBuildDays != nil {
@@ -223,6 +231,23 @@ func parseArgs(_ args: [String]) -> Options {
     for raw in opts.categoriesArg {
         if Category(rawValue: raw) == nil {
             failUsage("unknown category '\(raw)'")
+        }
+    }
+    if opts.command == "optimize" {
+        if opts.hasCategoryArg || opts.olderThan != nil || !opts.rootsArg.isEmpty
+            || opts.includeGlobalCaches || opts.freshBuildDays != nil
+            || opts.progress || hasSelection {
+            failUsage("scan/clean flags are not valid for optimize; use --json, --apply, and --config")
+        }
+        guard let taskName = opts.optimizeTask else {
+            print(optimizeHelpText)
+            exit(0)
+        }
+        guard OptimizeTask(rawValue: taskName) != nil else {
+            let excludedNote = (taskName == "rebuild-spotlight" || taskName == "purge-memory")
+                ? " (Spotlight rebuild and memory purge are deliberately excluded from scour)"
+                : ""
+            failUsage("unknown optimize task '\(taskName)'\(excludedNote)")
         }
     }
     return opts
@@ -929,6 +954,10 @@ do {
 } catch {
     FileHandle.standardError.write(Data("scour: config load failed: \(error.localizedDescription)\n".utf8))
     exit(2)
+}
+
+if opts.command == "optimize", let taskName = opts.optimizeTask {
+    exit(OptimizeEngine.run(taskName: taskName, json: opts.json, apply: opts.apply, config: config))
 }
 
 let roots: [String] = opts.rootsArg.isEmpty

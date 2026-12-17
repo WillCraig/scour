@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+"""Contract tests for `scour optimize` (issue #7, docs/SPEC.md).
+
+Fixtures only: every invocation runs with HOME pointed at a throwaway temp
+home and an explicit temp config. Nothing is ever aimed at a real path, and
+report-only tasks are asserted not to mutate anything. Apply tests only
+delete fixture directories the test itself created.
+
+Usage: bench/contract-tests-07-optimize [--binary PATH] [--keep-fixtures]
+   env: SCOUR_BIN overrides the default binary location.
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(SCRIPT_DIR)
+
+FAILURES = []
+PASSES = [0]
+FIXTURES = []
+
+
+def check(cond, label, detail=""):
+    if cond:
+        PASSES[0] += 1
+        print(f"  ok: {label}")
+    else:
+        FAILURES.append(f"{label} {detail}".strip())
+        print(f"  FAIL: {label} {detail}")
+
+
+def make_fixture():
+    fixture = tempfile.mkdtemp(prefix="scour-optimize-fixture-")
+    FIXTURES.append(fixture)
+    home = os.path.join(fixture, "home")
+    os.makedirs(home)
+    config = os.path.join(fixture, "config.toml")
+    with open(config, "w") as fh:
+        fh.write('roots = ["%s/Developer"]\n' % home)
+        fh.write('protected = ["%s/Developer/measure"]\n' % home)
+    return fixture, home, config
+
+
+def write_bytes(path, data=b"scour-optimize-fixture-data"):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(data)
+
+
+def cache_path(home, name, filename):
+    return os.path.join(home, "Library", "Caches", name, filename)
+
+
+def seed_all_caches(home):
+    font = cache_path(home, "com.apple.FontRegistry", "font.cache")
+    ats = cache_path(home, "com.apple.ATS", "ats.db")
+    ql = cache_path(home, "com.apple.QuickLook.thumbnailcache", "thumb.png")
+    icon = cache_path(home, "com.apple.iconservices.store", "icon.bin")
+    for p in (font, ats, ql, icon):
+        write_bytes(p, b"x" * 4096)
+    return font, ats, ql, icon
+
+
+class Scour:
+    def __init__(self, binary, fixture, home, config):
+        self.binary = binary
+        self.fixture = fixture
+        self.home = home
+        self.config = config
+
+    def run(self, *args, config=True, expect_json=True):
+        assert os.path.realpath(self.home).startswith(os.path.realpath(tempfile.gettempdir())), \
+            "fixture HOME must be a temp directory, never a real home"
+        env = {**os.environ, "HOME": self.home}
+        cmd = [self.binary, *args]
+        if config and args and args[0] == "optimize" and "--config" not in args:
+            cmd += ["--config", self.config]
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)
+        data = None
+        if expect_json and r.returncode in (0, 1) and r.stdout.strip().startswith("{"):
+            try:
+                data = json.loads(r.stdout)
+            except ValueError as e:
+                check(False, f"valid JSON for {' '.join(args)}", str(e))
+        return r, data
+
+
+def target_by_suffix(data, suffix):
+    for t in data.get("targets", []):
+        if t["path"].endswith(suffix):
+            return t
+    return None
+
+
+def schema_checks(data, task, mode, report_only=False):
+    check(data is not None, f"{task}: JSON parsed")
+    if not data:
+        return
+    check(data.get("schema_version") == 1, f"{task}: schema_version == 1")
+    check(data.get("tool", {}).get("name") == "scour", f"{task}: tool.name == scour")
+    check(data.get("command") == "optimize", f"{task}: command == optimize")
+    check(data.get("task") == task, f"{task}: task echoed")
+    check(data.get("mode") == mode, f"{task}: mode == {mode}", str(data.get("mode")))
+    check(data.get("report_only") is report_only, f"{task}: report_only is {report_only}")
+    for key in ("description", "useful_when", "risk", "generated_at", "requires_privilege"):
+        check(key in data, f"{task}: field {key} present")
+    check(isinstance(data.get("targets"), list), f"{task}: targets list")
+    summ = data.get("summary", {})
+    check(summ.get("target_count") == len(data.get("targets", [])), f"{task}: summary.target_count")
+    check(isinstance(summ.get("total_bytes"), int) and summ["total_bytes"] >= 0, f"{task}: summary.total_bytes int")
+    check(isinstance(summ.get("freed_bytes"), int) and summ["freed_bytes"] >= 0, f"{task}: summary.freed_bytes int")
+    check(isinstance(data.get("errors"), list), f"{task}: errors list")
+    for t in data.get("targets", []):
+        check(os.path.isabs(t["path"]), f"{task}: target path absolute")
+        check(t["action"] in ("absent", "would_remove", "removed", "skipped", "failed"), f"{task}: valid action {t['action']}")
+        for key in ("safe", "reason", "exists", "bytes", "file_count", "deleted"):
+            check(key in t, f"{task}: target field {key}")
+
+
+def phase_cli(s, home):
+    print("== CLI basics ==")
+    r, _ = s.run("optimize", expect_json=False, config=False)
+    check(r.returncode == 0, "optimize with no task prints help, exits 0", f"rc={r.returncode}")
+    for task in ("flush-dns", "rebuild-launch-services", "clear-font-caches",
+                 "reset-quicklook-cache", "clear-icon-cache"):
+        check(task in r.stdout, f"task listed in help: {task}")
+    check("no \"optimize all\"" in r.stdout or "no 'optimize all'" in r.stdout or "no optimize all" in r.stdout,
+          "help states there is no optimize all")
+
+    for args, label in [
+        (("optimize", "all"), "optimize all is rejected"),
+        (("optimize", "bogus-task"), "unknown task exits 2"),
+        (("optimize", "flush-dns", "clear-font-caches"), "two tasks rejected"),
+        (("optimize", "rebuild-spotlight"), "Spotlight rebuild excluded"),
+        (("optimize", "purge-memory"), "memory purge excluded"),
+        (("optimize", "clear-font-caches", "--progress"), "scan/clean flag rejected on optimize"),
+        (("optimize", "clear-font-caches", "--root", home), "root flag rejected on optimize"),
+    ]:
+        r, _ = s.run(*args, expect_json=False)
+        check(r.returncode == 2, label, f"rc={r.returncode} err={r.stderr!r}")
+
+    bad = os.path.join(s.fixture, "bad.toml")
+    with open(bad, "w") as fh:
+        fh.write("protected = [oops\n")
+    r, _ = s.run("optimize", "clear-font-caches", "--json", "--apply", "--config", bad)
+    check(r.returncode == 2, "invalid config exits 2", f"rc={r.returncode}")
+
+
+def phase_report_only(binary):
+    print("== report-only tasks ==")
+    fixture, home, config = make_fixture()
+    s = Scour(binary, fixture, home, config)
+    font, ats, ql, icon = seed_all_caches(home)
+
+    r, data = s.run("optimize", "flush-dns", "--json")
+    check(r.returncode == 0 and data is not None, "flush-dns dry-run exits 0")
+    schema_checks(data, "flush-dns", "dry-run", report_only=True)
+    if data:
+        check(data.get("requires_privilege") is True, "flush-dns requires_privilege true")
+        check(data.get("targets") == [], "flush-dns has no mutating targets")
+        mc = data.get("manual_command") or ""
+        check("dscacheutil" in mc and "mDNSResponder" in mc, "flush-dns reports manual command", mc)
+
+    r, data = s.run("optimize", "flush-dns", "--json", "--apply")
+    check(r.returncode == 0 and data is not None, "flush-dns --apply report-only exits 0")
+    schema_checks(data, "flush-dns", "apply", report_only=True)
+    if data:
+        check(data.get("targets") == [] and data["summary"]["freed_bytes"] == 0,
+              "flush-dns --apply mutates nothing")
+    for p in (font, ats, ql, icon):
+        check(os.path.exists(p), f"flush-dns --apply left fixture intact: {os.path.basename(p)}")
+
+    r, data = s.run("optimize", "rebuild-launch-services", "--json", "--apply")
+    check(r.returncode == 0 and data is not None, "rebuild-launch-services --apply exits 0")
+    schema_checks(data, "rebuild-launch-services", "apply", report_only=True)
+    if data:
+        check(data.get("targets") == [] and data["summary"]["freed_bytes"] == 0,
+              "rebuild-launch-services --apply mutates nothing")
+        mc = data.get("manual_command") or ""
+        check("lsregister" in mc and "-kill" in mc, "rebuild-launch-services reports lsregister command", mc)
+    for p in (font, ats, ql, icon):
+        check(os.path.exists(p), f"launch-services --apply left fixture intact: {os.path.basename(p)}")
+
+
+def phase_dry_run(binary):
+    print("== dry-run default ==")
+    fixture, home, config = make_fixture()
+    s = Scour(binary, fixture, home, config)
+    font, ats, ql, icon = seed_all_caches(home)
+    before = {p: open(p, "rb").read() for p in (font, ats, ql, icon)}
+
+    r, data = s.run("optimize", "clear-font-caches", "--json")
+    check(r.returncode == 0 and data is not None, "clear-font-caches dry-run exits 0")
+    schema_checks(data, "clear-font-caches", "dry-run")
+    if data:
+        check(data.get("manual_command") is None, "cache task has no manual_command")
+        check(data["summary"]["freed_bytes"] == 0, "dry-run freed_bytes == 0")
+        check(data["errors"] == [], "dry-run no errors", str(data["errors"]))
+        font_t = target_by_suffix(data, "com.apple.FontRegistry")
+        ats_t = target_by_suffix(data, "com.apple.ATS")
+        check(font_t is not None and ats_t is not None, "both font cache targets reported")
+        if font_t and ats_t:
+            for t in (font_t, ats_t):
+                check(t["action"] == "would_remove", f"{os.path.basename(t['path'])} would_remove")
+                check(t["safe"] is True and t["exists"] is True, "dry-run target safe/exists")
+                check(t["deleted"] is False, "dry-run deleted false")
+                check(t["bytes"] > 0 and t["file_count"] >= 1, "dry-run reports bytes/file_count")
+            check(data["summary"]["total_bytes"] == font_t["bytes"] + ats_t["bytes"],
+                  "dry-run total_bytes sums safe targets")
+    for p in (font, ats, ql, icon):
+        check(os.path.exists(p) and open(p, "rb").read() == before[p],
+              f"dry-run deleted nothing: {os.path.basename(p)}")
+
+    for task, suffix in [("reset-quicklook-cache", "com.apple.QuickLook.thumbnailcache"),
+                         ("clear-icon-cache", "com.apple.iconservices.store")]:
+        r, data = s.run("optimize", task, "--json")
+        check(r.returncode == 0 and data is not None, f"{task} dry-run exits 0")
+        schema_checks(data, task, "dry-run")
+        if data:
+            t = target_by_suffix(data, suffix)
+            check(t is not None and t["action"] == "would_remove" and t["deleted"] is False,
+                  f"{task} reports would_remove without deleting")
+    for p in (font, ats, ql, icon):
+        check(os.path.exists(p), f"all dry-runs deleted nothing: {os.path.basename(p)}")
+
+
+def phase_apply(binary):
+    print("== apply ==")
+    fixture, home, config = make_fixture()
+    s = Scour(binary, fixture, home, config)
+    font, ats, ql, icon = seed_all_caches(home)
+
+    r, data = s.run("optimize", "reset-quicklook-cache", "--json", "--apply")
+    check(r.returncode == 0 and data is not None, "reset-quicklook-cache --apply exits 0")
+    schema_checks(data, "reset-quicklook-cache", "apply")
+    if data:
+        t = target_by_suffix(data, "com.apple.QuickLook.thumbnailcache")
+        check(t is not None and t["action"] == "removed" and t["deleted"] is True and t["safe"] is True,
+              "quicklook target removed")
+        check(not os.path.lexists(os.path.dirname(ql)), "quicklook cache dir gone")
+        check(data["summary"]["freed_bytes"] == t["bytes"] and data["summary"]["freed_bytes"] > 0,
+              "freed_bytes equals removed target bytes")
+        check(data["errors"] == [], "apply no errors")
+    for p in (font, ats, icon):
+        check(os.path.exists(p), f"unrelated cache untouched: {os.path.basename(p)}")
+
+    # Applying the same task again is an idempotent absent no-op.
+    r, data = s.run("optimize", "reset-quicklook-cache", "--json", "--apply")
+    check(r.returncode == 0 and data is not None, "second apply exits 0")
+    if data:
+        t = target_by_suffix(data, "com.apple.QuickLook.thumbnailcache")
+        check(t is not None and t["action"] == "absent" and t["deleted"] is False,
+              "second apply reports absent")
+        check(data["summary"]["freed_bytes"] == 0, "second apply freed 0")
+
+
+def phase_protected(binary):
+    print("== protected paths ==")
+    fixture, home, config = make_fixture()
+    s = Scour(binary, fixture, home, config)
+    font, ats, ql, icon = seed_all_caches(home)
+    font_dir = os.path.dirname(font)
+    with open(config, "w") as fh:
+        fh.write('protected = ["%s"]\n' % font_dir)
+    r, data = s.run("optimize", "clear-font-caches", "--json", "--apply")
+    check(r.returncode == 0 and data is not None, "protected target apply exits 0")
+    schema_checks(data, "clear-font-caches", "apply")
+    if data:
+        ft = target_by_suffix(data, "com.apple.FontRegistry")
+        at = target_by_suffix(data, "com.apple.ATS")
+        check(ft is not None and ft["action"] == "skipped" and ft["safe"] is False,
+              "protected target skipped")
+        check(ft is not None and "protected" in ft["reason"], "skipped reason mentions protected")
+        check(at is not None and at["action"] == "removed" and at["deleted"] is True,
+              "non-protected sibling target still removed")
+    check(os.path.exists(font), "protected fixture file untouched")
+
+    # A candidate that CONTAINS a protected path is also skipped.
+    fixture2, home2, config2 = make_fixture()
+    s2 = Scour(binary, fixture2, home2, config2)
+    font2, ats2, ql2, icon2 = seed_all_caches(home2)
+    with open(config2, "w") as fh:
+        fh.write('protected = ["%s"]\n' % ql2)
+    r, data = s2.run("optimize", "reset-quicklook-cache", "--json", "--apply")
+    check(r.returncode == 0 and data is not None, "contains-protected apply exits 0")
+    if data:
+        t = target_by_suffix(data, "com.apple.QuickLook.thumbnailcache")
+        check(t is not None and t["action"] == "skipped" and t["safe"] is False,
+              "target containing protected path skipped")
+        check(t is not None and "contains protected" in t["reason"], "reason mentions contains protected")
+    check(os.path.exists(ql2), "file inside target with protected path untouched")
+
+
+def phase_symlinks(binary):
+    print("== symlink and confinement guards ==")
+    # Target itself is a symlink: refused, and the link target is untouched.
+    fixture, home, config = make_fixture()
+    s = Scour(binary, fixture, home, config)
+    outside = os.path.join(home, "outside", "icons")
+    sentinel = os.path.join(outside, "keep.txt")
+    write_bytes(sentinel, b"do-not-touch")
+    icon_parent = os.path.join(home, "Library", "Caches", "com.apple.iconservices.store")
+    os.makedirs(os.path.dirname(icon_parent), exist_ok=True)
+    os.symlink(outside, icon_parent)
+    r, data = s.run("optimize", "clear-icon-cache", "--json", "--apply")
+    check(r.returncode == 0 and data is not None, "symlink-target apply exits 0")
+    if data:
+        t = target_by_suffix(data, "com.apple.iconservices.store")
+        check(t is not None and t["action"] == "skipped" and t["safe"] is False, "symlink target skipped")
+        check(t is not None and "symlink" in t["reason"], "symlink reason reported")
+        check(data["summary"]["freed_bytes"] == 0, "symlink target freed 0")
+    check(os.path.lexists(icon_parent) and os.path.islink(icon_parent), "symlink target left in place")
+    check(os.path.exists(sentinel) and open(sentinel, "rb").read() == b"do-not-touch",
+          "symlink destination untouched")
+
+    # Symlink inside a target: tree is removed, contained symlink unlinked
+    # without traversing to its destination.
+    fixture2, home2, config2 = make_fixture()
+    s2 = Scour(binary, fixture2, home2, config2)
+    ql = cache_path(home2, "com.apple.QuickLook.thumbnailcache", "thumb.png")
+    write_bytes(ql, b"x" * 1024)
+    keep = os.path.join(home2, "Documents", "keep.txt")
+    write_bytes(keep, b"keep-me")
+    link = os.path.join(home2, "Library", "Caches", "com.apple.QuickLook.thumbnailcache", "escape")
+    os.symlink(keep, link)
+    r, data = s2.run("optimize", "reset-quicklook-cache", "--json", "--apply")
+    check(r.returncode == 0 and data is not None, "contained-symlink apply exits 0")
+    if data:
+        t = target_by_suffix(data, "com.apple.QuickLook.thumbnailcache")
+        check(t is not None and t["action"] == "removed" and t["deleted"] is True,
+              "target with internal symlink removed")
+    check(not os.path.lexists(os.path.dirname(ql)), "target tree gone")
+    check(os.path.exists(keep) and open(keep, "rb").read() == b"keep-me",
+          "symlink destination outside target untouched")
+
+    # Symlinked ancestor (Library/Caches): both targets skipped, no traversal.
+    fixture3, home3, config3 = make_fixture()
+    s3 = Scour(binary, fixture3, home3, config3)
+    real_caches = os.path.join(home3, "outside", "realcaches")
+    font_out = os.path.join(real_caches, "com.apple.FontRegistry", "font.cache")
+    write_bytes(font_out, b"keep-ancestor-target")
+    os.makedirs(os.path.join(home3, "Library"), exist_ok=True)
+    os.symlink(real_caches, os.path.join(home3, "Library", "Caches"))
+    r, data = s3.run("optimize", "clear-font-caches", "--json", "--apply")
+    check(r.returncode == 0 and data is not None, "symlink-ancestor apply exits 0")
+    if data:
+        check(len(data.get("targets", [])) == 2, "both font targets reported")
+        for t in data.get("targets", []):
+            check(t["action"] == "skipped" and t["safe"] is False, f"ancestor-symlink target skipped: {t['path']}")
+            check("symlink" in t["reason"], "ancestor symlink reason reported")
+    check(os.path.exists(font_out), "cache behind symlinked ancestor untouched")
+
+
+def phase_running_conflict(binary):
+    print("== running-owner conflict ==")
+    fixture, home, config = make_fixture()
+    s = Scour(binary, fixture, home, config)
+    font, ats, ql, icon = seed_all_caches(home)
+    holder = subprocess.Popen(
+        [sys.executable, "-c",
+         "import sys, time\n"
+         "f = open(sys.argv[1], 'rb')\n"
+         "sys.stdout.write('ready\\n'); sys.stdout.flush()\n"
+         "time.sleep(30)\n", font],
+        stdout=subprocess.PIPE, text=True)
+    try:
+        line = holder.stdout.readline()
+        check(line.strip() == "ready", "holder process opened fixture file")
+        time.sleep(0.3)
+        r, data = s.run("optimize", "clear-font-caches", "--json", "--apply")
+        check(r.returncode == 0 and data is not None, "conflict apply exits 0")
+        if data:
+            ft = target_by_suffix(data, "com.apple.FontRegistry")
+            at = target_by_suffix(data, "com.apple.ATS")
+            check(ft is not None and ft["action"] == "skipped" and ft["safe"] is False,
+                  "in-use target skipped")
+            check(ft is not None and ("in use" in ft["reason"] or "running process" in ft["reason"]),
+                  "in-use reason reported", ft["reason"] if ft else "")
+            check(at is not None and at["action"] == "removed" and at["deleted"] is True,
+                  "non-conflicting sibling target removed")
+        check(os.path.exists(font), "open fixture file untouched")
+    finally:
+        holder.kill()
+        holder.wait(timeout=10)
+
+
+def phase_absent_and_default_config(binary):
+    print("== absent targets / default config ==")
+    fixture, home, config = make_fixture()
+    s = Scour(binary, fixture, home, config)
+    r, data = s.run("optimize", "clear-icon-cache", "--json")
+    check(r.returncode == 0 and data is not None, "absent target dry-run exits 0")
+    schema_checks(data, "clear-icon-cache", "dry-run")
+    if data:
+        t = target_by_suffix(data, "com.apple.iconservices.store")
+        check(t is not None and t["action"] == "absent" and t["safe"] is True and t["deleted"] is False,
+              "absent target reported absent")
+        check(data["summary"]["total_bytes"] == 0 and data["summary"]["freed_bytes"] == 0,
+              "absent target totals zero")
+    # No --config: defaults load from fixture HOME (no real ~/.config read).
+    r, data = s.run("optimize", "clear-icon-cache", "--json", config=False)
+    check(r.returncode == 0 and data is not None, "default config under fixture HOME works")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--binary", default=os.environ.get("SCOUR_BIN"))
+    ap.add_argument("--keep-fixtures", action="store_true")
+    args = ap.parse_args()
+    binary = args.binary or os.path.join(
+        REPO, "implementations/swift-cpp/.build/release/scour")
+    binary = os.path.abspath(binary)
+    if not os.path.isfile(binary) or not os.access(binary, os.X_OK):
+        print(f"FATAL: scour binary not found/executable: {binary}\n"
+              "build it first: (cd implementations/swift-cpp && swift build -c release)",
+              file=sys.stderr)
+        return 2
+    print(f"binary: {binary}")
+    try:
+        fixture, home, config = make_fixture()
+        phase_cli(Scour(binary, fixture, home, config), home)
+        phase_report_only(binary)
+        phase_dry_run(binary)
+        phase_apply(binary)
+        phase_protected(binary)
+        phase_symlinks(binary)
+        phase_running_conflict(binary)
+        phase_absent_and_default_config(binary)
+    finally:
+        if args.keep_fixtures:
+            print(f"fixtures kept: {FIXTURES}")
+        else:
+            for f in FIXTURES:
+                shutil.rmtree(f, ignore_errors=True)
+    print(f"\n{PASSES[0]} passed, {len(FAILURES)} failed")
+    if FAILURES:
+        print("OPTIMIZE CONTRACT TESTS FAILED:", file=sys.stderr)
+        for f in FAILURES:
+            print(f"  - {f}", file=sys.stderr)
+        return 1
+    print("OPTIMIZE CONTRACT TESTS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
