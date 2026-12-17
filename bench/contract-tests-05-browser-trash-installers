@@ -135,7 +135,8 @@ class Fixture:
         return self
 
     def run(self, binary, *args, running="", env_extra=None):
-        env = {**os.environ, "HOME": self.home, "SCOUR_FAKE_RUNNING_BROWSERS": running}
+        env = {**os.environ, "HOME": self.home, "SCOUR_FAKE_RUNNING_BROWSERS": running,
+               "SCOUR_FAKE_TMUTIL_OUTPUT": "", "SCOUR_TMUTIL": "/usr/bin/true"}
         if env_extra:
             env.update(env_extra)
         cmd = [binary, *args]
@@ -159,6 +160,8 @@ KNOWN_CATEGORIES = {
     "derived-data", "xcresult", "swift-build", "rust-target", "node-modules",
     "next-build", "git-worktree", "scratch-clone", "homebrew-cache",
     "cargo-cache", "npm-cache", "pnpm-store", "python-cache", "simulator",
+    "ios-backup", "time-machine-snapshot", "xctest-device", "device-support",
+    "gradle-cache", "maven-cache", "bun-cache", "library-caches", "library-logs",
     "browser-cache", "trash", "installer",
 }
 
