@@ -163,6 +163,13 @@ enum JSONOut {
             if let containedBy = item.containedBy { s += ", \"contained_by\": \(escape(containedBy))" }
             if item.pruneOnly { s += ", \"prune_only\": true" }
             if item.reportOnly { s += ", \"report_only\": true" }
+            if let ev = item.simulatorEvidence {
+                let stateStr = ev.state.map { escape($0) } ?? "null"
+                let lastUsedStr = ev.lastUsedAt.map { escape($0) } ?? "null"
+                let runtimeStr = ev.runtime.map { escape($0) } ?? "null"
+                let nameStr = ev.name.map { escape($0) } ?? "null"
+                s += ", \"simulator\": { \"udid\": \(escape(ev.udid)), \"state\": \(stateStr), \"state_known\": \(ev.stateKnown), \"last_used_at\": \(lastUsedStr), \"runtime\": \(runtimeStr), \"name\": \(nameStr) }"
+            }
             if let selected = item.selected { s += ", \"selected\": \(selected)" }
             if let deleted = item.deleted { s += ", \"deleted\": \(deleted)" }
             // iOS backup metadata (fail-soft, never guessed)

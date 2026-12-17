@@ -55,6 +55,7 @@ scour/
 - Protected paths from `~/.config/scour/config.toml` are never touched (and `doctor` warns loudly when none are configured).
 - Nothing with uncommitted or unpushed git work is ever deleted; unknown-age items (untrustworthy newest mtime) fail closed, and just-built DerivedData/`.build`/`target` output is not safe by default.
 - The pnpm store is **prune-only** (`pnpm store prune`), never wholesale-deleted.
+- v1.1 categories (simulator/XCTest devices, DeviceSupport, Gradle/Maven/Bun caches, per-app Library caches/logs) are **double opt-in** (`--category` + `--include-global-caches`) and never run by default; simulator devices must be known-`Shutdown` and past the recency threshold (unknown state fails closed, deletion via `simctl`), the newest DeviceSupport version is never deleted, and caches of running apps are refused.
 - Symlinks are never followed when deleting, and mount points / APFS firmlinks are never crossed blindly.
 
 ## Menu bar app (v1.2)

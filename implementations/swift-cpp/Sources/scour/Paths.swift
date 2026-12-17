@@ -50,6 +50,12 @@ enum ScourPaths {
         return "/" + parts.joined(separator: "/")
     }
 
+    static func basename(of path: String) -> String {
+        let n = normalize(path)
+        if n == "/" { return "/" }
+        return String(n.split(separator: "/").last ?? "")
+    }
+
     static func parent(of path: String) -> String {
         let n = normalize(path)
         if n == "/" { return "/" }
