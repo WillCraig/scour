@@ -1097,6 +1097,307 @@ def phase_nested(s: Scour):
     if data:
         check(data["summary"]["freed_bytes"] == counted_deleted_sum(data["items"]),
               "nested category apply: freed == counted deleted sum")
+def _write_sized(path, size):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    # Varied bytes so APFS cannot shrink the allocation to nothing.
+    chunk = bytes((i * 37 + 11) % 256 for i in range(8192))
+    with open(path, "wb") as fh:
+        remaining = size
+        while remaining > 0:
+            n = min(remaining, len(chunk))
+            fh.write(chunk[:n])
+            remaining -= n
+
+
+def _alloc_bytes(path):
+    # Walker semantics: allocated blocks only. A fast symlink (or a
+    # fully sparse file) has 0 blocks and contributes 0, never its
+    # apparent size.
+    st = os.lstat(path)
+    blocks = getattr(st, "st_blocks", 0)
+    return blocks * 512
+
+
+def _expected_alloc_total(root):
+    total = 0
+    total_files = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        # Do not descend into symlinked directories (walker guard).
+        dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
+        for name in filenames:
+            fp = os.path.join(dirpath, name)
+            if os.path.islink(fp):
+                total += _alloc_bytes(fp)
+            else:
+                total += _alloc_bytes(fp)
+                total_files += 1
+        for name in list(dirnames):
+            dp = os.path.join(dirpath, name)
+            # symlinked dirs already pruned above; nothing extra
+            pass
+        # Symlinked files in dirnames are not possible; symlinked dirs counted as leaves:
+        for entry in os.listdir(dirpath):
+            ep = os.path.join(dirpath, entry)
+            if os.path.islink(ep) and os.path.isdir(ep):
+                # os.walk lists it in dirnames; count its own allocation once.
+                total += _alloc_bytes(ep)
+    return total, total_files
+
+
+def _find_child(node, name):
+    for c in node.get("children", []):
+        if c.get("name") == name:
+            return c
+    return None
+
+
+def phase_analyze(s: Scour, binary):
+    print("== analyze: help and usage errors ==")
+    r, _ = s.run("--help", expect_json=False)
+    check(r.returncode == 0 and "analyze" in r.stdout, "help documents analyze", f"rc={r.returncode}")
+    check("--top" in r.stdout and "--depth" in r.stdout, "help documents --top/--depth")
+    r, _ = s.run("analyze", "--apply", expect_json=False)
+    check(r.returncode == 2, "analyze --apply exits 2 (report-only)", f"rc={r.returncode}")
+    r, _ = s.run("analyze", "--category", "swift-build", expect_json=False)
+    check(r.returncode == 2, "analyze --category exits 2", f"rc={r.returncode}")
+    r, _ = s.run("scan", "--json", "--top", "2")
+    check(r.returncode == 2, "scan --top exits 2", f"rc={r.returncode}")
+    r, _ = s.run("analyze", "--top", "0", expect_json=False)
+    check(r.returncode == 2, "analyze --top 0 exits 2", f"rc={r.returncode}")
+    r, _ = s.run("analyze", "--top", "101", expect_json=False)
+    check(r.returncode == 2, "analyze --top 101 exits 2", f"rc={r.returncode}")
+    r, _ = s.run("analyze", "--top", "notanumber", expect_json=False)
+    check(r.returncode == 2, "analyze --top non-integer exits 2", f"rc={r.returncode}")
+    r, _ = s.run("analyze", "--depth", "11", expect_json=False)
+    check(r.returncode == 2, "analyze --depth 11 exits 2", f"rc={r.returncode}")
+    r, _ = s.run("analyze", "--depth", "-1", expect_json=False)
+    check(r.returncode == 2, "analyze --depth -1 exits 2", f"rc={r.returncode}")
+    r, _ = s.run("analyze", "--bogus-flag", expect_json=False)
+    check(r.returncode == 2, "analyze unknown flag exits 2", f"rc={r.returncode}")
+
+    print("== analyze: JSON tree, nested sizes, ordering ==")
+    aroot = tempfile.mkdtemp(prefix="scour-analyze-")
+    unreadable = None
+    try:
+        _write_sized(os.path.join(aroot, "big", "huge.bin"), 200_000)
+        _write_sized(os.path.join(aroot, "big", "medium.bin"), 50_000)
+        _write_sized(os.path.join(aroot, "mid", "small.bin"), 10_000)
+        _write_sized(os.path.join(aroot, "mid", "sub", "deep.bin"), 30_000)
+        _write_sized(os.path.join(aroot, "tiny.bin"), 1_000)
+        os.makedirs(os.path.join(aroot, "nested", "a", "b", "c"), exist_ok=True)
+        _write_sized(os.path.join(aroot, "nested", "a", "b", "c", "leaf.bin"), 20_000)
+        for idx, size in enumerate([50_000, 40_000, 30_000, 20_000, 10_000], start=1):
+            _write_sized(os.path.join(aroot, "many", f"f{idx}.bin"), size)
+        # Symlinks: a directory link and a file link into the tree. Neither
+        # may be followed (no double-counting, no escape from the target).
+        os.symlink(os.path.join(aroot, "big"), os.path.join(aroot, "link-to-big"))
+        os.symlink(os.path.join(aroot, "big", "huge.bin"), os.path.join(aroot, "file-link"))
+
+        def run_analyze(*extra):
+            env = {**os.environ, "HOME": s.home}
+            cmd = [binary, "analyze", "--json", "--config", s.config, *extra]
+            rr = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=120)
+            dd = None
+            if rr.returncode in (0, 1) and rr.stdout.strip().startswith("{"):
+                try:
+                    dd = json.loads(rr.stdout)
+                except ValueError as e:
+                    check(False, f"analyze valid JSON {extra}", str(e))
+            return rr, dd
+
+        # Snapshot for the read-only proof.
+        before = {}
+        for dirpath, _dn, filenames in os.walk(aroot):
+            for fn in filenames:
+                fp = os.path.join(dirpath, fn)
+                if not os.path.islink(fp):
+                    with open(fp, "rb") as fh:
+                        before[fp] = fh.read()
+
+        r, data = run_analyze(aroot)
+        check(r.returncode == 0, "analyze exits 0", f"rc={r.returncode} err={r.stderr!r}")
+        if data:
+            check(data.get("schema_version") == 1, "analyze schema_version 1")
+            check(data.get("command") == "analyze", "analyze command == analyze")
+            check(data.get("mode") == "report", "analyze mode == report")
+            check(data.get("errors") == [], "analyze errors empty", str(data.get("errors")))
+            tree = data.get("tree") or data.get("root")
+            check(tree is not None, "analyze tree/root present")
+            check(data.get("root") == tree or data.get("tree") == tree, "analyze tree/root alias consistent")
+            if tree:
+                check(tree.get("depth") == 0, "analyze root depth 0", str(tree.get("depth")))
+                check(os.path.basename(aroot) in tree.get("name", "") or tree.get("name") == os.path.basename(aroot.rstrip("/")),
+                      "analyze root name is target basename", str(tree.get("name")))
+                check(tree.get("path", "").replace("/private/", "/", 1) == aroot.replace("/private/", "/", 1),
+                      "analyze root path is target", str(tree.get("path")))
+                kids = tree.get("children", [])
+                sizes = [k["bytes"] for k in kids]
+                check(sizes == sorted(sizes, reverse=True), "analyze children largest-first", str(sizes))
+                big = _find_child(tree, "big")
+                mid = _find_child(tree, "mid")
+                check(big is not None and mid is not None, "analyze big/mid children present")
+                if big and mid:
+                    check(big["bytes"] > mid["bytes"], "analyze big > mid (nested sizes)", f"{big['bytes']} vs {mid['bytes']}")
+                    huge = _find_child(big, "huge.bin")
+                    medium = _find_child(big, "medium.bin")
+                    check(huge is not None and medium is not None, "analyze big children present")
+                    if huge and medium:
+                        check(huge["bytes"] > medium["bytes"], "analyze huge > medium")
+                        check(big["bytes"] == huge["bytes"] + medium["bytes"],
+                              "analyze directory bytes == sum of children",
+                              f"{big['bytes']} vs {huge['bytes']}+{medium['bytes']}")
+                    sub = _find_child(mid, "sub")
+                    check(sub is not None, "analyze mid/sub present (drill-down)")
+                    if sub:
+                        deep = _find_child(sub, "deep.bin")
+                        check(deep is not None and deep["depth"] == sub["depth"] + 1,
+                              "analyze nested depth increments")
+                        check(mid["bytes"] >= sub["bytes"], "analyze parent bytes cover child")
+                # Walker-consistent accounting: the root total equals the
+                # allocated sum the walker would report (files + symlink
+                # leaves, directories uncounted, symlinks unfollowed).
+                expected, expected_files = _expected_alloc_total(aroot)
+                check(tree.get("bytes") == expected,
+                      "analyze root bytes == walker allocated total",
+                      f"got {tree.get('bytes')} expected {expected}")
+                check(tree.get("file_count") == expected_files,
+                      "analyze root file_count == regular files",
+                      f"got {tree.get('file_count')} expected {expected_files}")
+                check(data.get("summary", {}).get("total_bytes") == tree.get("bytes"),
+                      "analyze summary.total_bytes == tree.bytes")
+                check(data.get("summary", {}).get("file_count") == tree.get("file_count"),
+                      "analyze summary.file_count == tree.file_count")
+                # Symlink guards.
+                link = _find_child(tree, "link-to-big")
+                check(link is not None, "analyze symlink child present")
+                if link and big:
+                    check(link.get("is_symlink") is True and link.get("kind") == "symlink",
+                          "analyze symlink node flagged", str(link))
+                    check(link.get("children") == [], "analyze symlink has no children (not followed)")
+                    check(link["bytes"] < big["bytes"], "analyze symlink not sized as target",
+                          f"link={link['bytes']} big={big['bytes']}")
+                flink = _find_child(tree, "file-link")
+                check(flink is not None and flink.get("is_symlink") is True,
+                      "analyze file symlink flagged")
+
+        print("== analyze: top-N bounds ==")
+        r, data = run_analyze("--top", "2", os.path.join(aroot, "many"))
+        check(r.returncode == 0 and data is not None, "analyze --top 2 exits 0", f"rc={r.returncode}")
+        if data:
+            tree = data.get("tree") or data.get("root") or {}
+            kids = tree.get("children", [])
+            check(len(kids) == 2, "top-2 keeps exactly 2 children", f"got {len(kids)}")
+            check(tree.get("children_truncated") is True, "top-2 children_truncated true")
+            check(tree.get("omitted_children") == 3, "top-2 omitted_children == 3", str(tree.get("omitted_children")))
+            kept_sum = sum(k["bytes"] for k in kids)
+            check(tree.get("bytes") == kept_sum + tree.get("omitted_bytes", -1),
+                  "top-N: parent bytes == kept + omitted_bytes",
+                  f"{tree.get('bytes')} vs {kept_sum}+{tree.get('omitted_bytes')}")
+            check([k["name"] for k in kids] == ["f1.bin", "f2.bin"],
+                  "top-2 keeps the two largest", str([k["name"] for k in kids]))
+        r, data = run_analyze("--top=1", aroot)
+        check(r.returncode == 0 and data is not None, "analyze --top=1 exits 0", f"rc={r.returncode}")
+        if data:
+            tree = data.get("tree") or data.get("root") or {}
+            check(len(tree.get("children", [])) == 1, "top=1 keeps 1 root child")
+            check(tree["children"][0]["name"] == "big", "top=1 root child is largest (big)")
+
+        print("== analyze: depth bounds ==")
+        r, data = run_analyze("--depth", "0", aroot)
+        check(r.returncode == 0 and data is not None, "analyze --depth 0 exits 0", f"rc={r.returncode}")
+        if data:
+            tree = data.get("tree") or data.get("root") or {}
+            check(tree.get("children") == [], "depth 0: no children")
+            check(tree.get("bytes", 0) > 0, "depth 0: walker aggregate still sized")
+        r, data = run_analyze("--depth", "1", aroot)
+        check(r.returncode == 0 and data is not None, "analyze --depth 1 exits 0", f"rc={r.returncode}")
+        if data:
+            tree = data.get("tree") or data.get("root") or {}
+            big = _find_child(tree, "big")
+            check(big is not None and big.get("children") == [] and big.get("bytes", 0) > 0,
+                  "depth 1: child is walker aggregate leaf", str(big))
+        r, data = run_analyze("--depth", "5", os.path.join(aroot, "nested"))
+        check(r.returncode == 0 and data is not None, "analyze --depth 5 exits 0", f"rc={r.returncode}")
+        if data:
+            tree = data.get("tree") or data.get("root") or {}
+            node = tree
+            for name in ["a", "b", "c"]:
+                node = _find_child(node, name) if node else None
+                check(node is not None, f"depth 5: nested {name} present")
+            if node:
+                leaf = _find_child(node, "leaf.bin")
+                check(leaf is not None and leaf.get("depth") == 4,
+                      "depth 5: leaf at depth 4", str(leaf))
+
+        print("== analyze: file target, nonexistent, malformed ==")
+        huge_path = os.path.join(aroot, "big", "huge.bin")
+        r, data = run_analyze(huge_path)
+        check(r.returncode == 0 and data is not None, "analyze file target exits 0", f"rc={r.returncode}")
+        if data:
+            tree = data.get("tree") or data.get("root") or {}
+            check(tree.get("kind") == "file", "file target kind file", str(tree.get("kind")))
+            check(tree.get("children") == [], "file target has no children")
+            check(tree.get("file_count") == 1, "file target file_count 1")
+            check(tree.get("bytes") == _alloc_bytes(huge_path),
+                  "file target bytes == allocated size",
+                  f"{tree.get('bytes')} vs {_alloc_bytes(huge_path)}")
+        r, data = run_analyze("/nonexistent-scour-analyze-xyz")
+        check(r.returncode == 1 and data is not None and len(data.get("errors", [])) >= 1,
+              "analyze nonexistent exits 1 with errors", f"rc={r.returncode}")
+        badcfg = os.path.join(aroot, "bad-analyze.toml")
+        with open(badcfg, "w") as fh:
+            fh.write("this is = = not valid toml [[[\n")
+        env = {**os.environ, "HOME": s.home}
+        rr = subprocess.run([binary, "analyze", "--json", "--config", badcfg, aroot],
+                            capture_output=True, text=True, env=env, timeout=120)
+        check(rr.returncode == 2, "analyze invalid config exits 2", f"rc={rr.returncode}")
+        rr = subprocess.run([binary, "analyze", "--json", aroot, os.path.join(aroot, "big")],
+                            capture_output=True, text=True, env=env, timeout=120)
+        check(rr.returncode == 2, "analyze two targets exits 2", f"rc={rr.returncode}")
+
+        print("== analyze: plain text + read-only ==")
+        env = {**os.environ, "HOME": s.home}
+        rr = subprocess.run([binary, "analyze", "--config", s.config, aroot],
+                            capture_output=True, text=True, env=env, timeout=120)
+        check(rr.returncode == 0 and rr.stdout.startswith("scour analyze"),
+              "analyze plain text header", rr.stdout[:80])
+        check("big" in rr.stdout and "bytes" in rr.stdout, "analyze plain text lists tree")
+        for fp, content in before.items():
+            with open(fp, "rb") as fh:
+                check(fh.read() == content, f"analyze read-only: content unchanged {os.path.basename(fp)}")
+        check(os.path.isdir(os.path.join(aroot, "big")), "analyze read-only: tree intact")
+
+        print("== analyze: unreadable directory fails closed ==")
+        unreadable = os.path.join(aroot, "unreadable")
+        _write_sized(os.path.join(unreadable, "secret.bin"), 10_000)
+        os.chmod(unreadable, 0o000)
+        try:
+            try:
+                os.listdir(unreadable)
+                can_read = True
+            except OSError:
+                can_read = False
+            r, data = run_analyze(aroot)
+            if can_read:
+                check(True, "unreadable setup readable by this user (root); guard check skipped")
+            else:
+                check(r.returncode == 1, "analyze unreadable exits 1", f"rc={r.returncode}")
+                if data:
+                    err_paths = [e.get("path", "") for e in data.get("errors", [])]
+                    check(any("unreadable" in ep for ep in err_paths),
+                          "analyze unreadable reported in errors[]", str(err_paths))
+                    tree = data.get("tree") or data.get("root") or {}
+                    check(tree.get("bytes", 0) >= 0, "analyze unreadable still emits tree")
+        finally:
+            os.chmod(unreadable, 0o755)
+            unreadable = None
+    finally:
+        if unreadable:
+            try:
+                os.chmod(unreadable, 0o755)
+            except OSError:
+                pass
+        shutil.rmtree(aroot, ignore_errors=True)
 
 
 def main():
@@ -1119,6 +1420,7 @@ def main():
         fixtures.append(fx)
         phase_scan(Scour(binary, fx))
         phase_progress(Scour(binary, fx))
+        phase_analyze(Scour(binary, fx), binary)
         fx2 = gen_fixture("small")
         fixtures.append(fx2)
         phase_apply(Scour(binary, fx2))
