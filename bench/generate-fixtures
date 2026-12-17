@@ -13,7 +13,10 @@ Builds a fake workspace under <output>:
                         Also: fresh (age-0) and age-1d build outputs, an
                         epoch-mtime .xcresult (unknown age), and nested
                         candidates (scratch clone / worktree containing a
-                        .build) for dedupe. Global caches under the fake
+                        .build) for dedupe — including a too-recent clone
+                        whose .build passes its own gate (safe-in-unsafe)
+                        and an old clone blocked by a contained
+                        unknown-age bundle (unsafe-in-safe). Global caches under the fake
                         home serve as out-of-root decoys for scope tests.
   <output>/remotes/     bare repos used as remotes for "pushed" fixtures.
   <output>/config.toml  scour config pointing at the fake home (~/... paths).
@@ -331,17 +334,39 @@ def main():
                       ".gitignore": "work/\n.build/\n"})
     gen(os.path.join(sc_old, "work"), counts["misc"])
     gen(os.path.join(sc_old, ".build"), counts["misc"] * 2)
+    # One real (non-sparse) file so the nested .build has definitely
+    # non-zero allocated bytes: contract tests assert freed_bytes credits
+    # it exactly once when it is deleted on its own (#14).
+    write(os.path.join(sc_old, ".build", "real-bytes.bin"), "x" * 262144)
     set_mtime_tree(sc_old, OLD)
+    # Would-be-safe old clone whose contained zero-mtime .xcresult is
+    # unsafe on its own (unknown age): the containment family rule (#14)
+    # must block the whole family — clone, its .build, and the bundle.
+    sc_family = os.path.join(scratch_base, "scratch-family-blocked")
+    make_pushed_repo(sc_family, os.path.join(remotes, "scratch-family-blocked.git"),
+                     {"src.txt": "family blocked\n", "Package.swift": "// family blocked\n",
+                      ".gitignore": "work/\n.build/\n*.xcresult/\n"})
+    gen(os.path.join(sc_family, "work"), counts["misc"])
+    gen(os.path.join(sc_family, ".build"), counts["misc"] * 2)
+    gen(os.path.join(sc_family, "InnerZero.xcresult"), counts["misc"])
+    set_mtime_tree(sc_family, OLD)
+    set_mtime_tree(os.path.join(sc_family, "InnerZero.xcresult"), 0)
     # dirty + old -> unsafe
     sc_dirty = os.path.join(scratch_base, "scratch-dirty-old")
     make_pushed_repo(sc_dirty, os.path.join(remotes, "scratch-dirty-old.git"), {"src.txt": "dirty\n", ".gitignore": "work/\n"})
     gen(os.path.join(sc_dirty, "work"), counts["misc"])
     write(os.path.join(sc_dirty, "src.txt"), "modified after commit\n")
-    # clean + recent -> unsafe (too recent)
+    # clean + recent -> unsafe (too recent). Carries a .build that passes
+    # its own 1d fresh-build gate at 2d old while the clone fails the 14d
+    # scratch gate: the safe-in-unsafe live repro (#14). The family rule
+    # must report the .build unsafe too.
     sc_recent = os.path.join(scratch_base, "scratch-clean-recent")
-    make_pushed_repo(sc_recent, os.path.join(remotes, "scratch-clean-recent.git"), {"src.txt": "recent\n", ".gitignore": "work/\n"})
+    make_pushed_repo(sc_recent, os.path.join(remotes, "scratch-clean-recent.git"),
+                     {"src.txt": "recent\n", "Package.swift": "// recent scratch with build\n",
+                      ".gitignore": "work/\n.build/\n"})
     gen(os.path.join(sc_recent, "work"), counts["misc"])
-    set_mtime_tree(sc_recent, RECENT)
+    gen(os.path.join(sc_recent, ".build"), counts["misc"] * 2)
+    set_mtime_tree(sc_recent, NOW - 2 * DAY)
     # unpushed + old -> unsafe
     sc_unpushed = os.path.join(scratch_base, "scratch-unpushed-old")
     make_pushed_repo(sc_unpushed, os.path.join(remotes, "scratch-unpushed-old.git"), {"src.txt": "v1\n", ".gitignore": "work/\n"})

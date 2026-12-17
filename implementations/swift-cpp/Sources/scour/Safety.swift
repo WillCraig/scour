@@ -15,8 +15,10 @@ struct Item {
     /// locations outside the named roots; requires the global opt-in).
     var scope: String = "root"
     /// Path of the ancestor candidate containing this item, when nested.
-    /// Contained items are excluded from all summary byte totals so a
-    /// clone and its `.build` are never double-counted.
+    /// Contained items are excluded from summary byte totals so a clone
+    /// and its `.build` are never double-counted, and the family shares
+    /// one effective verdict (`safe` here is post-family-rule; see
+    /// `applyContainmentSafety` in main.swift, #14).
     var containedBy: String? = nil
     /// True only for the pnpm store: reclaimable solely via
     /// `pnpm store prune`, never by wholesale deletion.

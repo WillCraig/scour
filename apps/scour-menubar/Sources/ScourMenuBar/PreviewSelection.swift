@@ -62,8 +62,11 @@ struct PreviewSelection {
 
     var selectedCount: Int { selectedItems.count }
 
-    /// Byte total the way the engine accounts freed bytes: non-contained
-    /// items only (a contained item's bytes are its ancestor's).
+    /// Byte total the way the engine accounts freed bytes: a contained
+    /// item counts only when its ancestor is not also selected (else
+    /// its bytes are already inside the ancestor's). Unsafe ancestors
+    /// make contained items unsafe in the engine result (#14), so they
+    /// arrive here locked and unselectable.
     var countedBytes: UInt64 {
         ScanSummary.countedBytes(of: selectedItems)
     }

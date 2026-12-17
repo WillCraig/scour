@@ -26,17 +26,30 @@ enum JSONOut {
         return fmt.string(from: Date())
     }
 
-    /// Summary totals over non-contained items only. Shared by the JSON
-    /// document and the `--progress` terminal event so they cannot drift.
+    /// Summary totals over non-contained items only, except `freed`:
+    /// a contained item deleted on its own (its ancestor survives) freed
+    /// real bytes and is credited exactly once, while one deleted
+    /// through its ancestor is already inside the ancestor's bytes (#14).
+    /// Shared by the JSON document and the `--progress` terminal event
+    /// so they cannot drift.
     static func summaryCounts(_ items: [Item]) -> (total: UInt64, reclaimable: UInt64, skipped: UInt64, freed: UInt64) {
         var total: UInt64 = 0
         var reclaimable: UInt64 = 0
         var skipped: UInt64 = 0
         var freed: UInt64 = 0
-        for item in items where item.containedBy == nil {
-            total += item.bytes
-            if item.safe { reclaimable += item.bytes } else { skipped += item.bytes }
-            if item.deleted == true { freed += item.bytes }
+        let deletedPaths = Set(items.filter { $0.deleted == true }.map(\.path))
+        for item in items {
+            if item.containedBy == nil {
+                total += item.bytes
+                if item.safe { reclaimable += item.bytes } else { skipped += item.bytes }
+            }
+            if item.deleted == true {
+                if let containedBy = item.containedBy {
+                    if !deletedPaths.contains(containedBy) { freed += item.bytes }
+                } else {
+                    freed += item.bytes
+                }
+            }
         }
         return (total, reclaimable, skipped, freed)
     }
