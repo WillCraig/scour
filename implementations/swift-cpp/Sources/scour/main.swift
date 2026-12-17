@@ -292,7 +292,7 @@ func ageThreshold(for category: Category, explicit: Int?, config: ScourConfig, f
     case .xcresult, .nodeModules, .nextBuild,
          .homebrewCache, .cargoCache, .npmCache, .pnpmStore, .pythonCache,
          .gradleCache, .mavenCache, .bunCache, .browserCache,
-         .iosBackup, .timeMachineSnapshot:
+         .iosBackup, .timeMachineSnapshot, .orphanLeftover:
         return 0
     }
 }
@@ -359,6 +359,11 @@ func collectItems(
         discovery.scanIOSBackups(home: home, enabled: enabledSet, roots: roots, includeGlobal: globalDiscovery)
         discovery.scanTMSnapshots(enabled: enabledSet, roots: roots, includeGlobal: globalDiscovery)
     }
+    // Orphan app leftovers (issue #6): enumerated user Library locations,
+    // global scope (requires --include-global-caches unless a root covers).
+    // Called after known-cache discovery so a path already claimed by a
+    // specific cache category keeps that category.
+    discovery.scanOrphanLeftovers(home: home, enabled: enabledSet, roots: roots, includeGlobal: globalDiscovery)
     discovery.scanScratch(dirs: config.scratchDirs, enabled: enabledSet, roots: roots, includeGlobal: globalDiscovery)
     discovery.scanWorktrees(git: git, enabled: enabledSet, roots: roots, includeGlobal: globalDiscovery)
     for e in discovery.errors {
@@ -541,6 +546,11 @@ func collectItems(
         }
         if cand.category == .installer {
             item.installerType = TrashInstallerRules.installerExtension(path: cand.path)
+        }
+        if cand.category == .orphanLeftover, let inf = OrphanLeftovers.inference(path: cand.path, home: home) {
+            item.ownerAppName = inf.appName
+            item.ownerBundleID = inf.bundleID
+            item.matchBasis = inf.kind == .bundleID ? "bundle-id" : "app-name"
         }
         items.append(item)
         // Contained candidates are walked but excluded from bytes_found
@@ -765,6 +775,12 @@ func humanScan(command: String, mode: String, items: [Item], errors: [ScourError
                 if item.snapshotDateKnown, let sd = item.snapshotDate { extra += " snapshot_date=\(sd)" }
                 else { extra += " snapshot_date=unknown" }
                 extra += item.snapshotSizeKnown ? " size_known" : " size=unknown"
+            }
+            if item.category == .orphanLeftover {
+                let owner = item.ownerAppName ?? "unknown"
+                let bid = item.ownerBundleID ?? "none"
+                let basis = item.matchBasis ?? "unknown"
+                suffix += " (owner=\(owner), bundle_id=\(bid), match_basis=\(basis))"
             }
             print("\(mark) \(item.category.rawValue)\t\(item.bytes) bytes\t\(item.fileCount) files\t\(ageText)\t\(item.path)\t— \(item.reason)\(extra)\(suffix)")
         }

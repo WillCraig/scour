@@ -35,6 +35,11 @@ struct Item {
     /// Optional installer metadata (issue #5): lowercase extension
     /// ("dmg", "pkg", "iso").
     var installerType: String? = nil
+    /// Optional orphan-leftover metadata (issue #6): inferred owning app
+    /// name/bundle id and the match basis, so every candidate is auditable.
+    var ownerAppName: String? = nil
+    var ownerBundleID: String? = nil
+    var matchBasis: String? = nil
     var deleted: Bool? = nil
     var isSymlink: Bool = false
     /// Selection-mode verdict (SPEC "Selection"): nil when no selection
@@ -82,6 +87,10 @@ final class SafetyEvaluator: @unchecked Sendable {
     let deviceSupportNewestVersion: [Int]?
     let simulatorFloorDays: Int
     let xctestFloorDays: Int
+    /// Lazily built once per evaluator instance. Scan and deletion-time
+    /// re-check use separate evaluator instances, so apply re-reads the
+    /// installed-app inventory and running-app state fresh (invariant 7).
+    var orphanInventoryCache: OrphanInventory? = nil
 
     init(home: String, roots: [String], protectedPaths: [String], scratchDirs: [String], includeGlobal: Bool, git: String?,
          simOracle: SimctlOracle? = nil, runningApps: RunningAppsProvider? = nil,
@@ -262,6 +271,25 @@ final class SafetyEvaluator: @unchecked Sendable {
                 return (false, "not an installer file type (.dmg/.pkg/.iso)")
             }
         }
+        // Orphan app leftovers (issue #6): NOT an uninstaller. Only direct
+        // children of the five enumerated user Library locations whose
+        // owning bundle id is provably absent from /Applications and
+        // ~/Applications. Ambiguous/app-name-only/system/installed/running/
+        // incomplete-inventory cases fail closed. Re-evaluated fresh at
+        // deletion time because each apply uses a new SafetyEvaluator.
+        if category == .orphanLeftover {
+            let inv: OrphanInventory
+            if let cached = orphanInventoryCache {
+                inv = cached
+            } else {
+                inv = OrphanLeftovers.buildInventory(home: home)
+                orphanInventoryCache = inv
+            }
+            let verdict = OrphanLeftovers.evaluate(path: p, home: home, inventory: inv)
+            if !verdict.deletable {
+                return (false, verdict.reason)
+            }
+        }
         // Zero/unknown newest mtime => age unknown => unsafe. An unknown
         // age must never pass an age gate (the 20799-day fail-open bug).
         if ageDays < 0 {
@@ -280,6 +308,7 @@ final class SafetyEvaluator: @unchecked Sendable {
                 || category == .scratchClone
                 || category == .trash
                 || category == .installer
+                || (category == .orphanLeftover && OrphanLeftovers.isDirectChild(path: p, home: home))
             if !insideKnownGlobal {
                 return (false, "outside named roots and known global locations")
             }
@@ -333,7 +362,7 @@ final class SafetyEvaluator: @unchecked Sendable {
              .gitWorktree, .scratchClone, .homebrewCache, .cargoCache, .npmCache, .pnpmStore,
              .pythonCache, .gradleCache, .mavenCache, .bunCache, .libraryLogs,
              .iosBackup, .timeMachineSnapshot,
-             .browserCache, .trash, .installer:
+             .browserCache, .trash, .installer, .orphanLeftover:
             break
         }
         if ageDays < ageThreshold {

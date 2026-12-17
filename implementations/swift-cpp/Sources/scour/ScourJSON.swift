@@ -177,6 +177,11 @@ enum JSONOut {
             if item.category == .installer, let itype = item.installerType {
                 s += ", \"installer_type\": \(escape(itype))"
             }
+            if item.category == .orphanLeftover {
+                s += ", \"owner_app_name\": \(item.ownerAppName.map { escape($0) } ?? "null")"
+                s += ", \"owner_bundle_id\": \(item.ownerBundleID.map { escape($0) } ?? "null")"
+                s += ", \"match_basis\": \(item.matchBasis.map { escape($0) } ?? "null")"
+            }
             if let selected = item.selected { s += ", \"selected\": \(selected)" }
             if let deleted = item.deleted { s += ", \"deleted\": \(deleted)" }
             // iOS backup metadata (fail-soft, never guessed)

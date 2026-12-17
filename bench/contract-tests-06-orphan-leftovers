@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+"""
+Contract tests for issue #6 — orphan app leftovers (DESTRUCTIVE category),
+explicitly NOT an uninstaller. Fixtures/contract tests ONLY: every path is a
+temp fixture under $TMPDIR; no real-path --apply or deletion is ever run.
+
+Proves:
+- Only the five enumerated user Library locations are searched, direct
+  children only; global scope requires --include-global-caches.
+- Bundle-id-shaped leftovers of an app absent from both app dirs are reported
+  safe with owner_app_name / owner_bundle_id / match_basis metadata.
+- Installed app data (from /Applications or ~/Applications), related/helper
+  bundle ids, bare-name items, exact/token-related app names, com.apple.*,
+  unknown ownership all fail closed and are never deleted.
+- Running app conflicts refuse (even when the app is absent from app dirs).
+- Protected config paths, symlinks (candidate and inner symlink), unknown-age
+  items, incomplete/unreadable app inventory, and empty app-directory setup
+  all refuse and remain intact.
+- Dry-run default deletes nothing; --apply deletes only safe orphan leftovers;
+  selection path refusal exits 1 and deletes nothing; deletion-time re-check
+  sees apps installed after the scan.
+
+Usage: bench/contract-tests-06-orphan-leftovers [--binary PATH] [--keep-fixtures]
+"""
+import argparse
+import json
+import os
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(SCRIPT_DIR)
+NOW = time.time()
+DAY = 86400
+OLD = NOW - 40 * DAY
+
+FAILURES = []
+PASSES = [0]
+
+
+def check(cond, label, detail=""):
+    if cond:
+        PASSES[0] += 1
+        print(f"  ok: {label}")
+    else:
+        FAILURES.append(f"{label} {detail}".strip())
+        print(f"  FAIL: {label} {detail}")
+
+
+def write(path, content=b"data", mtime=OLD):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(content)
+    if mtime is not None:
+        os.utime(path, (mtime, mtime))
+    return path
+
+
+def touch_tree(path, mtime=OLD):
+    if os.path.islink(path):
+        return
+    if os.path.isdir(path):
+        for dp, dns, fns in os.walk(path):
+            for fn in fns:
+                p = os.path.join(dp, fn)
+                if not os.path.islink(p):
+                    os.utime(p, (mtime, mtime))
+            for dn in dns:
+                p = os.path.join(dp, dn)
+                if not os.path.islink(p):
+                    os.utime(p, (mtime, mtime))
+    os.utime(path, (mtime, mtime))
+
+
+def make_app(app_dir, name, bundle_id, display_name=None):
+    app = os.path.join(app_dir, name + ".app")
+    info = {
+        "CFBundleIdentifier": bundle_id,
+        "CFBundleName": display_name or name,
+        "CFBundleDisplayName": display_name or name,
+        "CFBundleExecutable": name,
+        "CFBundlePackageType": "APPL",
+    }
+    os.makedirs(os.path.join(app, "Contents"), exist_ok=True)
+    with open(os.path.join(app, "Contents", "Info.plist"), "wb") as fh:
+        plistlib.dump(info, fh)
+    return app
+
+
+class Fixture:
+    def __init__(self, binary):
+        self.binary = binary
+        self.dir = tempfile.mkdtemp(prefix="scour-06-fixture-")
+        self.home = os.path.join(self.dir, "home")
+        self.dev = os.path.join(self.home, "Developer")
+        self.app_dir = os.path.join(self.dir, "Applications")
+        self.home_app_dir = os.path.join(self.home, "Applications")
+        os.makedirs(self.dev)
+        os.makedirs(self.app_dir)
+        os.makedirs(self.home_app_dir)
+        self.config = os.path.join(self.dir, "config.toml")
+        with open(self.config, "w") as fh:
+            fh.write(
+                'roots = ["~/Developer"]\n'
+                'include_global_caches = false\n'
+                'protected = [\n'
+                '  "~/Library/Caches/com.acme.ProtectedApp",\n'
+                ']\n'
+            )
+
+    def p(self, rel):
+        return os.path.join(self.home, rel)
+
+    def run(self, *args, env_overrides=None, expect_json=True):
+        env = {
+            **os.environ,
+            "HOME": self.home,
+            "SCOUR_TEST_APP_DIRS": f"{self.app_dir}:{self.home_app_dir}",
+            "SCOUR_FAKE_RUNNING_APPS": "com.acme.RunningApp",
+            "SCOUR_FAKE_TMUTIL_OUTPUT": "",
+            "SCOUR_TMUTIL": "/usr/bin/true",
+        }
+        if env_overrides:
+            env.update(env_overrides)
+        cmd = [self.binary, *args]
+        if "--config" not in args and not any(a.startswith("--config=") for a in args):
+            cmd += ["--config", self.config]
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=120)
+        data = None
+        if expect_json and r.returncode in (0, 1) and r.stdout.strip().startswith("{"):
+            try:
+                data = json.loads(r.stdout)
+            except ValueError as e:
+                check(False, f"valid JSON for {' '.join(args)}", str(e))
+        return r, data
+
+    def rel(self, path):
+        if path.startswith("/private/tmp/"):
+            return path.replace("/private/", "/", 1)
+        return path
+
+    def by_suffix(self, items, suffix):
+        suffix = self.rel(suffix)
+        for it in items:
+            if self.rel(it["path"]).endswith(suffix):
+                return it
+        return None
+
+    def build_main(self):
+        # Installed apps: one in fake /Applications, one in fake ~/Applications.
+        make_app(self.app_dir, "LiveApp", "com.acme.LiveApp", "LiveApp")
+        make_app(self.app_dir, "Google Chrome", "com.google.Chrome", "Google Chrome")
+        make_app(self.home_app_dir, "HomeApp", "com.acme.HomeApp", "HomeApp")
+
+        self.victim = write(os.path.join(self.dir, "victim.txt"), b"victim-sentinel", OLD)
+
+        # Safe orphan leftovers: one direct child in each of the 5 locations
+        # plus one directory containing an inner symlink (never traversed).
+        self.safe_paths = []
+        for rel, content in [
+            ("Library/Application Support/com.acme.DeadApp", b"support-data" * 20),
+            ("Library/Caches/com.acme.DeadApp", b"cache-data" * 20),
+            ("Library/Preferences/com.acme.DeadApp.plist", b"prefs-plist" * 20),
+            ("Library/LaunchAgents/com.acme.DeadApp.plist", b"agent-plist" * 20),
+        ]:
+            if rel.endswith(".plist"):
+                item = write(self.p(rel), content, OLD)
+            else:
+                write(self.p(rel + "/data.bin"), content, OLD)
+                item = self.p(rel)
+                touch_tree(item, OLD)
+            self.safe_paths.append(item)
+        # Container: a directory named by bundle id with a Container.plist.
+        container = self.p("Library/Containers/com.acme.DeadApp")
+        write(os.path.join(container, "Container.plist"), b"container" * 20, OLD)
+        touch_tree(container, OLD)
+        self.safe_paths.append(container)
+        inner = self.p("Library/Caches/com.acme.WithInnerLink")
+        write(os.path.join(inner, "data.bin"), b"inner-data" * 20, OLD)
+        os.symlink(self.victim, os.path.join(inner, "link-to-victim"))
+        touch_tree(inner, OLD)
+        self.safe_paths.append(inner)
+
+        # Installed app data: all 5 locations + bare app name; protected.
+        self.installed_paths = []
+        self.installed_files = []
+        for rel in [
+            "Library/Application Support/com.acme.LiveApp",
+            "Library/Caches/com.acme.LiveApp",
+            "Library/Preferences/com.acme.LiveApp.plist",
+            "Library/Containers/com.acme.LiveApp",
+            "Library/LaunchAgents/com.acme.LiveApp.plist",
+            "Library/Caches/com.acme.HomeApp",
+            "Library/Application Support/LiveApp",
+        ]:
+            if rel.endswith(".plist"):
+                p = write(self.p(rel), b"installed-plist", OLD)
+                self.installed_paths.append(p)
+                self.installed_files.append(p)
+            else:
+                f = write(self.p(rel + "/data.bin"), b"installed-data" * 20, OLD)
+                item = self.p(rel)
+                touch_tree(item, OLD)
+                self.installed_paths.append(item)
+                self.installed_files.append(f)
+
+        # Ambiguous / system / unknown ownership / running / protected / link.
+        self.unsafe_paths = {}
+        rels = {
+            "related_helper": "Library/Caches/com.acme.LiveApp.helper",
+            "name_relation": "Library/Application Support/Google",
+            "unknown_bare": "Library/Application Support/UnknownVendorData",
+            "system": "Library/Caches/com.apple.SomeSystemThing",
+            "running": "Library/Caches/com.acme.RunningApp",
+            "protected": "Library/Caches/com.acme.ProtectedApp",
+        }
+        for key, rel in rels.items():
+            write(self.p(rel + "/data.bin"), (key + "-data").encode() * 20, OLD)
+            touch_tree(self.p(rel), OLD)
+            self.unsafe_paths[key] = self.p(rel)
+        self.link_path = self.p("Library/Caches/com.acme.LinkApp")
+        os.makedirs(os.path.dirname(self.link_path), exist_ok=True)
+        os.symlink(self.victim, self.link_path)
+        self.unsafe_paths["symlink"] = self.link_path
+        zero = self.p("Library/Caches/com.acme.ZeroMtime")
+        write(os.path.join(zero, "data.bin"), b"zero-mtime", 0)
+        touch_tree(zero, 0)
+        self.unsafe_paths["zero_mtime"] = zero
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--binary", default=os.environ.get("SCOUR_BIN"))
+    ap.add_argument("--keep-fixtures", action="store_true")
+    args = ap.parse_args()
+    binary = args.binary or os.path.join(REPO, "implementations/swift-cpp/.build/release/scour")
+    binary = os.path.abspath(binary)
+    if not os.path.isfile(binary) or not os.access(binary, os.X_OK):
+        print(f"FATAL: scour binary not found/executable: {binary}", file=sys.stderr)
+        return 2
+
+    fixtures = []
+    try:
+        fx = Fixture(binary)
+        fixtures.append(fx.dir)
+        fx.build_main()
+        s = fx
+
+        print("== dry-run scan identifies orphan leftovers conservatively ==")
+        r, data = s.run("scan", "--json", "--include-global-caches", "--category", "orphan-leftover")
+        check(r.returncode == 0, "scan exits 0", f"rc={r.returncode} stderr={r.stderr[:200]}")
+        check(data is not None, "scan JSON parsed")
+        if data:
+            check(data.get("schema_version") == 1, "schema_version == 1")
+            check(data.get("command") == "scan" and data.get("mode") == "report", "scan report mode")
+            items = data.get("items", [])
+            check(all(i["category"] == "orphan-leftover" for i in items),
+                  "all items are orphan-leftover", str([i["category"] for i in items]))
+            paths = [i["path"] for i in items]
+            check(paths == sorted(paths, key=lambda p: p.encode()), "items sorted by path")
+            for p in s.safe_paths:
+                it = s.by_suffix(items, p)
+                check(it is not None, f"safe candidate discovered: {os.path.relpath(p, s.home)}")
+                if it:
+                    check(it["safe"] is True, f"safe candidate is safe: {os.path.relpath(p, s.home)}", it.get("reason", ""))
+                    check(it["owner_app_name"] in ("DeadApp", "WithInnerLink"),
+                          "owner_app_name inferred", str(it.get("owner_app_name")))
+                    check(it["owner_bundle_id"] in ("com.acme.DeadApp", "com.acme.WithInnerLink"),
+                          "owner_bundle_id inferred", str(it.get("owner_bundle_id")))
+                    check(it["match_basis"] == "bundle-id", "match_basis is bundle-id", str(it.get("match_basis")))
+                    check(isinstance(it["bytes"], int) and it["bytes"] > 0, "bytes reported > 0", str(it.get("bytes")))
+            it = s.by_suffix(items, s.p("Library/Application Support/com.acme.DeadApp"))
+            if it:
+                check(it["owner_app_name"] == "DeadApp" and it["owner_bundle_id"] == "com.acme.DeadApp",
+                      "DeadApp metadata exact")
+            for p in s.installed_paths:
+                it = s.by_suffix(items, p)
+                check(it is not None and it["safe"] is False,
+                      f"installed app data is protected: {os.path.relpath(p, s.home)}",
+                      str(it and it.get("reason")))
+            checks = {
+                "related_helper": "related",
+                "name_relation": "ambiguous",
+                "unknown_bare": "ambiguous",
+                "system": "system",
+                "running": "running",
+                "protected": "protected",
+                "symlink": "symlink",
+                "zero_mtime": "age unknown",
+            }
+            for key, reason_word in checks.items():
+                it = s.by_suffix(items, s.unsafe_paths[key])
+                check(it is not None and it["safe"] is False,
+                      f"unsafe candidate refused: {key}", str(it and it.get("reason")))
+                if it:
+                    check(reason_word in it.get("reason", "").lower(),
+                          f"unsafe reason explains {key}", it.get("reason", ""))
+                check(os.path.lexists(s.unsafe_paths[key]), f"unsafe candidate still exists after scan: {key}")
+            # Bare-name match basis is app-name (never deletable).
+            it = s.by_suffix(items, s.unsafe_paths["unknown_bare"])
+            if it:
+                check(it.get("match_basis") == "app-name" and it.get("owner_bundle_id") is None,
+                      "bare-name match_basis app-name / null bundle id", str(it))
+            # Related helper id reports its inferred metadata.
+            it = s.by_suffix(items, s.unsafe_paths["related_helper"])
+            if it:
+                check(it.get("owner_bundle_id") == "com.acme.LiveApp.helper" and it.get("match_basis") == "bundle-id",
+                      "related helper metadata reported", str(it))
+            # Dry-run scan touched nothing.
+            for p in s.safe_paths:
+                check(os.path.lexists(p), f"dry-run scan did not delete {os.path.relpath(p, s.home)}")
+
+        print("== human output includes audit metadata ==")
+        r, _ = s.run("scan", "--include-global-caches", "--category", "orphan-leftover", expect_json=False)
+        check(r.returncode == 0, "human scan exits 0", f"rc={r.returncode}")
+        check("owner=DeadApp" in r.stdout, "human output owner=DeadApp")
+        check("bundle_id=com.acme.DeadApp" in r.stdout, "human output bundle_id")
+        check("match_basis=bundle-id" in r.stdout, "human output match_basis")
+        check("unsafe" in r.stdout and "safe  " in r.stdout, "human output marks safe/unsafe")
+        for p in s.safe_paths:
+            check(os.path.lexists(p), "human dry-run scan did not delete anything")
+
+        print("== global confinement: without --include-global-caches nothing is discovered ==")
+        r, data = s.run("scan", "--json", "--include-global-caches")
+        if data:
+            check(not any(i["category"] == "orphan-leftover" for i in data["items"]),
+                  "orphan-leftover is opt-in (absent from default global scan)",
+                  str([i["path"] for i in data["items"] if i["category"] == "orphan-leftover"][:2]))
+        r, data = s.run("scan", "--json", "--category", "orphan-leftover")
+        check(r.returncode == 0, "confined scan exits 0", f"rc={r.returncode}")
+        if data:
+            orphan_items = [i for i in data["items"] if i["category"] == "orphan-leftover"]
+            check(orphan_items == [], "confined scan lists no orphan-leftover items", str(orphan_items[:2]))
+        r, data = s.run("clean", "--json", "--apply", "--category", "orphan-leftover")
+        check(r.returncode == 0, "confined apply exits 0", f"rc={r.returncode}")
+        if data:
+            check(data["summary"]["freed_bytes"] == 0, "confined apply frees 0 bytes")
+        for p in s.safe_paths:
+            check(os.path.lexists(p), "confined apply did not delete fixture orphan")
+
+        print("== dry-run clean deletes nothing ==")
+        r, data = s.run("clean", "--json", "--include-global-caches", "--category", "orphan-leftover")
+        check(r.returncode == 0 and data is not None, "dry-run clean exits 0", f"rc={r.returncode}")
+        if data:
+            check(data["mode"] == "dry-run", "clean without --apply is dry-run")
+            check(data["summary"]["freed_bytes"] == 0, "dry-run freed_bytes == 0")
+            for p in s.safe_paths:
+                it = s.by_suffix(data["items"], p)
+                check(it is not None and it["safe"] is True and it.get("deleted") is None,
+                      "dry-run safe item not deleted", str(it))
+        for p in s.safe_paths + s.installed_files + list(s.unsafe_paths.values()):
+            check(os.path.lexists(p), f"dry-run clean left path intact: {os.path.relpath(p, s.home)}")
+
+        print("== selection path refusal: installed / nested / unknown ==")
+        live = s.p("Library/Caches/com.acme.LiveApp")
+        r, data = s.run("clean", "--json", "--apply", "--include-global-caches",
+                        "--category", "orphan-leftover", "--path", live)
+        check(r.returncode == 1, "path-selected installed app data refused exits 1", f"rc={r.returncode}")
+        check(os.path.lexists(live), "installed app data survives refused path apply")
+        if data:
+            check(data["errors"] and any(live in e["path"] for e in data["errors"]),
+                  "refused path reported in errors[]")
+            it = s.by_suffix(data["items"], live)
+            check(it is not None and it["selected"] is True and it["safe"] is False and it.get("deleted") is False,
+                  "refused path item selected/safe=false/deleted=false", str(it))
+        nested = s.p("Library/Application Support/com.acme.DeadApp/data.bin")
+        r, data = s.run("clean", "--json", "--apply", "--include-global-caches",
+                        "--path", nested)
+        check(r.returncode == 1, "nested non-candidate path refused exits 1", f"rc={r.returncode}")
+        check(os.path.lexists(nested), "nested path (and its parent) untouched")
+        for p in s.safe_paths:
+            check(os.path.lexists(p), "selection refusal deleted no other orphan")
+
+        print("== fixture-only --apply deletes only safe orphan leftovers ==")
+        r, data = s.run("clean", "--json", "--apply", "--include-global-caches",
+                        "--category", "orphan-leftover")
+        check(r.returncode == 0, "orphan category apply exits 0", f"rc={r.returncode} stderr={r.stderr[:200]}")
+        if data:
+            check(data["mode"] == "apply", "apply mode reported")
+            check(data["summary"]["freed_bytes"] > 0, "apply freed orphan bytes")
+            check(data["summary"]["reclaimable_bytes"] > 0, "reclaimable bytes reported")
+        for p in s.safe_paths:
+            check(not os.path.lexists(p), f"safe orphan deleted: {os.path.relpath(p, s.home)}")
+        for p in s.installed_files:
+            check(os.path.lexists(p), f"installed app data intact: {os.path.relpath(p, s.home)}")
+        for key, p in s.unsafe_paths.items():
+            check(os.path.lexists(p), f"unsafe candidate intact: {key}")
+        check(os.path.lexists(s.victim), "symlink target victim intact after apply")
+        with open(s.victim, "rb") as fh:
+            check(fh.read() == b"victim-sentinel", "symlink victim content unchanged")
+
+        print("== re-check at apply time: app installed after scan blocks deletion ==")
+        fx2 = Fixture(binary)
+        fixtures.append(fx2.dir)
+        recheck = fx2.p("Library/Caches/com.acme.RecheckApp")
+        write(os.path.join(recheck, "data.bin"), b"recheck-data" * 20, OLD)
+        touch_tree(recheck, OLD)
+        r, data = fx2.run("scan", "--json", "--include-global-caches", "--category", "orphan-leftover",
+                          env_overrides={"SCOUR_FAKE_RUNNING_APPS": ""})
+        if data:
+            it = fx2.by_suffix(data["items"], recheck)
+            check(it is not None and it["safe"] is True, "pre-install scan sees RecheckApp as safe orphan", str(it))
+        make_app(fx2.app_dir, "RecheckApp", "com.acme.RecheckApp", "RecheckApp")
+        r, data = fx2.run("clean", "--json", "--apply", "--include-global-caches",
+                          "--category", "orphan-leftover",
+                          env_overrides={"SCOUR_FAKE_RUNNING_APPS": ""})
+        check(r.returncode == 0, "post-install apply exits 0", f"rc={r.returncode}")
+        if data:
+            it = fx2.by_suffix(data["items"], recheck)
+            check(it is not None and it["safe"] is False, "fresh inventory re-check marks now-installed app unsafe", str(it))
+            check(data["summary"]["freed_bytes"] == 0, "now-installed app freed 0 bytes")
+        check(os.path.lexists(recheck), "now-installed app data survives apply")
+        r, data = fx2.run("clean", "--json", "--apply", "--include-global-caches",
+                          "--category", "orphan-leftover", "--path", recheck,
+                          env_overrides={"SCOUR_FAKE_RUNNING_APPS": ""})
+        check(r.returncode == 1, "path-selected now-installed data refused exits 1", f"rc={r.returncode}")
+        check(os.path.lexists(recheck), "path-selected now-installed data survives")
+
+        print("== incomplete/missing app inventory fails closed ==")
+        fx3 = Fixture(binary)
+        fixtures.append(fx3.dir)
+        orphan3 = fx3.p("Library/Caches/com.acme.DeadApp")
+        write(os.path.join(orphan3, "data.bin"), b"orphan-data" * 20, OLD)
+        touch_tree(orphan3, OLD)
+        bad_app = os.path.join(fx3.app_dir, "BadApp.app", "Contents")
+        os.makedirs(bad_app, exist_ok=True)
+        with open(os.path.join(bad_app, "Info.plist"), "wb") as fh:
+            fh.write(b"not a valid plist {{{")
+        r, data = fx3.run("scan", "--json", "--include-global-caches", "--category", "orphan-leftover")
+        check(r.returncode == 0, "incomplete-inventory scan exits 0", f"rc={r.returncode}")
+        if data:
+            it = fx3.by_suffix(data["items"], orphan3)
+            check(it is not None and it["safe"] is False, "incomplete inventory fails closed", str(it))
+            check("inventory incomplete" in it.get("reason", "").lower(), "reason names incomplete inventory", it.get("reason", ""))
+        r, data = fx3.run("clean", "--json", "--apply", "--include-global-caches",
+                          "--category", "orphan-leftover")
+        check(r.returncode == 0, "incomplete-inventory apply exits 0", f"rc={r.returncode}")
+        check(os.path.lexists(orphan3), "orphan survives incomplete-inventory apply")
+
+        fx4 = Fixture(binary)
+        fixtures.append(fx4.dir)
+        orphan4 = fx4.p("Library/Caches/com.acme.DeadApp")
+        write(os.path.join(orphan4, "data.bin"), b"orphan-data" * 20, OLD)
+        touch_tree(orphan4, OLD)
+        r, data = fx4.run("scan", "--json", "--include-global-caches", "--category", "orphan-leftover",
+                          env_overrides={"SCOUR_TEST_APP_DIRS": os.path.join(fx4.dir, "NoSuchApps")})
+        check(r.returncode == 0, "missing app dir scan exits 0", f"rc={r.returncode}")
+        if data:
+            it = fx4.by_suffix(data["items"], orphan4)
+            check(it is not None and it["safe"] is False, "missing app directory fails closed", str(it))
+        r, data = fx4.run("clean", "--json", "--apply", "--include-global-caches",
+                          "--category", "orphan-leftover",
+                          env_overrides={"SCOUR_TEST_APP_DIRS": os.path.join(fx4.dir, "NoSuchApps")})
+        check(os.path.lexists(orphan4), "orphan survives missing-app-dir apply")
+
+        print("== readable empty app directories establish absence ==")
+        fx5 = Fixture(binary)
+        fixtures.append(fx5.dir)
+        orphan5 = fx5.p("Library/Caches/com.acme.DeadApp")
+        write(os.path.join(orphan5, "data.bin"), b"orphan-data" * 20, OLD)
+        touch_tree(orphan5, OLD)
+        r, data = fx5.run("clean", "--json", "--apply", "--include-global-caches",
+                          "--category", "orphan-leftover",
+                          env_overrides={"SCOUR_FAKE_RUNNING_APPS": ""})
+        check(r.returncode == 0, "empty-app-dir apply exits 0", f"rc={r.returncode}")
+        check(not os.path.lexists(orphan5), "orphan deleted when app dirs are readable and empty")
+
+    finally:
+        if args.keep_fixtures:
+            print(f"fixtures kept: {fixtures}")
+        else:
+            for f in fixtures:
+                shutil.rmtree(f, ignore_errors=True)
+
+    print(f"\n{PASSES[0]} passed, {len(FAILURES)} failed")
+    if FAILURES:
+        print("CONTRACT TESTS FAILED:", file=sys.stderr)
+        for f in FAILURES:
+            print(f"  - {f}", file=sys.stderr)
+        return 1
+    print("CONTRACT TESTS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
