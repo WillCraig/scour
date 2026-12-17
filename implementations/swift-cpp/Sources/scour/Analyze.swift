@@ -160,7 +160,7 @@ func humanAnalyzeNode(_ node: AnalyzeNode, indent: String, isLast: Bool, lines: 
     let branch = indent.isEmpty ? "" : (isLast ? "└── " : "├── ")
     let linkMark = node.isSymlink ? " [symlink]" : ""
     lines.append("\(indent)\(branch)\(node.name)\t\(node.bytes) bytes\t\(node.fileCount) files\tdepth \(node.depth)\t\(node.path)\(linkMark)")
-    let childIndent = indent + (indent.isEmpty ? "" : (isLast ? "    " : "│   "))
+    let childIndent = indent + (isLast ? "    " : "│   ")
     for (idx, child) in node.children.enumerated() {
         humanAnalyzeNode(child, indent: childIndent, isLast: idx == node.children.count - 1, lines: &lines)
     }
