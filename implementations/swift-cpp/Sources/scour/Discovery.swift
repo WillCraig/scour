@@ -28,6 +28,9 @@ enum Category: String, CaseIterable {
     case bunCache = "bun-cache"
     case libraryCaches = "library-caches"
     case libraryLogs = "library-logs"
+    case browserCache = "browser-cache"
+    case trash = "trash"
+    case installer = "installer"
 
     /// SPEC table order, excluding the Phase 1.5 opt-in category.
     /// Report-only categories (ios-backup, time-machine-snapshot) are
@@ -37,6 +40,7 @@ enum Category: String, CaseIterable {
         .derivedData, .xcresult, .swiftBuild, .rustTarget, .nodeModules, .nextBuild,
         .gitWorktree, .scratchClone, .homebrewCache, .cargoCache, .npmCache, .pnpmStore, .pythonCache,
         .iosBackup, .timeMachineSnapshot,
+        .browserCache, .installer,
     ]
 
     /// Categories discovered at known locations under $HOME rather than
@@ -47,7 +51,8 @@ enum Category: String, CaseIterable {
         case .derivedData, .homebrewCache, .cargoCache, .npmCache, .pnpmStore, .pythonCache,
              .iosBackup, .timeMachineSnapshot,
              .simulator, .xctestDevice, .deviceSupport, .gradleCache, .mavenCache, .bunCache,
-             .libraryCaches, .libraryLogs:
+             .libraryCaches, .libraryLogs,
+             .browserCache, .trash, .installer:
             return true
         case .xcresult, .swiftBuild, .rustTarget, .nodeModules, .nextBuild,
              .gitWorktree, .scratchClone:
@@ -90,6 +95,9 @@ enum Category: String, CaseIterable {
         case .libraryLogs: return "per-app logs past age threshold"
         case .iosBackup: return "iOS device backup (report-only; see ~/Library/Application Support/MobileSync/Backup)"
         case .timeMachineSnapshot: return "Time Machine local snapshot (report-only; thin via `sudo tmutil thinlocalsnapshots`)"
+        case .browserCache: return "browser cache directory (cache only; never history/cookies/sessions/logins/bookmarks)"
+        case .trash: return "Trash item older than the explicit --older-than rule threshold"
+        case .installer: return "installer file (.dmg/.pkg/.iso) older than the age threshold"
         }
     }
 }
@@ -217,6 +225,63 @@ struct Discovery {
         let mode = st.st_mode & S_IFMT
         if mode == S_IFDIR || mode == S_IFLNK {
             add(path: path, category: category)
+        }
+    }
+
+    /// Browser caches (issue #5): explicit per-browser cache directories
+    /// only. Never descends into profile data; missing dirs are skipped.
+    mutating func scanBrowserCaches(home: String, enabled: Set<Category>) {
+        guard enabled.contains(.browserCache) else { return }
+        for entry in BrowserCaches.entries(home: home) {
+            guard let st = ScourPaths.lstat(entry.path) else { continue }
+            let mode = st.st_mode & S_IFMT
+            if mode == S_IFDIR || mode == S_IFLNK {
+                add(path: entry.path, category: .browserCache)
+            }
+        }
+    }
+
+    /// Trash entries (issue #5): direct children of ~/.Trash only. The
+    /// Trash directory itself is never a candidate. Symlinks are added as
+    /// candidates (and refused by safety), never followed.
+    mutating func scanTrash(home: String, enabled: Set<Category>) {
+        guard enabled.contains(.trash) else { return }
+        let base = TrashInstallerRules.trashBase(home: home)
+        guard ScourPaths.isDirectory(base), !ScourPaths.isSymlink(base) else { return }
+        do {
+            for name in try FileManager.default.contentsOfDirectory(atPath: base) {
+                if name == "." || name == ".." { continue }
+                let child = base + "/" + name
+                guard let st = ScourPaths.lstat(child) else { continue }
+                _ = st
+                add(path: child, category: .trash)
+            }
+        } catch {
+            errors.append(ScourErrorEntry(path: base, message: "cannot read Trash directory: \(error.localizedDescription)"))
+        }
+    }
+
+    /// Installer leftovers (issue #5): regular files (or symlink
+    /// candidates, refused by safety) directly in ~/Downloads and
+    /// ~/Desktop whose extension is .dmg/.pkg/.iso (case-insensitive).
+    mutating func scanInstallers(home: String, enabled: Set<Category>) {
+        guard enabled.contains(.installer) else { return }
+        for base in TrashInstallerRules.installerBases(home: home) {
+            guard ScourPaths.isDirectory(base), !ScourPaths.isSymlink(base) else { continue }
+            do {
+                for name in try FileManager.default.contentsOfDirectory(atPath: base) {
+                    if name.hasPrefix(".") { continue }
+                    let child = base + "/" + name
+                    guard TrashInstallerRules.installerExtension(path: child) != nil else { continue }
+                    guard let st = ScourPaths.lstat(child) else { continue }
+                    let mode = st.st_mode & S_IFMT
+                    if mode == S_IFREG || mode == S_IFLNK {
+                        add(path: child, category: .installer)
+                    }
+                }
+            } catch {
+                errors.append(ScourErrorEntry(path: base, message: "cannot read installer directory: \(error.localizedDescription)"))
+            }
         }
     }
 

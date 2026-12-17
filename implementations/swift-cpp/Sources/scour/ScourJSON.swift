@@ -170,6 +170,13 @@ enum JSONOut {
                 let nameStr = ev.name.map { escape($0) } ?? "null"
                 s += ", \"simulator\": { \"udid\": \(escape(ev.udid)), \"state\": \(stateStr), \"state_known\": \(ev.stateKnown), \"last_used_at\": \(lastUsedStr), \"runtime\": \(runtimeStr), \"name\": \(nameStr) }"
             }
+            if item.category == .browserCache {
+                if let browser = item.browser { s += ", \"browser\": \(escape(browser))" }
+                s += ", \"browser_running\": \(item.browserRunning ?? false)"
+            }
+            if item.category == .installer, let itype = item.installerType {
+                s += ", \"installer_type\": \(escape(itype))"
+            }
             if let selected = item.selected { s += ", \"selected\": \(selected)" }
             if let deleted = item.deleted { s += ", \"deleted\": \(deleted)" }
             // iOS backup metadata (fail-soft, never guessed)

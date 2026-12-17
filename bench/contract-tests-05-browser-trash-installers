@@ -1,0 +1,520 @@
+#!/usr/bin/env python3
+"""
+Contract tests for issue #5 — browser caches, Trash rules, installer leftovers.
+
+Fixtures only (temp dirs), no real-path --apply or deletions. Proves:
+- Browser caches: explicit per-browser cache dirs only; running browser is
+  fail-closed skipped/reported and re-checked; cache dirs only (profile data
+  sentinels untouched); symlink cache refused without following.
+- Trash: direct children of ~/.Trash only, never Trash itself; no rule (or
+  --older-than 0) deletes nothing; explicit --older-than N deletes only old
+  matching items; recent/unknown-age/symlink items skipped & reported;
+  protected + symlink guards; dry-run default deletes nothing.
+- Installers: .dmg/.pkg/.iso files directly in ~/Downloads or ~/Desktop only;
+  default 30d rule + --older-than override; non-matching/protected/symlink/
+  wrong-type items skipped; symlink target intact.
+Usage: bench/contract-tests-05-browser-trash-installers [--binary PATH]
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(SCRIPT_DIR)
+NOW = time.time()
+DAY = 86400
+
+FAILURES = []
+PASSES = [0]
+
+
+def check(cond, label, detail=""):
+    if cond:
+        PASSES[0] += 1
+        print(f"  ok: {label}")
+    else:
+        FAILURES.append(f"{label} {detail}".strip())
+        print(f"  FAIL: {label} {detail}")
+
+
+def write(path, content=b"data", mtime=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(content)
+    if mtime is not None:
+        os.utime(path, (mtime, mtime))
+    return path
+
+
+def touch_tree(path, mtime):
+    if os.path.islink(path):
+        return
+    if os.path.isdir(path):
+        for dp, dns, fns in os.walk(path):
+            for fn in fns:
+                p = os.path.join(dp, fn)
+                if not os.path.islink(p):
+                    os.utime(p, (mtime, mtime))
+            for dn in dns:
+                p = os.path.join(dp, dn)
+                if not os.path.islink(p):
+                    os.utime(p, (mtime, mtime))
+    os.utime(path, (mtime, mtime))
+
+
+class Fixture:
+    def __init__(self, binary):
+        self.binary = binary
+        self.dir = tempfile.mkdtemp(prefix="scour-05-fixture-")
+        self.home = os.path.join(self.dir, "home")
+        self.dev = os.path.join(self.home, "Developer")
+        os.makedirs(self.dev)
+        self.config = os.path.join(self.dir, "config.toml")
+        with open(self.config, "w") as fh:
+            fh.write(
+                'roots = ["~/Developer"]\n'
+                'protected = ["~/Desktop/protected.iso"]\n'
+                'include_global_caches = false\n'
+            )
+        self.files = {}
+
+    def path(self, rel):
+        return os.path.join(self.home, rel)
+
+    def build(self):
+        old = NOW - 40 * DAY
+        very_old = NOW - 60 * DAY
+        recent = NOW - 5 * DAY
+        # Profile data sentinels (NEVER touched / listed).
+        self.files["safari_history"] = write(self.path("Library/Safari/History.db"), b"safari-history", very_old)
+        self.files["chrome_history"] = write(
+            self.path("Library/Application Support/Google/Chrome/Default/History"), b"chrome-history", very_old)
+        self.files["firefox_cookies"] = write(
+            self.path("Library/Application Support/Firefox/Profiles/x/cookies.sqlite"), b"ff-cookies", very_old)
+        # Browser cache dirs (explicit list).
+        for rel, content in [
+            ("Library/Caches/com.apple.Safari", b"safari-cache"),
+            ("Library/Caches/com.apple.Safari.SafeBrowsing", b"safari-sb"),
+            ("Library/Caches/Google/Chrome", b"chrome-cache"),
+            ("Library/Caches/Firefox", b"firefox-cache"),
+            ("Library/Caches/Arc", b"arc-cache"),
+            ("Library/Caches/company.thebrowser.Browser", b"arc-cache-2"),
+        ]:
+            p = write(self.path(rel + "/cache.dat"), content, old)
+            self.files["browser:" + rel] = os.path.dirname(p)
+        # Outside victim for symlink tests.
+        self.files["victim"] = write(self.dev + "/victim.txt", b"victim-sentinel", mtime=very_old)
+        # Trash entries.
+        self.files["trash_old"] = write(self.path(".Trash/old.bin"), b"old-trash" * 100, very_old)
+        self.files["trash_olddir"] = self.path(".Trash/olddir")
+        write(self.path(".Trash/olddir/nested.bin"), b"nested" * 100, very_old)
+        touch_tree(self.files["trash_olddir"], very_old)
+        self.files["trash_recent"] = write(self.path(".Trash/recent.bin"), b"recent", recent)
+        self.files["trash_unknown"] = write(self.path(".Trash/unknown.dat"), b"unknown", 0)
+        self.files["trash_link"] = self.path(".Trash/link-to-outside")
+        os.symlink(self.files["victim"], self.files["trash_link"])
+        # Installer leftovers.
+        self.files["inst_old_dmg"] = write(self.path("Downloads/old.dmg"), b"dmg" * 2000, very_old)
+        self.files["inst_old_pkg"] = write(self.path("Downloads/old.pkg"), b"pkg" * 2000, old)
+        self.files["inst_recent_dmg"] = write(self.path("Downloads/recent.dmg"), b"recent", recent)
+        self.files["inst_notes"] = write(self.path("Downloads/notes.txt"), b"notes", very_old)
+        self.files["inst_folder_dmg"] = self.path("Downloads/folder.dmg")
+        os.makedirs(self.files["inst_folder_dmg"])
+        write(self.path("Downloads/folder.dmg/inside.bin"), b"inside", very_old)
+        touch_tree(self.files["inst_folder_dmg"], very_old)
+        self.files["inst_link_iso"] = self.path("Downloads/link.iso")
+        os.symlink(self.files["victim"], self.files["inst_link_iso"])
+        self.files["inst_desktop_iso"] = write(self.path("Desktop/old.iso"), b"iso" * 2000, very_old)
+        self.files["inst_protected"] = write(self.path("Desktop/protected.iso"), b"protected", very_old)
+        self.files["inst_desktop_txt"] = write(self.path("Desktop/readme.txt"), b"readme", very_old)
+        return self
+
+    def run(self, binary, *args, running="", env_extra=None):
+        env = {**os.environ, "HOME": self.home, "SCOUR_FAKE_RUNNING_BROWSERS": running}
+        if env_extra:
+            env.update(env_extra)
+        cmd = [binary, *args]
+        if args and args[0] in ("scan", "clean", "doctor") and not any(
+                a == "--config" or a.startswith("--config=") for a in args):
+            cmd += ["--config", self.config]
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=120)
+        data = None
+        if r.returncode in (0, 1) and r.stdout.strip().startswith("{"):
+            try:
+                data = json.loads(r.stdout)
+            except ValueError as e:
+                check(False, f"valid JSON for {' '.join(args)}", str(e))
+        return r, data
+
+    def cleanup(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+KNOWN_CATEGORIES = {
+    "derived-data", "xcresult", "swift-build", "rust-target", "node-modules",
+    "next-build", "git-worktree", "scratch-clone", "homebrew-cache",
+    "cargo-cache", "npm-cache", "pnpm-store", "python-cache", "simulator",
+    "browser-cache", "trash", "installer",
+}
+
+
+def schema_checks(data, command="scan"):
+    check(data is not None, "JSON parsed")
+    if not data:
+        return
+    check(data.get("schema_version") == 1, "schema_version == 1")
+    check(data.get("command") == command, "command matches")
+    items = data.get("items", [])
+    paths = [i["path"] for i in items]
+    check(paths == sorted(paths, key=lambda p: p.encode()), "items sorted by path byte order")
+    counted = [i for i in items if "contained_by" not in i]
+    total = sum(i["bytes"] for i in counted)
+    rec = sum(i["bytes"] for i in counted if i["safe"])
+    skip = sum(i["bytes"] for i in counted if not i["safe"])
+    summ = data.get("summary", {})
+    check(summ.get("item_count") == len(items), "summary.item_count")
+    check(summ.get("total_bytes") == total, "summary.total_bytes")
+    check(summ.get("reclaimable_bytes") == rec, "summary.reclaimable_bytes")
+    check(summ.get("skipped_bytes") == skip, "summary.skipped_bytes")
+    for i in items:
+        check(i["category"] in KNOWN_CATEGORIES, f"known category {i['category']}")
+        check(isinstance(i.get("safe"), bool), "safe bool")
+        check(isinstance(i.get("bytes"), int) and i["bytes"] >= 0, "bytes non-negative")
+
+
+def by_suffix(items, suffix):
+    suffix = suffix.replace("/private/", "/", 1) if suffix.startswith("/private/tmp/") else suffix
+    for it in items:
+        p = it["path"].replace("/private/", "/", 1) if it["path"].startswith("/private/tmp/") else it["path"]
+        if p == suffix or p.endswith(suffix):
+            return it
+    return None
+
+
+def survivors(fx, keys):
+    missing = [k for k in keys if not os.path.lexists(fx.files[k])]
+    check(not missing, "expected files survived", f"missing={missing}")
+
+
+def phase_confined(fx, binary):
+    print("\n== #5 confined scan/apply: global categories absent, nothing deleted ==")
+    r, data = fx.run(binary, "scan", "--json")
+    check(r.returncode == 0 and data is not None, "confined scan exits 0", f"rc={r.returncode} err={r.stderr[:200]}")
+    if data:
+        schema_checks(data)
+        cats = {i["category"] for i in data["items"]}
+        check(not (cats & {"browser-cache", "trash", "installer"}), "confined scan lists no browser/trash/installer", str(cats))
+    r, data = fx.run(binary, "scan", "--json", "--category", "trash")
+    check(r.returncode == 0 and data is not None and data["items"] == [], "trash --category alone stays confined (no global opt-in)")
+    r, data = fx.run(binary, "clean", "--json", "--apply")
+    check(r.returncode == 0 and data is not None and data["items"] == [], "confined apply deletes nothing of #5 categories")
+    survivors(fx, list(fx.files.keys()))
+
+
+def phase_global_report(fx, binary):
+    print("\n== #5 global opt-in scan: browser caches, Trash, installers ==")
+    # Trash is NEVER default-on: global opt-in alone must not discover it.
+    r, dflt = fx.run(binary, "scan", "--json", "--include-global-caches")
+    check(r.returncode == 0 and dflt is not None, "default global scan exits 0", f"rc={r.returncode} err={r.stderr[:300]}")
+    if dflt:
+        schema_checks(dflt)
+        check(not any(i["category"] == "trash" for i in dflt["items"]),
+              "trash is never default-on (absent from default global scan)",
+              str([i["path"] for i in dflt["items"] if i["category"] == "trash"]))
+        check(any(i["category"] == "browser-cache" for i in dflt["items"]),
+              "browser-cache is listed under global opt-in")
+        check(any(i["category"] == "installer" for i in dflt["items"]),
+              "installer is listed under global opt-in")
+    r, data = fx.run(binary, "scan", "--json", "--include-global-caches",
+                     "--category", "browser-cache,trash,installer")
+    check(r.returncode == 0 and data is not None, "global scan with #5 categories exits 0", f"rc={r.returncode} err={r.stderr[:300]}")
+    if not data:
+        return None
+    schema_checks(data)
+    items = data["items"]
+    # Browser caches: all six explicit dirs present, profile data absent.
+    browsers = [i for i in items if i["category"] == "browser-cache"]
+    check(len(browsers) == 6, "six browser cache dirs listed", f"got {len(browsers)}: {[b['path'] for b in browsers]}")
+    by_browser = {}
+    for b in browsers:
+        by_browser.setdefault(b.get("browser"), []).append(b)
+        check(b.get("browser_running") is False, f"browser_running false for {b['path']}")
+    check(set(by_browser) == {"safari", "chrome", "firefox", "arc"}, "all four browsers represented", str(set(by_browser)))
+    for b in browsers:
+        check(b["safe"] is True, f"idle browser cache safe: {b['path']}", b.get("reason"))
+    check(by_suffix(items, "Library/Safari/History.db") is None, "Safari history not listed")
+    check(by_suffix(items, "Application Support/Google/Chrome/Default/History") is None, "Chrome history not listed")
+    check(by_suffix(items, "Application Support/Firefox/Profiles/x/cookies.sqlite") is None, "Firefox cookies not listed")
+    # Trash: direct children listed, .Trash itself never; no rule => all unsafe.
+    trash = [i for i in items if i["category"] == "trash"]
+    check(len(trash) == 5, "five Trash entries listed", f"got {len(trash)}: {[t['path'] for t in trash]}")
+    trash_base = fx.path(".Trash").replace("/private/", "/", 1) if fx.path(".Trash").startswith("/private/tmp/") else fx.path(".Trash")
+    check(all(t["path"].rstrip("/") != trash_base for t in trash), "~/.Trash itself never listed")
+    for t in trash:
+        check(t["safe"] is False, f"Trash item unsafe without rule: {t['path']}", t.get("reason"))
+        if "unknown.dat" in t["path"]:
+            check("age unknown" in t.get("reason", ""), "unknown-age trash item fails closed with age unknown", t.get("reason"))
+        elif "link-to-outside" in t["path"]:
+            check("symlink" in t.get("reason", ""), "symlink trash item refused", t.get("reason"))
+        else:
+            check("no age rule" in t.get("reason", ""), f"Trash no-rule reason: {t['path']}", t.get("reason"))
+    # Installers: matching files only.
+    installers = [i for i in items if i["category"] == "installer"]
+    names = {os.path.basename(i["path"]) for i in installers}
+    check(names == {"old.dmg", "old.pkg", "recent.dmg", "link.iso", "old.iso", "protected.iso"},
+          "only installer-type files listed", str(names))
+    for i in installers:
+        check(i.get("installer_type") in ("dmg", "pkg", "iso"), f"installer_type present: {i['path']}")
+    old_dmg = by_suffix(items, "Downloads/old.dmg")
+    old_pkg = by_suffix(items, "Downloads/old.pkg")
+    recent_dmg = by_suffix(items, "Downloads/recent.dmg")
+    protected = by_suffix(items, "Desktop/protected.iso")
+    link = by_suffix(items, "Downloads/link.iso")
+    check(old_dmg and old_dmg["safe"] is True and old_dmg["installer_type"] == "dmg", "old .dmg safe (default 30d rule)")
+    check(old_pkg and old_pkg["safe"] is True and old_pkg["installer_type"] == "pkg", "old .pkg safe")
+    check(recent_dmg and recent_dmg["safe"] is False and "does not match installer rule" in recent_dmg.get("reason", ""),
+          "recent .dmg skipped by installer rule", str(recent_dmg))
+    check(protected and protected["safe"] is False and "protected" in protected.get("reason", ""),
+          "protected installer refused", str(protected))
+    check(link and link["safe"] is False and "symlink" in link.get("reason", ""),
+          "symlink installer refused", str(link))
+    check(by_suffix(items, "Downloads/notes.txt") is None, "non-installer .txt not listed")
+    check(by_suffix(items, "Downloads/folder.dmg") is None, "directory named .dmg not listed")
+    # Dry-run must list the same things and delete nothing.
+    r, data_dry = fx.run(binary, "clean", "--json", "--include-global-caches")
+    check(r.returncode == 0 and data_dry is not None and data_dry.get("mode") == "dry-run", "clean without --apply is dry-run")
+    if data_dry:
+        check(not any(i["category"] == "trash" for i in data_dry["items"]),
+              "default global dry-run clean does not include Trash")
+    if data_dry:
+        check(data_dry["summary"]["freed_bytes"] == 0, "dry-run freed_bytes 0")
+        check(all(i.get("deleted") is None for i in data_dry["items"]), "dry-run has no deleted flags")
+    survivors(fx, list(fx.files.keys()))
+    return data
+
+
+def phase_trash(binary):
+    print("\n== #5 Trash: no rule / --older-than 0 deletes nothing ==")
+    fx = Fixture(binary).build()
+    try:
+        for extra in [[], ["--older-than", "0"]]:
+            r, data = fx.run(binary, "clean", "--json", "--apply", "--include-global-caches",
+                             "--category", "trash", *extra)
+            check(r.returncode == 0 and data is not None, f"trash apply {extra} exits 0", f"rc={r.returncode} err={r.stderr[:200]}")
+            if data:
+                trash = [i for i in data["items"] if i["category"] == "trash"]
+                check(len(trash) == 5 and all(i.get("deleted") is False for i in trash),
+                      f"trash apply {extra}: all 5 skipped not deleted", str([(i['path'], i.get('deleted')) for i in trash]))
+                check("no age rule" in next(i for i in trash if i["path"].endswith("old.bin")).get("reason", ""),
+                      f"trash apply {extra}: no-rule reason")
+                check(data["summary"]["freed_bytes"] == 0, f"trash apply {extra}: freed 0")
+            survivors(fx, ["trash_old", "trash_olddir", "trash_recent", "trash_unknown", "trash_link", "victim"])
+            check(os.path.isdir(fx.path(".Trash")), "~/.Trash directory survives")
+
+        print("\n== #5 Trash: explicit --older-than 30 rule deletes only matching old items ==")
+        r, dry = fx.run(binary, "clean", "--json", "--include-global-caches", "--category", "trash", "--older-than", "30")
+        check(r.returncode == 0 and dry is not None and dry["mode"] == "dry-run", "trash rule dry-run exits 0")
+        if dry:
+            old = by_suffix(dry["items"], ".Trash/old.bin")
+            rec = by_suffix(dry["items"], ".Trash/recent.bin")
+            unk = by_suffix(dry["items"], ".Trash/unknown.dat")
+            check(old and old["safe"] is True, "dry-run: old.bin matches rule (safe true)", str(old))
+            check(rec and rec["safe"] is False and "does not match trash rule" in rec.get("reason", ""),
+                  "dry-run: recent.bin reported skipped", str(rec))
+            check(unk and unk["safe"] is False and "age unknown" in unk.get("reason", ""),
+                  "dry-run: unknown age fails closed", str(unk))
+        survivors(fx, ["trash_old", "trash_olddir", "trash_recent", "trash_unknown", "trash_link", "victim"])
+
+        r, data = fx.run(binary, "clean", "--json", "--apply", "--include-global-caches",
+                         "--category", "trash", "--older-than", "30")
+        check(r.returncode == 0 and data is not None, "trash rule apply exits 0", f"rc={r.returncode} err={r.stderr[:300]}")
+        if data:
+            schema_checks(data, "clean")
+            old = by_suffix(data["items"], ".Trash/old.bin")
+            olddir = by_suffix(data["items"], ".Trash/olddir")
+            rec = by_suffix(data["items"], ".Trash/recent.bin")
+            unk = by_suffix(data["items"], ".Trash/unknown.dat")
+            link = by_suffix(data["items"], ".Trash/link-to-outside")
+            check(old and old.get("deleted") is True, "old.bin deleted")
+            check(olddir and olddir.get("deleted") is True, "old directory item deleted")
+            check(rec and rec.get("deleted") is False and rec["safe"] is False, "recent.bin skipped not deleted")
+            check(unk and unk.get("deleted") is False and unk["safe"] is False, "unknown-age item skipped not deleted")
+            check(link and link.get("deleted") is False and link["safe"] is False, "symlink trash item skipped not deleted")
+            check(data["summary"]["freed_bytes"] == sum(
+                i["bytes"] for i in data["items"] if i.get("deleted") and "contained_by" not in i),
+                "trash freed_bytes == sum deleted bytes")
+        check(not os.path.exists(fx.files["trash_old"]) and not os.path.exists(fx.files["trash_olddir"]),
+              "old trash entries gone from disk")
+        check(os.path.lexists(fx.files["trash_recent"]) and os.path.lexists(fx.files["trash_unknown"]),
+              "recent/unknown trash entries survived")
+        check(os.path.islink(fx.files["trash_link"]), "trash symlink survived")
+        check(os.path.exists(fx.files["victim"]), "trash symlink target sentinel intact")
+        check(os.path.isdir(fx.path(".Trash")), "~/.Trash directory still exists")
+    finally:
+        fx.cleanup()
+
+
+def phase_installers(binary):
+    print("\n== #5 installers: default 30d rule apply ==")
+    fx = Fixture(binary).build()
+    try:
+        r, data = fx.run(binary, "clean", "--json", "--apply", "--include-global-caches", "--category", "installer")
+        check(r.returncode == 0 and data is not None, "installer apply exits 0", f"rc={r.returncode} err={r.stderr[:300]}")
+        if data:
+            schema_checks(data, "clean")
+            for suffix in ["Downloads/old.dmg", "Downloads/old.pkg", "Desktop/old.iso"]:
+                it = by_suffix(data["items"], suffix)
+                check(it is not None and it.get("deleted") is True, f"old installer deleted: {suffix}", str(it))
+            rec = by_suffix(data["items"], "Downloads/recent.dmg")
+            check(rec and rec.get("deleted") is False and rec["safe"] is False,
+                  "recent.dmg skipped by default 30d rule", str(rec))
+            prot = by_suffix(data["items"], "Desktop/protected.iso")
+            check(prot and prot.get("deleted") is False and prot["safe"] is False,
+                  "protected.iso refused not deleted", str(prot))
+            link = by_suffix(data["items"], "Downloads/link.iso")
+            check(link and link.get("deleted") is False and link["safe"] is False,
+                  "symlink link.iso refused not deleted", str(link))
+            check(data["summary"]["freed_bytes"] == sum(
+                i["bytes"] for i in data["items"] if i.get("deleted") and "contained_by" not in i),
+                "installer freed_bytes == sum deleted bytes")
+        check(not os.path.exists(fx.files["inst_old_dmg"]), "old.dmg gone")
+        check(not os.path.exists(fx.files["inst_old_pkg"]), "old.pkg gone")
+        check(not os.path.exists(fx.files["inst_desktop_iso"]), "Desktop old.iso gone")
+        check(os.path.lexists(fx.files["inst_recent_dmg"]), "recent.dmg survives")
+        check(os.path.exists(os.path.join(fx.files["inst_folder_dmg"], "inside.bin")), "folder.dmg dir survives")
+        check(os.path.exists(fx.files["inst_notes"]), "notes.txt survives")
+        check(os.path.lexists(fx.files["inst_desktop_txt"]), "Desktop readme.txt survives")
+        check(os.path.exists(fx.files["inst_protected"]), "protected.iso survives")
+        check(os.path.islink(fx.files["inst_link_iso"]), "symlink link.iso survives")
+        check(os.path.exists(fx.files["victim"]), "symlink target victim.txt intact")
+
+        print("\n== #5 installers: --older-than 1 dry-run / override ==")
+        fx2 = Fixture(binary).build()
+        try:
+            r, dry = fx2.run(binary, "clean", "--json", "--include-global-caches", "--category", "installer",
+                             "--older-than", "1")
+            check(r.returncode == 0 and dry is not None, "installer --older-than 1 dry-run exits 0")
+            if dry:
+                rec = by_suffix(dry["items"], "Downloads/recent.dmg")
+                prot = by_suffix(dry["items"], "Desktop/protected.iso")
+                check(rec and rec["safe"] is True, "--older-than 1 makes 5d recent.dmg match rule", str(rec))
+                check(prot and prot["safe"] is False, "protected.iso still refused under --older-than 1")
+            survivors(fx2, list(fx2.files.keys()))
+        finally:
+            fx2.cleanup()
+    finally:
+        fx.cleanup()
+
+
+def phase_browser_running(binary):
+    print("\n== #5 browser caches: running browser skipped entirely, profile data untouched ==")
+    fx = Fixture(binary).build()
+    try:
+        running = "chrome,safari"
+        r, data = fx.run(binary, "scan", "--json", "--include-global-caches", "--category", "browser-cache",
+                         running=running)
+        check(r.returncode == 0 and data is not None, "scan with running browsers exits 0")
+        if data:
+            for it in data["items"]:
+                if it.get("browser") in ("chrome", "safari"):
+                    check(it["safe"] is False and it.get("browser_running") is True,
+                          f"running browser cache unsafe: {it['path']}", str(it))
+                    check("running" in it.get("reason", "") and "cache not touched" in it.get("reason", ""),
+                          f"running reason clear: {it['path']}", it.get("reason"))
+                else:
+                    check(it["safe"] is True and it.get("browser_running") is False,
+                          f"idle browser cache safe: {it['path']}", str(it))
+        r, data = fx.run(binary, "clean", "--json", "--apply", "--include-global-caches",
+                         "--category", "browser-cache", running=running)
+        check(r.returncode == 0 and data is not None, "apply with running browsers exits 0", f"rc={r.returncode} err={r.stderr[:300]}")
+        if data:
+            for it in data["items"]:
+                if it.get("browser") in ("chrome", "safari"):
+                    check(it.get("deleted") is False, f"running browser cache not deleted: {it['path']}")
+                else:
+                    check(it.get("deleted") is True, f"idle browser cache deleted: {it['path']}")
+        for rel in ["Library/Caches/Google/Chrome/cache.dat", "Library/Caches/com.apple.Safari/cache.dat",
+                    "Library/Caches/com.apple.Safari.SafeBrowsing/cache.dat"]:
+            check(os.path.exists(fx.path(rel)), f"running browser cache survived: {rel}")
+        for rel in ["Library/Caches/Firefox/cache.dat", "Library/Caches/Arc/cache.dat",
+                    "Library/Caches/company.thebrowser.Browser/cache.dat"]:
+            check(not os.path.exists(fx.path(rel)), f"idle browser cache gone: {rel}")
+        for key in ["safari_history", "chrome_history", "firefox_cookies"]:
+            check(os.path.exists(fx.files[key]), f"profile data untouched: {key}")
+
+        print("\n== #5 browser caches: once browser quits, cache can be deleted (profile data still untouched) ==")
+        r, data = fx.run(binary, "clean", "--json", "--apply", "--include-global-caches",
+                         "--category", "browser-cache", running="")
+        check(r.returncode == 0 and data is not None, "apply after browsers quit exits 0")
+        if data:
+            check(all(i.get("deleted") is True for i in data["items"] if i["category"] == "browser-cache"),
+                  "all browser caches deleted once idle", str([(i['path'], i.get('deleted')) for i in data["items"]]))
+        check(not os.path.exists(fx.path("Library/Caches/Google/Chrome/cache.dat")), "Chrome cache gone once idle")
+        for key in ["safari_history", "chrome_history", "firefox_cookies"]:
+            check(os.path.exists(fx.files[key]), f"profile data still untouched: {key}")
+    finally:
+        fx.cleanup()
+
+
+def phase_browser_symlink(binary):
+    print("\n== #5 browser caches: symlink cache dir never followed ==")
+    fx = Fixture(binary).build()
+    try:
+        # Replace Firefox cache with a symlink to an outside victim directory.
+        shutil.rmtree(fx.path("Library/Caches/Firefox"))
+        victim_dir = fx.dev + "/victim-cache-target"
+        victim_file = write(victim_dir + "/precious.dat", b"precious", NOW - 60 * DAY)
+        os.symlink(victim_dir, fx.path("Library/Caches/Firefox"))
+        r, data = fx.run(binary, "clean", "--json", "--apply", "--include-global-caches",
+                         "--category", "browser-cache", running="")
+        check(r.returncode == 0 and data is not None, "apply with symlink browser cache exits 0")
+        if data:
+            sym = by_suffix(data["items"], "Library/Caches/Firefox")
+            check(sym is not None and sym["safe"] is False and "symlink" in sym.get("reason", ""),
+                  "symlink browser cache refused", str(sym))
+            check(sym is not None and sym.get("deleted") is False, "symlink browser cache not deleted")
+        check(os.path.islink(fx.path("Library/Caches/Firefox")), "symlink cache dir itself survives")
+        check(os.path.exists(victim_file), "symlink target dir/file intact (never followed)")
+        check(not os.path.exists(fx.path("Library/Caches/Google/Chrome/cache.dat")),
+              "other idle browser cache still deleted")
+    finally:
+        fx.cleanup()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--binary", default=os.environ.get("SCOUR_BIN"))
+    args = ap.parse_args()
+    binary = args.binary or os.path.join(REPO, "implementations/swift-cpp/.build/release/scour")
+    binary = os.path.abspath(binary)
+    if not os.path.isfile(binary) or not os.access(binary, os.X_OK):
+        print(f"FATAL: scour binary not found/executable: {binary}", file=sys.stderr)
+        return 2
+    print(f"binary: {binary}")
+    fx = Fixture(binary).build()
+    try:
+        phase_confined(fx, binary)
+        phase_global_report(fx, binary)
+    finally:
+        fx.cleanup()
+    phase_trash(binary)
+    phase_installers(binary)
+    phase_browser_running(binary)
+    phase_browser_symlink(binary)
+    print(f"\n{PASSES[0]} passed, {len(FAILURES)} failed")
+    if FAILURES:
+        print("CONTRACT TESTS FAILED (05):", file=sys.stderr)
+        for f in FAILURES:
+            print(f"  - {f}", file=sys.stderr)
+        return 1
+    print("CONTRACT TESTS PASSED (05 browser caches/Trash/installers)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

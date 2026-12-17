@@ -249,9 +249,13 @@ func ageThreshold(for category: Category, explicit: Int?, config: ScourConfig, f
         return config.libraryCachesDays
     case .libraryLogs:
         return config.libraryLogsDays
+    case .installer:
+        return TrashInstallerRules.installerDefaultDays
+    case .trash:
+        return 0 // no default rule: explicit --older-than N (>0) required
     case .xcresult, .nodeModules, .nextBuild,
          .homebrewCache, .cargoCache, .npmCache, .pnpmStore, .pythonCache,
-         .gradleCache, .mavenCache, .bunCache,
+         .gradleCache, .mavenCache, .bunCache, .browserCache,
          .iosBackup, .timeMachineSnapshot:
         return 0
     }
@@ -307,6 +311,10 @@ func collectItems(
         // Homebrew/pip stay owned by their dedicated categories above.
         discovery.scanLibraryChildren(base: home + "/Library/Caches", category: .libraryCaches, enabled: enabledSet, exclude: ["Homebrew", "pip"])
         discovery.scanLibraryChildren(base: home + "/Library/Logs", category: .libraryLogs, enabled: enabledSet, exclude: [])
+        // Issue #5: browser caches, Trash entries, installer leftovers.
+        discovery.scanBrowserCaches(home: home, enabled: enabledSet)
+        discovery.scanTrash(home: home, enabled: enabledSet)
+        discovery.scanInstallers(home: home, enabled: enabledSet)
     } else {
         // Even without global opt-in, report-only categories obey the same
         // confinement helper (they check includeGlobal internally), so call
@@ -432,7 +440,11 @@ func collectItems(
         // enough). --older-than 0 means no filter: unknown-age items stay
         // listed, marked unsafe. Category defaults (git/scratch/fresh)
         // keep too-recent items listed as unsafe.
-        if let explicit = opts.olderThan, explicit > 0, ageDays < 0 || ageDays < explicit {
+        // Trash and installer rules keep non-matching items listed as
+        // skipped instead of filtering them out (issue #5 spec: items not
+        // matching the rule are left untouched and reported as skipped).
+        if cand.category != .trash, cand.category != .installer,
+           let explicit = opts.olderThan, explicit > 0, ageDays < 0 || ageDays < explicit {
             reporter.noteScanned(currentPath: ScourPaths.parent(of: cand.path))
             continue
         }
@@ -479,6 +491,13 @@ func collectItems(
         if cand.category == .simulator || cand.category == .xctestDevice {
             item.simulatorEvidence = simOracle.evidence(
                 udid: ScourPaths.basename(of: cand.path), path: cand.path)
+        }
+        if cand.category == .browserCache, let loc = BrowserCaches.find(path: cand.path, home: home) {
+            item.browser = loc.browser
+            item.browserRunning = BrowserCaches.isRunning(browser: loc.browser, bundleID: loc.bundleID)
+        }
+        if cand.category == .installer {
+            item.installerType = TrashInstallerRules.installerExtension(path: cand.path)
         }
         items.append(item)
         // Contained candidates are walked but excluded from bytes_found
