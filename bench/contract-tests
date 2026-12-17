@@ -30,6 +30,7 @@ KNOWN_CATEGORIES = {
     "xctest-device", "device-support", "gradle-cache", "maven-cache",
     "bun-cache", "library-caches", "library-logs",
     "browser-cache", "trash", "installer",
+    "orphan-leftover",
 }
 
 # v1.1 opt-in categories (#4): explicit --category plus the global opt-in,

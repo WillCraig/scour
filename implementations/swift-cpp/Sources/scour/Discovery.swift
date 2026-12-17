@@ -31,6 +31,8 @@ enum Category: String, CaseIterable {
     case browserCache = "browser-cache"
     case trash = "trash"
     case installer = "installer"
+    // Issue #6 orphan leftovers: destructive, opt-in only (never in defaultOrder).
+    case orphanLeftover = "orphan-leftover"
 
     /// SPEC table order, excluding the Phase 1.5 opt-in category.
     /// Report-only categories (ios-backup, time-machine-snapshot) are
@@ -52,7 +54,8 @@ enum Category: String, CaseIterable {
              .iosBackup, .timeMachineSnapshot,
              .simulator, .xctestDevice, .deviceSupport, .gradleCache, .mavenCache, .bunCache,
              .libraryCaches, .libraryLogs,
-             .browserCache, .trash, .installer:
+             .browserCache, .trash, .installer,
+             .orphanLeftover:
             return true
         case .xcresult, .swiftBuild, .rustTarget, .nodeModules, .nextBuild,
              .gitWorktree, .scratchClone:
@@ -98,6 +101,7 @@ enum Category: String, CaseIterable {
         case .browserCache: return "browser cache directory (cache only; never history/cookies/sessions/logins/bookmarks)"
         case .trash: return "Trash item older than the explicit --older-than rule threshold"
         case .installer: return "installer file (.dmg/.pkg/.iso) older than the age threshold"
+        case .orphanLeftover: return "orphan leftover of an app absent from /Applications and ~/Applications (never an uninstaller; bundle-id correspondence only)"
         }
     }
 }
@@ -281,6 +285,36 @@ struct Discovery {
                 }
             } catch {
                 errors.append(ScourErrorEntry(path: base, message: "cannot read installer directory: \(error.localizedDescription)"))
+            }
+        }
+    }
+
+    /// Orphan app leftovers (issue #6): direct children of the five
+    /// enumerated user Library locations only. Symlinks are listed as
+    /// candidates (and refused by SafetyEvaluator), never followed.
+    /// Discovery here is just enumeration; ownership/absent-app proof and
+    /// running-app refusal happen in OrphanLeftovers/SafetyEvaluator.
+    mutating func scanOrphanLeftovers(home: String, enabled: Set<Category>, roots: [String], includeGlobal: Bool) {
+        guard enabled.contains(.orphanLeftover) else { return }
+        for base in OrphanLeftovers.enumeratedBases(home: home) {
+            let insideRoots = roots.contains { ScourPaths.isInside(child: base, parent: $0) }
+            if !insideRoots, !includeGlobal { continue }
+            guard let st = ScourPaths.lstat(base) else { continue }
+            let mode = st.st_mode & S_IFMT
+            // Never follow a symlinked Library location.
+            if mode == S_IFLNK || mode != S_IFDIR { continue }
+            do {
+                for name in try FileManager.default.contentsOfDirectory(atPath: base) {
+                    if name.hasPrefix(".") { continue }
+                    let child = base + "/" + name
+                    guard let cst = ScourPaths.lstat(child) else { continue }
+                    let cmode = cst.st_mode & S_IFMT
+                    if cmode == S_IFDIR || cmode == S_IFREG || cmode == S_IFLNK {
+                        add(path: child, category: .orphanLeftover)
+                    }
+                }
+            } catch {
+                errors.append(ScourErrorEntry(path: base, message: "cannot read orphan leftover location: \(error.localizedDescription)"))
             }
         }
     }
