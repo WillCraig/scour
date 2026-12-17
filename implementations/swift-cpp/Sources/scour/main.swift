@@ -12,6 +12,7 @@ USAGE:
   scour analyze [--json] [--top <n>] [--depth <n>] [--config <path>] [<path>]
   scour doctor [--json] [--config <path>]
   scour optimize <task> [--json] [--apply] [--config <path>]
+  scour status [--json] [--config <path>]
 
 COMMANDS:
   scan     Find reclaimable items and report sizes. Never modifies anything.
@@ -19,6 +20,8 @@ COMMANDS:
   analyze  Read-only largest-paths tree over a target path (never modifies anything).
   doctor   Check config, git, Full Disk Access, disk space, and known locations.
   optimize Named, one-at-a-time maintenance tasks (dry run by default; see `scour optimize`).
+  status   Read-only system/disk pressure readout (volumes, memory, CPU, battery,
+           thermal, top scan-engine pressure sources). Never modifies anything.
 
 FLAGS:
   --json                  Emit schema_version 1 JSON on stdout.
@@ -91,7 +94,7 @@ func parseArgs(_ args: [String]) -> Options {
         case "--help", "-h", "help":
             print(helpText)
             exit(0)
-        case "scan", "clean", "doctor", "analyze", "optimize":
+        case "scan", "clean", "doctor", "analyze", "optimize", "status":
             if sawCommand { failUsage("multiple commands given") }
             sawCommand = true
             opts.command = arg
@@ -227,6 +230,14 @@ func parseArgs(_ args: [String]) -> Options {
             failUsage("analyze takes at most one target path")
         }
     }
+    if opts.command == "status" {
+        if opts.includeGlobalCaches || opts.freshBuildDays != nil || opts.hasCategoryArg || opts.olderThan != nil || !opts.rootsArg.isEmpty {
+            failUsage("--category/--older-than/--root/--include-global-caches/--fresh-build-days are only valid for scan/clean")
+        }
+        if opts.progress || hasSelection {
+            failUsage("--progress/--selection-file/--path are only valid for scan/clean")
+        }
+    }
     // Validate categories against the known set (including Phase 1.5 simulator).
     for raw in opts.categoriesArg {
         if Category(rawValue: raw) == nil {
@@ -293,7 +304,8 @@ func byteOrderLess(_ a: String, _ b: String) -> Bool {
 func collectItems(
     opts: Options, config: ScourConfig, roots: [String], enabled: [Category],
     includeGlobal: Bool, freshBuildDays: Int,
-    git: String?, errors: inout [ScourErrorEntry], reporter: ProgressReporter
+    git: String?, errors: inout [ScourErrorEntry], reporter: ProgressReporter,
+    deadline: Date? = nil, deadlineState: DeadlineState? = nil
 ) -> [Item] {
     let home = ScourPaths.home()
     var discovery = Discovery()
@@ -386,6 +398,12 @@ func collectItems(
     let now = Int64(Date().timeIntervalSince1970)
     var items: [Item] = []
     for cand in discovery.candidates {
+        // Optional bounded scan for `scour status`: stop sizing candidates
+        // once the budget is spent, still returning a valid partial list.
+        if let deadline, Date() >= deadline {
+            deadlineState?.hit = true
+            break
+        }
         // Top-level dirs can never be items.
         if cand.path == "/" || cand.path == home || roots.contains(cand.path) {
             reporter.noteScanned(currentPath: ScourPaths.parent(of: cand.path))
@@ -943,6 +961,19 @@ if opts.command == "analyze" {
     exit(runAnalyze(json: opts.json, targetRaw: analyzeTarget,
                     top: opts.top ?? 10, maxDepth: opts.maxDepth ?? 3,
                     configPath: configPath))
+}
+if opts.command == "status" {
+    let statusConfig: ScourConfig
+    do {
+        statusConfig = try ScourConfig.load(path: configPath)
+    } catch let e as ConfigError {
+        FileHandle.standardError.write(Data(("scour: \(e.message)\n").utf8))
+        exit(2)
+    } catch {
+        FileHandle.standardError.write(Data("scour: config load failed: \(error.localizedDescription)\n".utf8))
+        exit(2)
+    }
+    exit(runStatus(json: opts.json, config: statusConfig, git: GitRunner.findGit()))
 }
 
 let config: ScourConfig
