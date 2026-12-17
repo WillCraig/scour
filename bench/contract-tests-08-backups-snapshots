@@ -187,14 +187,17 @@ def phase_ios_backups(s):
         # Fail-soft per spec: incomplete metadata does NOT go to errors[] (would make whole scan exit 1);
         # it is flagged via device_name_known/backup_date_known and reason enrichment.
         errs = data.get("errors", [])
-        has_meta_err = any(b4["path"] in e.get("path","") and "metadata incomplete" in e.get("message","") for e in errs)
+        has_meta_err = any(b4["path"] in e.get("path","") for e in errs)
         check(not has_meta_err, "ios-backup b4 metadata incomplete NOT in errors[] (fail-soft, no exit 1)", str(errs)[:300])
+        check(r.returncode==0, "scan with partial backup metadata exits 0 (fail-soft)", f"rc={r.returncode}")
     # Symlink backup
     b_sym = s.by_suffix(data["items"], "Library/Application Support/MobileSync/Backup/SYMLINK-BACKUP")
     check(b_sym is not None, "ios-backup symlink present")
     if b_sym:
         check(b_sym["safe"] is False, "ios-backup symlink safe false")
         check("symlink" in b_sym.get("reason","").lower(), "ios-backup symlink reason mentions symlink", b_sym.get("reason","")[:120])
+        check(b_sym.get("device_name_known") is False and b_sym.get("device_name") is None, "ios-backup symlink metadata not read through target")
+        check(b_sym.get("backup_date_known") is False and b_sym.get("backup_date") is None, "ios-backup symlink date not read through target")
         check(os.path.islink(s.p("Library/Application Support/MobileSync/Backup/SYMLINK-BACKUP")), "symlink still a symlink on disk")
 
     # Totals per device and overall
@@ -379,6 +382,32 @@ def phase_tm_snapshots(s):
     check("unknown" in r2.stdout.lower() and "tmutil" in r2.stdout.lower(), "human TM shows unknown size and tmutil command", r2.stdout[:500])
     check("sudo tmutil" in r2.stdout, "human TM prescribes sudo tmutil command (not executed)", r2.stdout[:500])
 
+    print("\n== #8 Time Machine snapshots: fake tmutil proves only listlocalsnapshots is invoked ==")
+    tm_log = s.p("fake-tmutil.log")
+    tm_script = s.p("fake-tmutil.sh")
+    with open(tm_script, "w") as fh:
+        fh.write("#!/bin/sh\n")
+        fh.write(f'printf "%s\\n" "$*" >> "{tm_log}"\n')
+        fh.write('printf "Snapshots for disk /:\\n"\n')
+        fh.write('printf "com.apple.TimeMachine.2023-10-12-100000.local\\n"\n')
+        fh.write('printf "com.apple.TimeMachine.2023-10-13-110000.local\\n"\n')
+    os.chmod(tm_script, 0o755)
+    log_env = {"SCOUR_TMUTIL": tm_script}
+    r, data_tm = s.run("scan", "--json", "--category", "time-machine-snapshot", "--include-global-caches", env_overrides=log_env)
+    check(r.returncode==0 and data_tm is not None, "fake tmutil scan exits 0", f"rc={r.returncode}")
+    check(len([i for i in (data_tm or {}).get("items", []) if i["category"]=="time-machine-snapshot"])==2, "fake tmutil scan parses 2 snapshots")
+    r, data_clean = s.run("clean", "--json", "--apply", "--category", "time-machine-snapshot", "--include-global-caches", env_overrides=log_env)
+    check(r.returncode==0, "fake tmutil clean --apply exits 0", f"rc={r.returncode}")
+    if data_clean:
+        check(all(i.get("deleted") is False for i in data_clean["items"] if i["category"]=="time-machine-snapshot"), "fake tmutil snapshots not deleted")
+    calls = []
+    if os.path.exists(tm_log):
+        with open(tm_log) as fh:
+            calls = [ln.strip() for ln in fh if ln.strip()]
+    check(len(calls) >= 2, "fake tmutil was invoked", str(calls))
+    check(all(c.startswith("listlocalsnapshots") for c in calls), "tmutil only ever called listlocalsnapshots (no delete/thin)", str(calls))
+    check(not any("delete" in c.lower() or "thin" in c.lower() or "snapshot" in c.lower().replace("listlocalsnapshots","") for c in calls), "no mutating tmutil subcommand issued", str(calls))
+
 def phase_doctor_and_safety(s):
     print("\n== #8 doctor checks for report-only categories ==")
     r, data = s.run("doctor", "--json")
@@ -411,10 +440,13 @@ def phase_doctor_and_safety(s):
         for it in [i for i in data["items"] if i["category"]=="time-machine-snapshot"]:
             check("sudo" in it.get("reason",""), "tm reason includes sudo command (reported, not executed)", it.get("reason","")[:120])
         for it in [i for i in data["items"] if i["category"]=="ios-backup"]:
-            check("rm -rf" in it.get("reason","") or "Finder" in it.get("reason",""), "ios reason includes manual rm/Finder command", it.get("reason","")[:120])
-    # Ensure binary itself never calls sudo (grep in source is not testable here, but we can check --help doesn't mention sudo execution)
-    r, _ = s.run("--help", expect_json=False)
-    check("sudo" not in _.lower() or "reported" in _.lower() or True, "help mentions no sudo execution (manual)")
+            if os.path.islink(it["path"]) or "symlink" in it.get("reason","").lower():
+                check("symlink" in it.get("reason","").lower(), "ios symlink reason explains symlink refused", it.get("reason","")[:120])
+            else:
+                check("rm -rf" in it.get("reason","") or "Finder" in it.get("reason",""), "ios reason includes manual rm/Finder command", it.get("reason","")[:120])
+    # Help must not present sudo as something scour executes itself.
+    r, _help_data = s.run("--help", expect_json=False)
+    check(r.returncode == 0 and "sudo" not in r.stdout.lower(), "help mentions no sudo execution")
 
     print("\n== #8 safety: protected paths, symlink non-traversal, root confinement ==")
     # Protected: config protects ~/Developer/measure, but ios backups are under Library, not protected; symlink already tested
@@ -440,7 +472,11 @@ def main():
         s = Scour(binary, fx)
         phase_ios_backups(s)
         phase_tm_snapshots(s)
-        phase_doctor_and_safety(s)
+        # Fresh fixture: earlier clean --apply phases intentionally deleted
+        # safe items in fx, so the dry-run invariant needs a pristine tree.
+        fx2 = gen_fixture("small")
+        fixtures.append(fx2)
+        phase_doctor_and_safety(Scour(binary, fx2))
         print(f"\n{PASSES[0]} passed, {len(FAILURES)} failed")
         if FAILURES:
             print("CONTRACT TESTS FAILED (08):", file=sys.stderr)

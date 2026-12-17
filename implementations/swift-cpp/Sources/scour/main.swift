@@ -419,7 +419,14 @@ func collectItems(
         item.reportOnly = cand.category.isReportOnly
         // iOS backup metadata: fail-soft per-item, never guess (issue #8).
         if cand.category == .iosBackup {
-            let (dn, dnKnown, bd, bdKnown, _) = IOSBackupScanner.parseInfoPlist(backupPath: cand.path)
+            let meta: (String?, Bool, String?, Bool, String?)
+            if cand.isSymlink {
+                // Symlink candidate: never follow it or read through it.
+                meta = (nil, false, nil, false, "symlink backup; metadata not read")
+            } else {
+                meta = IOSBackupScanner.parseInfoPlist(backupPath: cand.path)
+            }
+            let dn = meta.0, dnKnown = meta.1, bd = meta.2, bdKnown = meta.3
             item.deviceName = dn
             item.deviceNameKnown = dnKnown
             item.backupDate = bd

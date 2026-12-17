@@ -12,7 +12,15 @@ enum IOSBackupScanner {
     /// Returns (deviceName, deviceNameKnown, backupDateRFC3339, backupDateKnown, errorMessage?)
     /// Never guesses: if plist unreadable or keys missing, returns nil for those fields and known=false.
     static func parseInfoPlist(backupPath: String) -> (String?, Bool, String?, Bool, String?) {
+        // Never follow symlinks: a symlink backup (or symlinked Info.plist) is
+        // reported as unknown metadata, not read through its target.
+        guard !ScourPaths.isSymlink(backupPath) else {
+            return (nil, false, nil, false, "symlink backup; metadata not read")
+        }
         let plistPath = backupPath + "/Info.plist"
+        guard !ScourPaths.isSymlink(plistPath) else {
+            return (nil, false, nil, false, "symlinked Info.plist not read")
+        }
         guard let data = FileManager.default.contents(atPath: plistPath) else {
             return (nil, false, nil, false, "Info.plist not readable")
         }
@@ -45,8 +53,10 @@ enum IOSBackupScanner {
                         backupDateStr = BackupISO8601.string(from: parsed)
                         backupKnown = true
                         break
-                    } else if !s.isEmpty {
-                        backupDateStr = s // report raw string but mark known true? better mark unknown and surfac raw
+                    } else {
+                        // Unparseable date string: fail soft to unknown; never
+                        // emit an unverified raw value as a date.
+                        backupDateStr = nil
                         backupKnown = false
                         break
                     }
