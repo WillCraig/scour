@@ -1,9 +1,15 @@
 name: CI
 
+# CI policy (Dec 17, 2026): for this private app the local T3 gate is the PR
+# gate. CI runs on push to main, nightly, and manual dispatch only —
+# never on pull_request. Any future XCUI/UI job must be
+# schedule/workflow_dispatch only.
 on:
   push:
     branches: [main]
-  pull_request:
+  schedule:
+    # Nightly at 07:17 UTC — 02:17 EST / 03:17 EDT — off the hour.
+    - cron: "17 7 * * *"
   workflow_dispatch:
 
 permissions:
@@ -11,7 +17,9 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded non-main runs only; pushes and the nightly schedule run
+  # on refs/heads/main and must never cancel each other.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   macos-build-and-contract-tests:
