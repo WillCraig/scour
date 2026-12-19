@@ -301,6 +301,39 @@ func byteOrderLess(_ a: String, _ b: String) -> Bool {
     Array(a.utf8).lexicographicallyPrecedes(Array(b.utf8))
 }
 
+/// For each path, the index of its nearest containing path in the same list
+/// (lexical ancestry after the same normalization `ScourPaths.isInside`
+/// uses), or nil when no other path contains it. Walks normalized parent
+/// components once per path: O(n * depth) instead of the previous pairwise
+/// O(n^2) `isInside` scan (which dominated large scans with thousands of
+/// global candidates such as orphan-leftover entries).
+func nearestContainingIndices(for paths: [String]) -> [Int?] {
+    let normalized = paths.map { ScourPaths.normalize($0) }
+    var indexByNormalized: [String: Int] = [:]
+    for (idx, p) in normalized.enumerated() where indexByNormalized[p] == nil {
+        indexByNormalized[p] = idx
+    }
+    var result = [Int?](repeating: nil, count: paths.count)
+    for idx in paths.indices {
+        let child = normalized[idx]
+        if child == "/" { continue }
+        var cursor = child
+        while cursor != "/" {
+            guard let slash = cursor.lastIndex(of: "/"), slash != cursor.startIndex else { break }
+            let parent = String(cursor[..<slash])
+            if let ancestorIdx = indexByNormalized[parent], ancestorIdx != idx {
+                result[idx] = ancestorIdx
+                break
+            }
+            cursor = parent
+        }
+        if result[idx] == nil, let rootIdx = indexByNormalized["/"], rootIdx != idx {
+            result[idx] = rootIdx
+        }
+    }
+    return result
+}
+
 func collectItems(
     opts: Options, config: ScourConfig, roots: [String], enabled: [Category],
     includeGlobal: Bool, freshBuildDays: Int,
@@ -376,13 +409,9 @@ func collectItems(
     // final non-contained total. Final JSON containment is recomputed
     // by markContained over the surviving items below.
     var containedCandidatePaths = Set<String>()
-    for cand in discovery.candidates {
-        for other in discovery.candidates where other.path != cand.path {
-            if ScourPaths.isInside(child: cand.path, parent: other.path) {
-                containedCandidatePaths.insert(cand.path)
-                break
-            }
-        }
+    let candidateContainers = nearestContainingIndices(for: discovery.candidates.map(\.path))
+    for (idx, cand) in discovery.candidates.enumerated() where candidateContainers[idx] != nil {
+        containedCandidatePaths.insert(cand.path)
     }
     reporter.phaseProgress("git-check", currentPath: roots.first)
 
@@ -572,17 +601,9 @@ func collectItems(
 /// totals (no double-counting), and containment then decides the
 /// *effective* verdict (see `applyContainmentSafety`).
 func markContained(_ items: inout [Item]) {
+    let nearest = nearestContainingIndices(for: items.map(\.path))
     for i in items.indices {
-        var nearest: String? = nil
-        for j in items.indices where j != i {
-            let ancestor = items[j].path
-            if ScourPaths.isInside(child: items[i].path, parent: ancestor), ancestor != items[i].path {
-                if nearest == nil || ancestor.count > nearest!.count {
-                    nearest = ancestor
-                }
-            }
-        }
-        items[i].containedBy = nearest
+        items[i].containedBy = nearest[i].map { items[$0].path }
     }
     applyContainmentSafety(&items)
 }

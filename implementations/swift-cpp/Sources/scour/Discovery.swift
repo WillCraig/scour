@@ -123,12 +123,15 @@ struct Discovery {
     var candidates: [Candidate] = []
     var errors: [ScourErrorEntry] = []
     var repoRoots: [String] = []
+    /// O(1) duplicate suppression for `add` (thousands of global candidates
+    /// made the previous linear `candidates.contains` scan quadratic).
+    private var candidatePaths: Set<String> = []
     /// Optional per-directory heartbeat during `scanRoot` (used by the
     /// `--progress` stream; the receiver throttles and coarsens).
     var onDirectory: ((String) -> Void)? = nil
 
     mutating func add(path: String, category: Category) {
-        if candidates.contains(where: { $0.path == path }) { return }
+        if !candidatePaths.insert(path).inserted { return }
         candidates.append(Candidate(path: path, category: category, isSymlink: ScourPaths.isSymlink(path)))
     }
 

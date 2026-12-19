@@ -87,6 +87,10 @@ final class SafetyEvaluator: @unchecked Sendable {
     let deviceSupportNewestVersion: [Int]?
     let simulatorFloorDays: Int
     let xctestFloorDays: Int
+    /// Known global bases are fixed for the evaluator's lifetime; compute
+    /// once instead of rebuilding the array (and re-concatenating paths)
+    /// for every candidate verdict.
+    private let knownBasePaths: [String]
     /// Lazily built once per evaluator instance. Scan and deletion-time
     /// re-check use separate evaluator instances, so apply re-reads the
     /// installed-app inventory and running-app state fresh (invariant 7).
@@ -106,6 +110,22 @@ final class SafetyEvaluator: @unchecked Sendable {
         self.deviceSupportNewestVersion = deviceSupportNewestVersion
         self.simulatorFloorDays = simulatorFloorDays
         self.xctestFloorDays = xctestFloorDays
+        self.knownBasePaths = [
+            home + "/Library/Developer/Xcode/DerivedData",
+            home + "/Library/Developer/CoreSimulator",
+            home + "/Library/Developer/Xcode/iOS DeviceSupport",
+            home + "/Library/Developer/Xcode/XCTestDevices",
+            home + "/Library/Caches",
+            home + "/Library/Application Support/MobileSync",
+            home + "/Library/Logs",
+            home + "/.cargo",
+            home + "/.npm",
+            home + "/Library/pnpm",
+            home + "/.cache",
+            home + "/.gradle",
+            home + "/.m2",
+            home + "/.bun",
+        ] + scratchDirs
     }
 
     /// Evaluate git guards for `repos` concurrently (bounded by GCD's pool)
@@ -124,22 +144,7 @@ final class SafetyEvaluator: @unchecked Sendable {
     }
 
     func knownBases() -> [String] {
-        [
-            home + "/Library/Developer/Xcode/DerivedData",
-            home + "/Library/Developer/CoreSimulator",
-            home + "/Library/Developer/Xcode/iOS DeviceSupport",
-            home + "/Library/Developer/Xcode/XCTestDevices",
-            home + "/Library/Caches",
-            home + "/Library/Application Support/MobileSync",
-            home + "/Library/Logs",
-            home + "/.cargo",
-            home + "/.npm",
-            home + "/Library/pnpm",
-            home + "/.cache",
-            home + "/.gradle",
-            home + "/.m2",
-            home + "/.bun",
-        ] + scratchDirs
+        knownBasePaths
     }
 
     /// Returns (safe, reason). Fail-closed: any check that cannot be
