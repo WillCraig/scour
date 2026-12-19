@@ -16,6 +16,15 @@ no real processes or paths are touched. Proves:
 - Deletion-time re-check re-reads the process table and uses the same
   mapping (a safe scan is refused if the mapped process appears before
   apply), for both library-caches and browser-cache.
+- Self-match guards: scour's own PID and ancestor chain are excluded from
+  the process scan; unknown-name matching is executable/bundle-aware so
+  argv filenames (e.g. selection-canary2-deno-20261219.json) do not count.
+  Real deno executables, matching .app bundles, and narrow interpreter
+  scripts still refuse; editor/grep/shell mentions do not. Both scan-time
+  and deletion-time re-checks use the same provider path.
+- Internal symlink deletion pin: a deno cache containing a symlink to an
+  outside VDM deno file is sized without outside bytes and apply unlinks
+  the symlink while leaving the outside target intact.
 
 Usage: bench/contract-tests-10-running-app-mapping [--binary PATH]
    env: SCOUR_BIN overrides the default binary location.
@@ -62,10 +71,11 @@ if queue:
         data = ""
 else:
     data = open(state).read() if state and os.path.exists(state) else ""
+self_pid = str(os.getppid())
 for line in data.splitlines():
     line = line.strip()
     if line:
-        print(line)
+        print(line.replace("__SELF_PID__", self_pid))
 sys.exit(0)
 '''
 
@@ -88,6 +98,7 @@ CACHES = [
     "company.thebrowser.Browser",
     "com.vendor.Cryptic",
     "UnknownApp",
+    "deno",
 ]
 
 
@@ -194,6 +205,10 @@ def check_status(fx, items, unsafe_names, label):
     it = fx.by_name(items, "UnknownApp")
     check(it is not None and it.get("safe") is True,
           f"{label}: unrelated UnknownApp stays safe", str(it))
+    if "deno" not in unsafe_names:
+        it = fx.by_name(items, "deno")
+        check(it is not None and it.get("safe") is True,
+              f"{label}: unrelated deno cache stays safe", str(it))
 
 
 def phase_scan_mappings(fx):
@@ -348,6 +363,208 @@ def phase_deletion_recheck(fx):
           "unselected Safari cache untouched by targeted apply")
 
 
+def age_tree_old(root, old):
+    # Age all regular/dir entries and symlinks (without following links).
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in filenames:
+            p = os.path.join(dirpath, name)
+            os.utime(p, (old, old), follow_symlinks=False)
+        for name in dirnames:
+            p = os.path.join(dirpath, name)
+            os.utime(p, (old, old), follow_symlinks=False)
+    os.utime(root, (old, old), follow_symlinks=False)
+
+
+def phase_process_identity_self_and_argv(fx):
+    print("== process identity: self/ancestor exclusion + argv-aware matching ==")
+    # Exact canary shape: a NON-ancestor launcher shell has the selection /
+    # preview filename containing "deno" in its command line.
+    fx.set_state([
+        "/usr/bin/unrelatedd --serve",
+        "424101 1 /bin/zsh -c 'cat selection-canary2-deno-20261219.json; preview-canary2-deno'",
+        "424102 1 /bin/sh /path/launcher.sh selection-canary2-deno-20261219.json",
+    ])
+    items = scan_library(fx, "canary-argv-nonancestor")
+    it = fx.by_name(items, "deno")
+    check(it is not None and it.get("safe") is True,
+          "non-ancestor shell with deno filename in argv does NOT refuse deno cache", str(it))
+
+    # Editor/grep/open mentioning the token/path or app bundle as argv.
+    fx.set_state([
+        "424103 1 /Applications/TextEdit.app/Contents/MacOS/TextEdit /Users/w/Library/Caches/deno/foo",
+        "424104 1 /usr/bin/grep deno /tmp/notes.txt",
+        "424105 1 /usr/bin/open /Applications/Deno.app",
+    ])
+    items = scan_library(fx, "editor-grep-argv")
+    it = fx.by_name(items, "deno")
+    check(it is not None and it.get("safe") is True,
+          "editor/grep/open merely mentioning deno as argv does NOT refuse deno cache", str(it))
+
+    # Own PID excluded even when its command line is a real deno executable.
+    fx.set_state([
+        "__SELF_PID__ 1 /opt/homebrew/bin/deno run /tmp/self-launcher.ts",
+    ])
+    items = scan_library(fx, "own-pid-excluded")
+    it = fx.by_name(items, "deno")
+    check(it is not None and it.get("safe") is True,
+          "scour own PID excluded from running-app scan", str(it))
+
+    # Ancestor chain excluded: parent/grandparent rows would otherwise
+    # match a real deno executable or the launcher shell command.
+    fx.set_state([
+        "__SELF_PID__ 424200 /usr/bin/unrelatedd --serve",
+        "424200 424199 /opt/homebrew/bin/deno run /tmp/ancestor-daemon.ts",
+        "424199 1 /bin/zsh -c 'launch selection-canary2-deno-20261219.json'",
+    ])
+    items = scan_library(fx, "ancestor-chain-excluded")
+    it = fx.by_name(items, "deno")
+    check(it is not None and it.get("safe") is True,
+          "scour ancestor chain excluded from running-app scan", str(it))
+
+    # Real detections still refuse: executable basename equal to token.
+    fx.set_state(["424201 1 /opt/homebrew/bin/deno run /tmp/main.ts"])
+    items = scan_library(fx, "real-deno-binary")
+    it = fx.by_name(items, "deno")
+    check(it is not None and it.get("safe") is False and "running" in it.get("reason", "").lower(),
+          "real /opt/homebrew/bin/deno executable refuses deno cache", str(it))
+
+    # Executable inside a matching .app bundle counts even when the
+    # executable basename differs from the bundle/cache token.
+    fx.set_state(["424202 1 /Applications/Deno.app/Contents/MacOS/DenoHelper"])
+    items = scan_library(fx, "deno-app-bundle-helper")
+    it = fx.by_name(items, "deno")
+    check(it is not None and it.get("safe") is False,
+          "executable inside matching Deno.app bundle refuses deno cache", str(it))
+
+    # Unknown bare app name inside matching .app bundle too.
+    fx.set_state(["424203 1 /Applications/UnknownApp.app/Contents/MacOS/some-helper"])
+    items = scan_library(fx, "unknown-app-bundle-helper")
+    it = fx.by_name(items, "UnknownApp")
+    check(it is not None and it.get("safe") is False,
+          "matching .app bundle refuses UnknownApp cache even with helper basename", str(it))
+
+    # Known mapping (PR #31) still refuses while Xcode runs (DeveloperTools
+    # was already exercised above; use its sibling mapped cache still present).
+    fx.set_state(["424204 1 /Applications/Xcode.app/Contents/MacOS/Xcode"])
+    items = scan_library(fx, "xcode-mapping-preserved")
+    it = fx.by_name(items, "com.apple.dt.Xcode")
+    check(it is not None and it.get("safe") is False,
+          "known Xcode mapping still refuses while Xcode runs", str(it))
+
+    # Interpreter-invoked narrow script identity: exact script name/stem
+    # counts, while -c code and filename substrings do not.
+    fx.set_state(["424205 1 /usr/bin/python3 /Users/x/bin/deno"])
+    items = scan_library(fx, "interpreter-exact-script")
+    it = fx.by_name(items, "deno")
+    check(it is not None and it.get("safe") is False,
+          "interpreter running exact script basename 'deno' refuses deno cache", str(it))
+    fx.set_state([
+        "424206 1 /usr/bin/python3 -c 'import deno'",
+        "424207 1 /usr/bin/python3 /path/selection-canary2-deno-20261219.json",
+        "424208 1 /usr/bin/node /path/deno_app.js",
+    ])
+    items = scan_library(fx, "interpreter-code-argv")
+    it = fx.by_name(items, "deno")
+    check(it is not None and it.get("safe") is True,
+          "interpreter -c code / filename substring argv does NOT refuse deno cache", str(it))
+
+    print("== deletion-time re-check uses same self/ancestor + argv guards ==")
+    deno = fx.p("deno")
+    # Recreate a clean safe deno fixture cache (earlier phases never delete it).
+    shutil.rmtree(deno, ignore_errors=True)
+    write(os.path.join(deno, "data.bin"), "deno cache\n", OLD)
+    os.utime(deno, (OLD, OLD))
+
+    # Queue: scan sees safe; deletion re-check sees own PID as deno and a
+    # non-ancestor shell mentioning the selection filename. Both are
+    # ignored, so the deletion still succeeds.
+    fx.set_queue([
+        ["/usr/bin/unrelatedd --serve"],
+        ["__SELF_PID__ 1 /opt/homebrew/bin/deno run /tmp/self-delete.ts",
+         "424210 1 /bin/zsh -c 'cat selection-canary2-deno-20261219.json'"],
+    ])
+    r, data = fx.run("clean", "--json", "--apply", "--include-global-caches",
+                     "--category", "library-caches", "--path", deno,
+                     queue=fx.ps_queue)
+    check(r.returncode == 0, "self/argv-only deletion re-check exits 0",
+          f"rc={r.returncode} stderr={r.stderr[:200]}")
+    check(not os.path.lexists(deno), "deno cache deleted after clean re-check")
+    count_path = fx.ps_queue + ".count"
+    calls = int(open(count_path).read().strip()) if os.path.exists(count_path) else 0
+    check(calls >= 2, "deletion re-check queried fresh process table", f"calls={calls}")
+
+    # Deletion-time flip to a REAL deno process still refuses.
+    write(os.path.join(deno, "data.bin"), "deno cache\n", OLD)
+    os.utime(deno, (OLD, OLD))
+    fx.set_queue([
+        ["/usr/bin/unrelatedd --serve"],
+        ["424211 1 /opt/homebrew/bin/deno run /tmp/flip.ts"],
+    ])
+    r, data = fx.run("clean", "--json", "--apply", "--include-global-caches",
+                     "--category", "library-caches", "--path", deno,
+                     queue=fx.ps_queue)
+    check(r.returncode == 1, "real-deno deletion flip exits 1", f"rc={r.returncode}")
+    check(os.path.lexists(deno), "deno cache SURVIVES deletion-time flip to real deno")
+    if data:
+        msgs = [e.get("message", "") for e in data.get("errors", [])]
+        check(any("skipped at deletion time" in m and "running" in m.lower() for m in msgs),
+              "real-deno deletion flip reports running refusal", str(msgs))
+
+
+def phase_internal_symlink_pin(fx):
+    print("== internal symlink deletion + sizing pin (deno -> outside VDM) ==")
+    deno = fx.p("deno")
+    shutil.rmtree(deno, ignore_errors=True)
+    outside_dir = os.path.join(fx.home, "Library", "Application Support", "VDM", "bin")
+    os.makedirs(outside_dir, exist_ok=True)
+    outside_file = os.path.join(outside_dir, "deno")
+    outside_content = b"OUTSIDE-VDM-DENO-SENTINEL-" * 8192
+    with open(outside_file, "wb") as fh:
+        fh.write(outside_content)
+    os.utime(outside_file, (OLD, OLD))
+
+    write(os.path.join(deno, "data.bin"), "deno cache\n", OLD)
+    link_dir = os.path.join(deno, "node_compat_bin")
+    os.makedirs(link_dir, exist_ok=True)
+    link = os.path.join(link_dir, "node")
+    # Relative link from ~/Library/Caches/deno/node_compat_bin to
+    # ~/Library/Application Support/VDM/bin/deno (mirrors live deno cache).
+    os.symlink("../../../Application Support/VDM/bin/deno", link)
+    age_tree_old(deno, OLD)
+
+    fx.set_state(["/usr/bin/unrelatedd --serve"])
+    r, data = fx.run("scan", "--json", "--include-global-caches", "--category", "library-caches")
+    check(r.returncode == 0 and data is not None, "symlink-pin scan exits 0",
+          f"rc={r.returncode} stderr={r.stderr[:200]}")
+    items = (data or {}).get("items", [])
+    it = fx.by_name(items, "deno")
+    check(it is not None and it.get("safe") is True,
+          "deno cache with outside symlink is safe when app not running", str(it))
+    if it is not None:
+        check(it.get("bytes", 0) < len(outside_content),
+              "sizing does not count outside symlink target bytes",
+              f"item_bytes={it.get('bytes')} outside={len(outside_content)}")
+        check(it.get("file_count") == 1,
+              "sizing counts only the in-target regular file, not the symlink target",
+              f"file_count={it.get('file_count')}")
+    check(os.path.islink(link), "fixture symlink present before apply")
+    check(os.path.exists(outside_file), "outside target present before apply")
+
+    r, data = fx.run("clean", "--json", "--apply", "--include-global-caches",
+                     "--category", "library-caches", "--path", deno)
+    check(r.returncode == 0, "symlink-pin apply exits 0",
+          f"rc={r.returncode} stderr={r.stderr[:200]} errors={(data or {}).get('errors')}")
+    check(not os.path.lexists(deno), "deno cache (including internal symlink) unlinked")
+    check(os.path.exists(outside_file), "outside symlink target file intact after apply")
+    with open(outside_file, "rb") as fh:
+        check(fh.read() == outside_content, "outside symlink target content not followed/deleted")
+    if data:
+        freed = data.get("summary", {}).get("freed_bytes", 0)
+        check(freed < len(outside_content),
+              "freed_bytes does not include outside symlink target bytes",
+              f"freed={freed} outside={len(outside_content)}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", default=os.environ.get("SCOUR_BIN"))
@@ -368,6 +585,8 @@ def main():
         phase_scan_mappings(fx)
         phase_browser_mapping(fx)
         phase_deletion_recheck(fx)
+        phase_process_identity_self_and_argv(fx)
+        phase_internal_symlink_pin(fx)
     finally:
         fx.cleanup()
     print(f"\n{PASSES[0]} passed, {len(FAILURES)} failed")
