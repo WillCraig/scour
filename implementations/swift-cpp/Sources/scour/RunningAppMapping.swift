@@ -3,7 +3,8 @@ import Foundation
 /// Shared process/argv matching for running-app refusal.
 ///
 /// The historical library-caches check matched the cache directory basename
-/// and its tokens against `ps -axo command=`. That misses bundle-id-shaped
+/// and its tokens against the process command line (`ps -axo pid=,ppid=,command=`).
+/// That misses bundle-id-shaped
 /// caches whose owning process has a different name (e.g.
 /// `com.apple.DeveloperTools` vs `Xcode.app/Contents/MacOS/Xcode`, or
 /// `JetBrains` vs `IntelliJ IDEA.app/.../idea`). This catalog adds an
