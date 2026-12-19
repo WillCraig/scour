@@ -71,6 +71,21 @@ struct ScanFilters: Codable {
     }
 }
 
+struct SimulatorEvidence: Codable, Hashable {
+    var udid: String
+    var state: String?
+    var stateKnown: Bool?
+    var lastUsedAt: String?
+    var runtime: String?
+    var name: String?
+
+    enum CodingKeys: String, CodingKey {
+        case udid, state, runtime, name
+        case stateKnown = "state_known"
+        case lastUsedAt = "last_used_at"
+    }
+}
+
 struct ScanItem: Codable, Identifiable, Hashable {
     var path: String
     var category: String
@@ -84,6 +99,21 @@ struct ScanItem: Codable, Identifiable, Hashable {
     var pruneOnly: Bool?
     var selected: Bool?
     var deleted: Bool?
+    // Report-only / v1.1 / #5 presentation extras (all optional so older
+    // schema_version 1 items still decode cleanly).
+    var reportOnly: Bool? = nil
+    var simulator: SimulatorEvidence? = nil
+    var browser: String? = nil
+    var browserRunning: Bool? = nil
+    var installerType: String? = nil
+    var deviceName: String? = nil
+    var backupDate: String? = nil
+    var snapshotName: String? = nil
+    var snapshotSizeKnown: Bool? = nil
+    // #24 orphan-leftover presentation extras (never an uninstaller).
+    var ownerAppName: String? = nil
+    var ownerBundleID: String? = nil
+    var matchBasis: String? = nil
 
     var id: String { path }
 
@@ -91,6 +121,13 @@ struct ScanItem: Codable, Identifiable, Hashable {
     /// as protected (and they are never selectable: `safe == false`).
     var isProtected: Bool {
         reason.hasPrefix("protected by config rule") || reason.hasPrefix("contains protected path")
+    }
+
+    /// Report-only categories (ios-backup, time-machine-snapshot) are
+    /// always visible for reporting but never selectable for deletion,
+    /// even defensively if an engine sent `safe: true`.
+    var isReportOnly: Bool {
+        reportOnly == true || CategoryCatalog.isReportOnly(category)
     }
 
     /// Display path: last two components (item + parent) — coarse, like
@@ -103,10 +140,21 @@ struct ScanItem: Codable, Identifiable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case path, category, bytes, safe, reason, scope, selected, deleted
+        case simulator, browser
         case fileCount = "file_count"
         case ageDays = "age_days"
         case containedBy = "contained_by"
         case pruneOnly = "prune_only"
+        case reportOnly = "report_only"
+        case browserRunning = "browser_running"
+        case installerType = "installer_type"
+        case deviceName = "device_name"
+        case backupDate = "backup_date"
+        case snapshotName = "snapshot_name"
+        case snapshotSizeKnown = "snapshot_size_known"
+        case ownerAppName = "owner_app_name"
+        case ownerBundleID = "owner_bundle_id"
+        case matchBasis = "match_basis"
     }
 }
 

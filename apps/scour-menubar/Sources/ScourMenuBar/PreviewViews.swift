@@ -81,19 +81,43 @@ struct PreviewView: View {
     @ViewBuilder
     private func categorySection(_ group: CategoryGroup, preview: PreviewSelection) -> some View {
         let selectable = preview.selectableItems(inCategory: group.category)
+        let reportOnly = group.isReportOnly
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                Toggle("", isOn: Binding(
-                    get: { preview.isCategoryChecked(group.category) },
-                    set: { vm.previewSetCategory(group.category, checked: $0) }))
-                    .toggleStyle(.checkbox)
-                    .labelsHidden()
-                    .disabled(selectable.isEmpty)
-                    .help(selectable.isEmpty ? "No safe items in this category" : "Select all safe items in \(group.category)")
-                Text(group.category).font(.subheadline).bold()
+                if reportOnly {
+                    Image(systemName: "eye.fill")
+                        .foregroundStyle(.purple)
+                        .font(.caption)
+                        .frame(width: 16)
+                } else {
+                    Toggle("", isOn: Binding(
+                        get: { preview.isCategoryChecked(group.category) },
+                        set: { vm.previewSetCategory(group.category, checked: $0) }))
+                        .toggleStyle(.checkbox)
+                        .labelsHidden()
+                        .disabled(selectable.isEmpty)
+                        .help(selectable.isEmpty ? "No safe items in this category" : "Select all safe items in \(group.label)")
+                }
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(group.label).font(.subheadline).bold()
+                    Text(group.category).font(.caption2).monospaced().foregroundStyle(.secondary)
+                }
+                if reportOnly {
+                    Text("Report-only")
+                        .font(.caption2).bold().foregroundStyle(.purple)
+                }
                 Spacer()
-                Text("\(selectable.filter { preview.isSelected(path: $0.path) }.count)/\(selectable.count) safe selected · \(ScourFormat.bytes(group.totalBytes))")
-                    .font(.caption2).foregroundStyle(.secondary)
+                if reportOnly {
+                    Text("\(group.items.count) items · \(ScourFormat.bytes(group.totalBytes)) · never deletable")
+                        .font(.caption2).foregroundStyle(.secondary)
+                } else {
+                    Text("\(selectable.filter { preview.isSelected(path: $0.path) }.count)/\(selectable.count) safe selected · \(ScourFormat.bytes(group.totalBytes))")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            if reportOnly {
+                Text("Report-only category: shown for reporting only, never selectable and never deleted.")
+                    .font(.caption2).foregroundStyle(.purple)
             }
             ForEach(group.items) { item in
                 if PreviewSelection.isSelectable(item) {
@@ -110,14 +134,16 @@ struct PreviewView: View {
                     .help(item.path)
                 } else {
                     HStack(alignment: .top, spacing: 6) {
-                        Image(systemName: item.isProtected ? "shield.fill" : "lock.fill")
-                            .foregroundStyle(item.isProtected ? .orange : .secondary)
+                        Image(systemName: item.isReportOnly ? "eye.fill" : (item.isProtected ? "shield.fill" : "lock.fill"))
+                            .foregroundStyle(item.isReportOnly ? .purple : (item.isProtected ? .orange : .secondary))
                             .font(.caption)
                             .frame(width: 16)
                         itemLabels(item)
                         Spacer(minLength: 8)
                         VStack(alignment: .trailing, spacing: 1) {
-                            Text("Locked").font(.caption2).bold().foregroundStyle(.orange)
+                            Text(item.isReportOnly ? "Report-only" : "Locked")
+                                .font(.caption2).bold()
+                                .foregroundStyle(item.isReportOnly ? .purple : .orange)
                             Text(ScourFormat.bytes(item.bytes)).font(.caption2).foregroundStyle(.secondary)
                         }
                     }

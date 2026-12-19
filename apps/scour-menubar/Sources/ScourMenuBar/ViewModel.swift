@@ -76,6 +76,7 @@ struct ConfirmModel: Equatable {
     var countedBytes: UInt64
     var grossBytes: UInt64
     var selectionFilePath: String
+    var options: EngineScanOptions = EngineScanOptions()
 }
 
 struct CompletionSummary: Equatable {
@@ -113,6 +114,13 @@ final class ScourViewModel: ObservableObject {
     @Published var auditEntries: [AuditEntry] = []
     @Published var launchState: LaunchAtLoginState = .disabled
     @Published var launchErrorMessage: String?
+
+    /// Category opt-ins mirroring the CLI. Everything defaults off:
+    /// v1.1 categories are double opt-in, Trash is never default-on and
+    /// requires an explicit positive age rule.
+    @Published var scanPreferences = ScanPreferences()
+    @Published var trashAgeText: String = ""
+    private(set) var scanOptionsUsed: EngineScanOptions?
 
     let paths: AppPaths
     private let auditStore: AuditStore
@@ -153,9 +161,38 @@ final class ScourViewModel: ObservableObject {
 
     var isRunning: Bool { phase != .idle }
 
-    var canScan: Bool { isReady && !isRunning }
+    var canScan: Bool {
+        isReady && !isRunning && scanPreferences.validationError == nil
+    }
     var canClean: Bool {
-        canScan && (scanResult?.items.contains(where: { $0.safe }) == true)
+        canScan && (scanResult?.items.contains(where: { $0.safe && !$0.isReportOnly }) == true)
+    }
+
+    var scanValidationError: String? { scanPreferences.validationError }
+
+    func setIncludeGlobalCaches(_ on: Bool) {
+        scanPreferences.includeGlobalCaches = on
+    }
+
+    func setOptInCategory(_ id: String, enabled: Bool) {
+        guard CategoryCatalog.explicitOptInCategoryIDs.contains(id) else { return }
+        if enabled {
+            scanPreferences.enabledOptInCategories.insert(id)
+        } else {
+            scanPreferences.enabledOptInCategories.remove(id)
+        }
+    }
+
+    func setTrashEnabled(_ on: Bool) {
+        scanPreferences.trashEnabled = on
+        if on {
+            scanPreferences.trashAgeDays = Int(trashAgeText.trimmingCharacters(in: .whitespaces))
+        }
+    }
+
+    func setTrashAgeText(_ text: String) {
+        trashAgeText = text
+        scanPreferences.trashAgeDays = Int(text.trimmingCharacters(in: .whitespaces))
     }
 
     var statusTitle: String {
@@ -317,15 +354,21 @@ final class ScourViewModel: ObservableObject {
     // MARK: - scan (S3)
 
     func runScan() async {
+        if let validation = scanPreferences.validationError {
+            errorMessage = validation
+            return
+        }
         guard canScan, let client = makeClient() else { return }
+        let options = scanPreferences.engineOptions
         phase = .scanning
         progress = nil
         lastLiveError = nil
         errorMessage = nil
         defer { phase = .idle; activeClient = nil }
         do {
-            let (result, _) = try await client.scan(onEvent: eventHandler())
+            let (result, _) = try await client.scan(options: options, onEvent: eventHandler())
             scanResult = result
+            scanOptionsUsed = options
             completion = nil
             let record = LastScanRecord(result: result)
             lastScanRecord = record
@@ -362,11 +405,15 @@ final class ScourViewModel: ObservableObject {
         progress = nil
         sheetErrorMessage = nil
         defer { phase = .idle; activeClient = nil }
-        let scanSafePaths = scanResult.items.filter { $0.safe }.map(\.path).sorted()
+        // Re-run the engine's fresh dry-run with the exact same category,
+        // scope and age options that produced the scan (global/v1.1/Trash
+        // selections must remain discoverable and subject to the same rule).
+        let options = scanOptionsUsed ?? EngineScanOptions()
+        let scanSafePaths = scanResult.items.filter { $0.safe && !$0.isReportOnly }.map(\.path).sorted()
         do {
             let spec = SelectionFileSpec(paths: scanSafePaths)
             let url = try auditStore.writeSelectionFile(spec: spec, timestamp: scourTimestamp())
-            let (result, _) = try await client.cleanDryRun(selectionFile: url.path, onEvent: eventHandler())
+            let (result, _) = try await client.cleanDryRun(selectionFile: url.path, options: options, onEvent: eventHandler())
             preview = PreviewSelection(items: result.items)
             let byPath = Dictionary(uniqueKeysWithValues: result.items.map { ($0.path, $0) })
             previewRefusedCount = scanSafePaths.filter { path in
@@ -406,16 +453,18 @@ final class ScourViewModel: ObservableObject {
         phase = .scanning
         sheetErrorMessage = nil
         defer { phase = .idle; activeClient = nil }
+        let options = scanOptionsUsed ?? EngineScanOptions()
         do {
             let spec = SelectionFileSpec(paths: preview.sortedSelectedPaths)
             let url = try auditStore.writeSelectionFile(spec: spec, timestamp: scourTimestamp())
-            let (result, _) = try await client.cleanDryRun(selectionFile: url.path, onEvent: eventHandler())
-            let intended = result.items.filter { $0.selected == true && $0.safe }
+            let (result, _) = try await client.cleanDryRun(selectionFile: url.path, options: options, onEvent: eventHandler())
+            let intended = result.items.filter { $0.selected == true && $0.safe && !$0.isReportOnly }
             confirmModel = ConfirmModel(
                 items: intended,
                 countedBytes: ScanSummary.countedBytes(of: intended),
                 grossBytes: intended.reduce(UInt64(0)) { $0 + $1.bytes },
-                selectionFilePath: url.path)
+                selectionFilePath: url.path,
+                options: options)
             showConfirm = true
         } catch let e as EngineError {
             sheetErrorMessage = "Selection check failed: \(EngineGate.describe(e))"
@@ -451,7 +500,7 @@ final class ScourViewModel: ObservableObject {
 
     private func runApply(client: EngineClient, model: ConfirmModel) async {
         do {
-            let (result, output) = try await client.cleanApply(selectionFile: model.selectionFilePath, onEvent: eventHandler())
+            let (result, output) = try await client.cleanApply(selectionFile: model.selectionFilePath, options: model.options, onEvent: eventHandler())
             // Rebuild run state deterministically from the full ordered
             // event list returned by the client.
             var state = CleanRunState()
