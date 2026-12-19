@@ -52,6 +52,7 @@ RAW_FILES = {
     "mo_clean_stdout": "mo-clean.stdout.txt",
     "mo_clean_stderr": "mo-clean.stderr.txt",
     "mo_clean_list": "mo-clean-list.txt",
+    "mo_clean_list_original": "mo-clean-list.original.txt",
     "mo_purge_stdout": "mo-purge.stdout.txt",
     "mo_purge_stderr": "mo-purge.stderr.txt",
     "mo_purge_list": "mo-purge-export-list.txt",
@@ -359,7 +360,7 @@ def run_text(argv: Sequence[str], timeout: int = 15, env: Optional[dict] = None)
         return 127, "", str(e)
 
 
-def discover_mo_purge_roots(mo_bin: str, home: Path) -> List[str]:
+def discover_mo_purge_roots(mo_bin: str, home: Path, env: Optional[dict] = None) -> List[str]:
     """mo purge search roots: configured purge_paths if present, else help defaults."""
     roots: List[str] = []
     cfg = home / ".config/mole/purge_paths"
@@ -378,7 +379,7 @@ def discover_mo_purge_roots(mo_bin: str, home: Path) -> List[str]:
         # de-dup preserving order
         seen = set()
         return [r for r in roots if not (r in seen or seen.add(r))]
-    rc, out, _ = run_text([mo_bin, "purge", "--help"], timeout=15)
+    rc, out, _ = run_text([mo_bin, "purge", "--help"], timeout=15, env=env)
     if rc == 0:
         for line in out.splitlines():
             m = re.match(r"^\s*\*\s+(/\S.*?)\s*$", line)
@@ -415,24 +416,66 @@ def merged_pr_state(limit: int = 50) -> dict:
 
 
 def assert_safe_argv(name: str, argv: Sequence[str]) -> None:
-    """Hard safety gate: refuse anything that could mutate or prompt."""
+    """Hard safety gate: allow ONLY the exact dry-run argv shapes we construct.
+
+    Fail-closed allowlist: executable basename must be mo/scour, the
+    subcommand must match, `--flag=value` is parsed by its flag name, short
+    forms and unknown flags are rejected, and positional arguments are
+    refused. There is no generic shell mode.
+    """
     argv = list(argv)
-    forbidden = {"--apply", "--yes", "--permanent", "--with-data", "--selection-file", "--path"}
-    for a in argv:
-        if a in forbidden or a.startswith("--selection-file=") or a.startswith("--path="):
-            raise RuntimeError(f"refusing forbidden argument in {name}: {a}")
-    if name.startswith("mo "):
-        if "--dry-run" not in argv:
+    if not argv:
+        raise RuntimeError(f"refusing empty argv for {name}")
+    exe = os.path.basename(argv[0])
+
+    if name in ("mo clean", "mo purge", "mo installer"):
+        expected = name.split(" ", 1)[1]
+        if exe != "mo":
+            raise RuntimeError(f"refusing {name}: executable must be mo, got {argv[0]}")
+        if len(argv) < 2 or argv[1] != expected:
+            raise RuntimeError(f"refusing {name}: expected subcommand {expected}")
+        rest = argv[2:]
+        for a in rest:
+            if a != "--dry-run":
+                raise RuntimeError(f"refusing unapproved mo argument in {name}: {a}")
+        if "--dry-run" not in rest:
             raise RuntimeError(f"refusing {name}: --dry-run missing")
-        if name == "mo clean" and any(a in ("--whitelist", "--external") for a in argv):
-            raise RuntimeError("refusing mutating/interactive mo clean flag")
+        return
+
     if name == "scour":
+        if exe != "scour":
+            raise RuntimeError(f"refusing scour: executable must be scour, got {argv[0]}")
         if len(argv) < 2 or argv[1] not in ("clean", "scan"):
             raise RuntimeError("refusing non-scan/clean scour command")
+        allowed = {"--json", "--include-global-caches", "--category", "--root"}
+        forbidden = {"--apply", "--yes", "--permanent", "--with-data", "--selection-file",
+                     "--path", "--older-than", "--fresh-build-days", "--progress"}
+        i = 2
+        while i < len(argv):
+            a = argv[i]
+            if not a.startswith("-"):
+                raise RuntimeError(f"refusing positional argument in scour argv: {a}")
+            flag = a.split("=", 1)[0]
+            if flag in forbidden:
+                raise RuntimeError(f"refusing forbidden argument in scour: {a}")
+            if flag not in allowed:
+                raise RuntimeError(f"refusing unapproved scour argument: {a}")
+            if "=" in a:
+                if flag not in ("--category", "--root") or not a.split("=", 1)[1]:
+                    raise RuntimeError(f"refusing unexpected '=' form in scour argv: {a}")
+                i += 1
+                continue
+            if flag in ("--category", "--root"):
+                if i + 1 >= len(argv) or argv[i + 1].startswith("-") or argv[i + 1] == "":
+                    raise RuntimeError(f"missing value for {flag} in scour argv")
+                i += 2
+                continue
+            i += 1
         if "--json" not in argv:
             raise RuntimeError("scour command must request --json")
-    if any("sudo" in os.path.basename(a) for a in argv[:1]):
-        raise RuntimeError("refusing to launch sudo")
+        return
+
+    raise RuntimeError(f"refusing unknown command name: {name}")
 
 
 def _write_shims(shim_dir: Path) -> None:
@@ -478,6 +521,23 @@ def _run_capture(argv: List[str], out_path: Path, err_path: Path, timeout: int,
                 except Exception:
                     pass
             returncode = 124
+        except BaseException:
+            # Ctrl-C / SIGTERM / SIGHUP while waiting: never leave the child
+            # scanning in its own session; kill the process group, then let
+            # the caller's finally restore mo's preview list.
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+            raise
     duration = round(time.monotonic() - start_mono, 3)
     return {
         "start_utc": start_wall,
@@ -505,6 +565,12 @@ def cmd_collect(args: argparse.Namespace) -> int:
     if not os.access(scour_bin, os.X_OK):
         print(f"error: scour binary not executable: {scour_bin}\n"
               "build it first (serialized with /tmp/scour-build.lock)", file=sys.stderr)
+        return 2
+
+    categories = [c.strip() for c in (args.categories or "").split(",") if c.strip()]
+    unknown_categories = [c for c in categories if c not in ALL_KNOWN_CATEGORIES]
+    if unknown_categories:
+        print(f"error: unknown category id(s): {', '.join(unknown_categories)}", file=sys.stderr)
         return 2
 
     la = load_avg()
@@ -555,20 +621,22 @@ def cmd_collect(args: argparse.Namespace) -> int:
         "aborted": None,
     }
 
-    # Preflight metadata (help/version only; no scans, no sudo).
-    rc, ver, verr = run_text([mo_bin, "--version"], timeout=15)
+    # Preflight metadata (help/version only; no scans, no sudo). These run
+    # with the SAME sandboxed env as the main commands (PATH shim blocking
+    # sudo/osascript, NO_COLOR, TERM, MOLE_TEST_NO_AUTH, stdin /dev/null).
+    rc, ver, verr = run_text([mo_bin, "--version"], timeout=15, env=env)
     (out_dir / RAW_FILES["mo_version"]).write_text(ver + (("\n[stderr]\n" + verr) if verr else ""))
     meta["mo"]["version"] = extract_mo_version(ver + "\n" + verr)
-    _, help_out, _ = run_text([mo_bin, "--help"], timeout=15)
+    _, help_out, _ = run_text([mo_bin, "--help"], timeout=15, env=env)
     (out_dir / RAW_FILES["mo_help"]).write_text(help_out)
     for sub in ("clean", "purge", "installer"):
-        rc, out, _ = run_text([mo_bin, sub, "--help"], timeout=15)
+        rc, out, _ = run_text([mo_bin, sub, "--help"], timeout=15, env=env)
         meta["mo"]["help_flags"][sub] = {
             "returncode": rc,
             "has_dry_run": "--dry-run" in out,
             "help": out,
         }
-    rc, sver, sverr = run_text([scour_bin, "--version"], timeout=15)
+    rc, sver, sverr = run_text([scour_bin, "--version"], timeout=15, env=env)
     (out_dir / RAW_FILES["scour_version"]).write_text(sver + (("\n[stderr]\n" + sverr) if sverr else ""))
     meta["scour"]["version"] = sver.strip() or None
     for key, gargs in (("git_head", ["git", "rev-parse", "HEAD"]),
@@ -577,21 +645,33 @@ def cmd_collect(args: argparse.Namespace) -> int:
         rc, out, _ = run_text(gargs, timeout=10, env=env)
         meta["scour"][key] = out.strip() if rc == 0 else None
 
-    mo_roots = discover_mo_purge_roots(mo_bin, home)
+    mo_roots = discover_mo_purge_roots(mo_bin, home, env=env)
     meta["mo_purge_roots_count"] = len(mo_roots)
     meta["mo_purge_roots"] = mo_roots  # raw/local only
 
     # Back up mo's preview list (mo clean/purge write it even in dry-run).
+    # The original is also saved on disk in the untracked raw dir so even a
+    # hard crash (SIGKILL/power loss, where finally cannot run) leaves a
+    # manual-restore copy; SIGINT/SIGTERM/SIGHUP are handled and restore via
+    # finally. Nothing can protect against SIGKILL before this copy exists.
     preview_path = home / ".config/mole/clean-list.txt"
     preview_existed = preview_path.is_file()
     preview_backup = preview_path.read_bytes() if preview_existed else None
+    backup_file = out_dir / RAW_FILES["mo_clean_list_original"]
+    if preview_backup is not None:
+        backup_file.write_bytes(preview_backup)
+        try:
+            os.chmod(backup_file, 0o600)
+        except OSError:
+            pass
     meta["mo_clean_list"] = {
         "path": str(preview_path),
         "existed_before": preview_existed,
+        "backup_file": str(backup_file) if preview_backup is not None else None,
         "restored": False,
+        "residual_risk": "SIGKILL/power loss during the mo run can leave mo's preview list overwritten; original copy is in backup_file for manual restore.",
     }
 
-    categories = [c.strip() for c in (args.categories or "").split(",") if c.strip()]
     mo_commands: List[Tuple[str, List[str], dict]] = [
         ("mo clean", [mo_bin, "clean", "--dry-run"], {
             "stdout": RAW_FILES["mo_clean_stdout"],
@@ -624,6 +704,17 @@ def cmd_collect(args: argparse.Namespace) -> int:
         "mo installer": "mo installer --dry-run",
         "scour": scour_display,
     }
+
+    sig_prev: Dict[int, object] = {}
+
+    def _interrupt_handler(signum, _frame):
+        raise KeyboardInterrupt(f"terminated by signal {signum}")
+
+    for _sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        try:
+            sig_prev[_sig] = signal.signal(_sig, _interrupt_handler)
+        except (ValueError, OSError):
+            pass
 
     try:
         for name, argv, files in mo_commands:
@@ -696,6 +787,11 @@ def cmd_collect(args: argparse.Namespace) -> int:
         if blocked.is_file():
             meta["blocked_credential_helper_calls"] = blocked.read_text(errors="replace").splitlines()
         shutil.rmtree(shim_dir, ignore_errors=True)
+        for _sig, _prev in sig_prev.items():
+            try:
+                signal.signal(_sig, _prev)
+            except (ValueError, OSError):
+                pass
 
     meta["merged_prs_end"] = merged_pr_state()
     meta["host"]["load_after"] = load_avg()
@@ -1309,7 +1405,7 @@ def render_report(meta: dict, comp: dict, merged: List[int],
     lines.append("## Commands used")
     lines.append("")
     for cmd in meta.get("commands_display", []):
-        lines.append(f"- `{cmd}`")
+        lines.append(f"- `{clean(cmd)}`")
     lines.append("")
 
     commands = meta.get("commands") or []
@@ -1321,7 +1417,7 @@ def render_report(meta: dict, comp: dict, merged: List[int],
                      "Disk free before | Disk free after |")
         lines.append("|---|---|---|---:|---:|---|---|---|---|---|---|")
         for c in commands:
-            disp = c.get("display") or c.get("name") or "?"
+            disp = clean(c.get("display") or c.get("name") or "?")
             lb = c.get("load_before") or []
             la = c.get("load_after") or []
             def fmt3(v: list) -> str:
@@ -1611,9 +1707,13 @@ def cmd_report(args: argparse.Namespace) -> int:
         print(f"redacted report: {out_path}")
     else:
         print(report)
-    local_path = raw_dir / "local-details.md"
-    local_path.write_text(render_local_details(meta, comp, merged))
-    print(f"local details (untracked, contains paths): {local_path}", file=sys.stderr)
+    if args.local_details:
+        local_path = raw_dir / "local-details.md"
+        local_path.write_text(render_local_details(meta, comp, merged))
+        print(f"local details (untracked, contains paths): {local_path}", file=sys.stderr)
+    else:
+        print("local details not written (pass --local-details to write unredacted "
+              "local-details.md into the raw dir)", file=sys.stderr)
     return 0
 
 
@@ -1642,6 +1742,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     r = sub.add_parser("report", help="parse raw outputs and emit redacted report")
     r.add_argument("--raw", required=True, help="raw collect output dir")
     r.add_argument("--out", default="", help="redacted markdown output path (default stdout)")
+    r.add_argument("--local-details", action="store_true",
+                   help="also write unredacted local-details.md into the raw dir (opt-in)")
     r.add_argument("--merged-prs", default="",
                    help="override merged PR numbers for classification")
     r.set_defaults(func=cmd_report)

@@ -3,7 +3,7 @@
 - Collected (UTC): 2026-12-17T22:56:09Z → 2026-12-17T23:15:26Z
 - Host: macOS 27.0.1 / arm64
 - mo: Mole version 1.76.0
-- scour: scour 0.1.0 (engine source origin/main b4d24ed (verified SHA; built clean for this run); harness HEAD eccd4fcfeb9e76dd5f91ce1c0b0feb733888e237)
+- scour: scour 0.1.0 (engine source origin/main `b4d24ed`, verified SHA; built clean for this run; raw run used harness working tree at `eccd4fc`, later committed as `9b7cbd9` and rebased Dec 19 onto `c15b8b6` with review fixes — scorecard numbers below are the Dec 17 run before those fixes/engine #28)
 - Load 1/5/15 min: before [3.35, 9.61, 22.94] → after [22.69, 70.17, 50.72]
 - 1-min load during run (sampled max): 256.29
 - Disk free on /: before 22.18 GB → after 20.86 GB
@@ -233,6 +233,16 @@
 | git-worktree | False | 1.24 GB | unpushed commits in <path> |
 | gradle-cache | True | 1.24 GB | Gradle cache (<path>); regenerated on demand |
 
+## Follow-up disposition (2026-12-19)
+
+- **Genuine gap fixed:** `library-logs` missed 11 top-level regular log files (453 KB) directly under `~/Library/Logs` because enumeration accepted only directories/symlinks. Fixed in PR #28 (merged `c15b8b6`): direct-child regular files are now enumerated for `library-logs` only, with the same fail-closed guards (global scope, 30-day `library_logs_days` age gate, protected paths, symlink refusal, deletion-time re-check). Fixture/contract tests cover old-safe, fresh/protected/symlink refused, and apply. The scorecard above remains the historical Dec 17 run (before #28); a fresh run would list those files.
+- **Out of scope (documented, not implemented):**
+  - Clang module cache in temp (1.90 GB): lives under temp paths outside scour's explicitly enumerated global locations; scour intentionally does not search temp directories or add broad cleanup categories, and lowering guard/enumeration rules just to match mo was out of bounds.
+  - `Pods` (829.00 MB): dependency directory managed by CocoaPods, not a build artifact; deleting it breaks offline builds and is not an enumerated marker-based category. No project-local artifact category added.
+  - old `/Applications` app bundle version (784.80 MB): scour never modifies installed app bundles; the uninstaller is excluded by design.
+  - Other mo-only purge/general cleanup types (Ruby Bundler/gem caches, OpenCode cache, Python venv/`__pycache__`, `dist/`, `build/`, `.expo`, project `.gradle`, `.pytest_cache`): broader mo scope, not scour developer-artifact categories; left out rather than chasing parity by weakening safety or expanding deletion surface.
+- **Harness review fixes:** preflight calls now use the sandboxed env; `assert_safe_argv` is a fail-closed allowlist by executable/subcommand/flag; mo preview-list backup is persisted on disk and SIGINT/SIGTERM/SIGHUP restore via finally (SIGKILL residual risk documented); redacted report scrubs command display strings; `local-details.md` is opt-in (`--local-details`); unknown `--categories` are rejected.
+
 ## Behavior differences (not gaps)
 
 - mo clean defaults to moving files to Trash; scour never defaults to Trash (deletion only via `clean --apply` or explicit selection).
@@ -244,5 +254,5 @@
 ## Caveats
 
 - Dry-run scans are IO-heavy; machine load was recorded before/during/after when available. Do not read durations as a performance benchmark when load was busy.
-- Raw outputs and the local details file contain personal paths and are kept untracked under the raw output directory, never committed.
+- Raw outputs and the opt-in local details file (`--local-details`) contain personal paths and are kept untracked under the raw output directory, never committed.
 - Only repository-appropriate aggregate summaries appear in this redacted report.

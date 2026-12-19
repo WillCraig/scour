@@ -22,8 +22,13 @@ generic shell-exec mode.
     comparison categories for this run.
 - `mo clean`/`purge --dry-run` write a preview list to
   `~/.config/mole/clean-list.txt` even in dry-run. The collector backs up any
-  existing copy, copies the preview into the untracked raw dir, and restores
-  the original afterwards.
+  existing copy both in memory and as `mo-clean-list.original.txt` (0600) in
+  the untracked raw dir, copies the preview into the raw dir, and restores the
+  original in a `finally` block. `SIGINT`/`SIGTERM`/`SIGHUP` are converted to
+  an exception so that restore runs and the child process group is killed.
+  Residual risk: `SIGKILL` or power loss during the mo run cannot run cleanup
+  and may leave the preview list overwritten; the on-disk original copy in the
+  raw dir is the manual-restore source. This is documented in `meta.json`.
 - No `mo uninstall`, `optimize`, `remove`, `touchid`, `update`, or `--yes`.
   Uninstaller is excluded by design.
 
@@ -31,16 +36,25 @@ generic shell-exec mode.
 
 - stdin is `/dev/null`; every child has a hard timeout (process group killed
   on expiry).
-- Children run with `NO_COLOR=1`, `TERM=dumb`, `MOLE_TEST_NO_AUTH=1`, and a
-  temporary PATH shim that blocks `sudo` and `osascript` (credential helpers
-  abort instead of prompting). Blocked calls are recorded in `meta.json`.
-- Raw output, `meta.json` (contains personal paths), mo's preview list, and
-  `local-details.md` stay in an **untracked** directory (default
+- **Preflight calls too** (`mo --version`/`--help`/`<sub> --help`,
+  `scour --version`, and the mo purge help fallback) run with the same
+  sandboxed env: `NO_COLOR=1`, `TERM=dumb`, `MOLE_TEST_NO_AUTH=1`, PATH shim
+  blocking `sudo`/`osascript`, and stdin `/dev/null`. Blocked calls are
+  recorded in `meta.json`.
+- `assert_safe_argv()` is a fail-closed allowlist: executable basename must be
+  `mo` or `scour`, subcommand must match, mo accepts only literal `--dry-run`,
+  scour accepts only `--json`, `--include-global-caches`, `--category`, and
+  `--root` (both `--flag value` and `--flag=value` forms parsed by flag name);
+  unknown flags, short forms, `--apply=x`-style tokens, and positional args
+  are refused. `collect --categories` also rejects unknown ids.
+- Raw output, `meta.json` (contains personal paths), mo's preview list, and the
+  optional `local-details.md` stay in an **untracked** directory (default
   `bench/results/...`, already gitignored). Never commit the raw dir.
 - `report` emits a **redacted** scorecard by default: aggregate counts/bytes,
   category rows, reason classes, versions, load/disk, merged PR set — no item
-  paths, project names, filenames, or usernames. `--local-details` artifacts
-  stay only in the raw dir.
+  paths, project names, filenames, or usernames. Command display strings are
+  passed through the same redactor. The unredacted `local-details.md` is
+  opt-in (`--local-details`) and stays only in the raw dir.
 - No self-merging; GitHub noreply identity only.
 
 ## Usage
@@ -79,13 +93,14 @@ Optional matching flags for scour:
 - Scour command is `scour clean --json --include-global-caches …` with **no**
   `--apply`, `--path`, or `--selection-file`.
 
-Render the redacted scorecard (writes local-only `local-details.md` in the raw
-dir):
+Render the redacted scorecard (optionally also writes unredacted
+`local-details.md` in the raw dir when `--local-details` is passed):
 
 ```sh
 python3 bench/mo-parity/mo_parity.py report \
   --raw bench/results/mo-parity-<timestamp> \
-  --out bench/mo-parity/REPORT.md
+  --out bench/mo-parity/REPORT.md \
+  [--local-details]
 ```
 
 ## What the comparison records
@@ -138,4 +153,5 @@ Harness update notes from that run:
   names from free-text reasons; per-command load/disk/timing and run caveats
   are rendered from metadata.
 
-Fixture tests: `python3 bench/mo-parity/test_mo_parity.py` — 21 passed, 0 failed.
+Fixture tests: `python3 bench/mo-parity/test_mo_parity.py` — 24 passed, 0 failed
+(after Dec 19 review fixes; originally 21 passed for the Dec 17 run).

@@ -293,10 +293,37 @@ class ReportTests(unittest.TestCase):
         self.assertIn("matched but scour-refused", report)
         self.assertIn("PR #20", report)
         self.assertIn("| mo dry-run proposed", report)
-        # local details (untracked) keeps paths for local debugging
+        # local details are opt-in (unredacted, raw dir only)
+        self.assertFalse((d / "local-details.md").exists())
+        rc = mp.main(["report", "--raw", str(d), "--out", str(out_md), "--local-details"])
+        self.assertEqual(rc, 0)
         local = (d / "local-details.md").read_text()
         self.assertIn("/Users/example/Developer/clean-swift/.build", local)
         self.assertIn("LOCAL DETAILS", local)
+
+    def test_report_redacts_command_display_and_category_values(self):
+        meta = sample_meta()
+        meta["commands_display"] = [
+            "mo clean --dry-run",
+            "scour clean --json --category /Users/example/SecretCategory",
+        ]
+        meta["commands"] = [{
+            "name": "scour",
+            "display": "scour clean --json --category /Users/example/SecretCategory",
+            "start_utc": "2026-12-17T12:00:00Z", "end_utc": "2026-12-17T12:00:01Z",
+            "duration_s": 1.0, "returncode": 0, "timed_out": False,
+            "load_before": [2.0, 2.5, 3.0], "load_after": [2.0, 2.5, 3.0],
+            "disk_free_before_bytes": 1, "disk_free_after_bytes": 1,
+        }]
+        mo_items = (mp.parse_mo_clean_preview((FIX / "mo-clean-list.sample").read_text())
+                    + mp.parse_mo_purge_stdout((FIX / "mo-purge.stdout.sample").read_text())
+                    + mp.parse_mo_installer_stdout((FIX / "mo-installer.stdout.sample").read_text()))
+        scour = mp.parse_scour_json((FIX / "scour.json.sample").read_text())
+        comp = mp.build_comparison(mo_items, scour, [16, 17], home="/Users/example")
+        report = mp.render_report(meta, comp, [16, 17], redacted=True)
+        self.assertNotIn("/Users/example", report)
+        self.assertNotIn("SecretCategory", report)
+        self.assertIn("<path>", report)
 
     def test_high_load_warning_in_report(self):
         meta = sample_meta()
@@ -385,14 +412,30 @@ class SafetyTests(unittest.TestCase):
         mp.assert_safe_argv("mo purge", ["mo", "purge", "--dry-run"])
         mp.assert_safe_argv("mo installer", ["mo", "installer", "--dry-run"])
         mp.assert_safe_argv("scour", ["scour", "clean", "--json", "--include-global-caches"])
+        mp.assert_safe_argv("scour", ["scour", "clean", "--json", "--include-global-caches",
+                                      "--category", "library-logs", "--root", "/tmp/x"])
+        mp.assert_safe_argv("scour", ["scour", "clean", "--json", "--category=library-logs",
+                                      "--root=/tmp/x"])
         for name, argv in [
             ("mo clean", ["mo", "clean"]),
             ("mo clean", ["mo", "clean", "--dry-run", "--apply"]),
+            ("mo clean", ["mo", "clean", "--dry-run", "--apply=x"]),
+            ("mo clean", ["mo", "clean", "--dry-run", "--whitelist"]),
+            ("mo clean", ["mo", "clean", "--dry-run", "extra"]),
             ("mo purge", ["mo", "purge", "--dry-run", "--yes"]),
             ("mo installer", ["mo", "installer", "--dry-run", "--permanent"]),
+            ("mo clean", ["/tmp/fake-mo", "clean", "--dry-run"]),
+            ("mo clean", ["/usr/bin/sudo", "clean", "--dry-run"]),
             ("scour", ["scour", "clean", "--json", "--apply"]),
+            ("scour", ["scour", "clean", "--json", "--apply=true"]),
             ("scour", ["scour", "clean", "--json", "--path", "/x"]),
+            ("scour", ["scour", "clean", "--json", "--path=/x"]),
+            ("scour", ["scour", "clean", "--json", "--selection-file=/x"]),
+            ("scour", ["scour", "clean", "--json", "--older-than=0"]),
+            ("scour", ["scour", "clean", "--json", "-y"]),
+            ("scour", ["scour", "clean", "--json", "positional"]),
             ("scour", ["scour", "doctor", "--json"]),
+            ("scour", ["/tmp/fake-scour", "clean", "--json"]),
         ]:
             with self.assertRaises(RuntimeError, msg=f"{name} {argv}"):
                 mp.assert_safe_argv(name, argv)
@@ -400,6 +443,13 @@ class SafetyTests(unittest.TestCase):
     def test_collect_refuses_missing_scour_binary(self):
         with tempfile.TemporaryDirectory() as td:
             rc = mp.main(["collect", "--out", td, "--scour-bin", "/nonexistent/scour"])
+            self.assertEqual(rc, 2)
+
+    def test_collect_refuses_unknown_categories(self):
+        with tempfile.TemporaryDirectory() as td:
+            rc = mp.main(["collect", "--out", td, "--categories", "/Users/example/Secret",
+                          "--mo-bin", "/usr/bin/true", "--scour-bin", "/usr/bin/true",
+                          "--max-load", "1000000"])
             self.assertEqual(rc, 2)
 
 
@@ -420,18 +470,29 @@ class CollectFixtureTests(unittest.TestCase):
             bin_dir = td_p / "bin"
             bin_dir.mkdir()
             log = td_p / "invocations.log"
-            fake_mo = bin_dir / "fake-mo"
+            fake_mo = bin_dir / "mo"
             fake_mo.write_text(f"""#!/usr/bin/env python3
 import os, sys
 from pathlib import Path
 args = sys.argv[1:]
 with open({str(log)!r}, "a") as fh:
     fh.write("mo " + " ".join(args) + "\\n")
+def sandbox_ok():
+    return (os.environ.get("MOLE_TEST_NO_AUTH") == "1"
+            and os.environ.get("NO_COLOR") == "1"
+            and os.environ.get("TERM") == "dumb"
+            and "mo-parity-shim-" in os.environ.get("PATH", ""))
 if args == ["--version"]:
+    if not sandbox_ok():
+        print("unsandboxed preflight", file=sys.stderr); sys.exit(98)
     print("Mole version 0.0-fake"); sys.exit(0)
 if args == ["--help"]:
+    if not sandbox_ok():
+        print("unsandboxed preflight", file=sys.stderr); sys.exit(98)
     print("  mo clean --dry-run  mo purge --dry-run  mo installer --dry-run"); sys.exit(0)
 if len(args) == 2 and args[1] == "--help":
+    if not sandbox_ok():
+        print("unsandboxed preflight", file=sys.stderr); sys.exit(98)
     print("  --dry-run")
     print("Default Paths:")
     print("  * " + str(Path(os.environ["HOME"]) / "Developer"))
@@ -448,7 +509,7 @@ if args and args[0] == "installer" and "--dry-run" in args:
 print("unexpected args", args, file=sys.stderr); sys.exit(9)
 """)
             fake_mo.chmod(0o755)
-            fake_scour = bin_dir / "fake-scour"
+            fake_scour = bin_dir / "scour"
             fake_scour.write_text(f"""#!/usr/bin/env python3
 import os, sys
 from pathlib import Path
@@ -456,6 +517,11 @@ args = sys.argv[1:]
 with open({str(log)!r}, "a") as fh:
     fh.write("scour " + " ".join(args) + "\\n")
 if args == ["--version"]:
+    if not (os.environ.get("MOLE_TEST_NO_AUTH") == "1"
+            and os.environ.get("NO_COLOR") == "1"
+            and os.environ.get("TERM") == "dumb"
+            and "mo-parity-shim-" in os.environ.get("PATH", "")):
+        print("unsandboxed preflight", file=sys.stderr); sys.exit(98)
     print("scour 0.0-fake"); sys.exit(0)
 print((Path({str(FIX)!r}) / "scour.json.sample").read_text()); sys.exit(0)
 """)
@@ -496,7 +562,13 @@ print((Path({str(FIX)!r}) / "scour.json.sample").read_text()); sys.exit(0)
             # mo's preview file restored
             self.assertEqual(preview.read_text(), "ORIGINAL PREVIEW\n")
             self.assertTrue(meta["mo_clean_list"]["restored"])
+            self.assertIn("residual_risk", meta["mo_clean_list"])
             self.assertTrue((raw / mp.RAW_FILES["mo_clean_list"]).is_file())
+            # original preview backup is on disk in the raw dir for crash recovery
+            self.assertEqual((raw / mp.RAW_FILES["mo_clean_list_original"]).read_text(),
+                             "ORIGINAL PREVIEW\n")
+            self.assertEqual(meta["mo_clean_list"]["backup_file"],
+                             str((raw / mp.RAW_FILES["mo_clean_list_original"]).resolve()))
             self.assertTrue((raw / mp.RAW_FILES["scour_stdout"]).is_file())
             self.assertEqual(meta.get("blocked_credential_helper_calls", []), [])
             # scour invocation included the mo purge root
@@ -513,6 +585,66 @@ print((Path({str(FIX)!r}) / "scour.json.sample").read_text()); sys.exit(0)
             self.assertEqual(len(idx), 4, lines)
             for i, label in zip(idx, ["mo clean", "mo purge", "mo installer", "scour clean"]):
                 self.assertTrue(lines[i].startswith(label), lines[i])
+
+    def test_collect_sigterm_restores_preview_list(self):
+        import signal
+        import subprocess
+        import time
+
+        with tempfile.TemporaryDirectory(prefix="mo-parity-sigterm-") as td:
+            td_p = Path(td)
+            home = td_p / "home"
+            (home / ".config/mole").mkdir(parents=True)
+            (home / "Developer").mkdir(parents=True)
+            preview = home / ".config/mole/clean-list.txt"
+            preview.write_text("ORIGINAL\n")
+            bin_dir = td_p / "bin"
+            bin_dir.mkdir()
+            fake_mo = bin_dir / "mo"
+            fake_mo.write_text(f"""#!/usr/bin/env python3
+import os, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+if args in (["--version"], ["--help"]):
+    print("Mole version 0.0-fake" if args == ["--version"] else "help"); sys.exit(0)
+if len(args) == 2 and args[1] == "--help":
+    print("  * " + str(Path(os.environ["HOME"]) / "Developer")); sys.exit(0)
+if args and args[0] == "clean" and "--dry-run" in args:
+    p = Path(os.environ["HOME"]) / ".config/mole/clean-list.txt"
+    p.write_text("OVERWRITTEN BY MO\\n")
+    time.sleep(30); sys.exit(0)
+sys.exit(1)
+""")
+            fake_mo.chmod(0o755)
+            fake_scour = bin_dir / "scour"
+            fake_scour.write_text("#!/bin/sh\necho 'scour 0.0-fake'\n")
+            fake_scour.chmod(0o755)
+            fake_gh = bin_dir / "gh"
+            fake_gh.write_text("#!/bin/sh\necho '[]'\nexit 0\n")
+            fake_gh.chmod(0o755)
+            raw = td_p / "raw"
+            env = os.environ.copy()
+            env["HOME"] = str(home)
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            proc = subprocess.Popen(
+                [sys.executable, str(HERE / "mo_parity.py"), "collect",
+                 "--out", str(raw), "--mo-bin", str(fake_mo),
+                 "--scour-bin", str(fake_scour), "--max-load", "1000000"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            )
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                if preview.exists() and "OVERWRITTEN" in preview.read_text():
+                    break
+                time.sleep(0.05)
+            self.assertIn("OVERWRITTEN", preview.read_text())
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=15)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(preview.read_text(), "ORIGINAL\n")
+            # original preserved on disk in the raws for SIGKILL/crash recovery
+            self.assertEqual((raw / mp.RAW_FILES["mo_clean_list_original"]).read_text(),
+                             "ORIGINAL\n")
 
 
 if __name__ == "__main__":
