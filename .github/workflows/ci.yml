@@ -33,14 +33,16 @@ jobs:
       - name: Show Swift toolchain
         run: swift --version
 
-      - name: Build scour engine (release)
-        run: swift build -c release --package-path implementations/swift-cpp
+      # Contract-test seams (SCOUR_PS, SCOUR_SIMCTL, ...) are compile-gated
+      # behind SCOUR_TEST_SEAMS and are ignored by production release builds.
+      - name: Build scour engine (release, contract-test seams)
+        run: swift build -c release -Xswiftc -DSCOUR_TEST_SEAMS --package-path implementations/swift-cpp
 
       - name: Locate built scour engine
         id: engine
         run: |
           set -euo pipefail
-          bin="$(swift build -c release --package-path implementations/swift-cpp --show-bin-path)/scour"
+          bin="$(swift build -c release -Xswiftc -DSCOUR_TEST_SEAMS --package-path implementations/swift-cpp --show-bin-path)/scour"
           test -x "$bin"
           echo "bin=$bin" >> "$GITHUB_OUTPUT"
 

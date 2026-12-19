@@ -244,7 +244,7 @@ final class SafetyEvaluator: @unchecked Sendable {
             guard let loc = BrowserCaches.find(path: p, home: home) else {
                 return (false, "browser cache path is not one of the explicitly enumerated browser cache directories")
             }
-            if BrowserCaches.isRunning(browser: loc.browser, bundleID: loc.bundleID) {
+            if BrowserCaches.isRunning(browser: loc.browser, bundleID: loc.bundleID, runningApps: runningApps) {
                 return (false, "browser \(loc.browser) is running; cache not touched")
             }
         }
