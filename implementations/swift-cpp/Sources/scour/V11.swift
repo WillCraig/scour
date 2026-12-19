@@ -13,8 +13,10 @@ import Foundation
 /// invoked directly (without the `simctl` subcommand prefix); the
 /// default is `/usr/bin/xcrun simctl`. `$SCOUR_PS` similarly overrides
 /// the `ps` binary used for the library-caches running-app check. These
-/// exist so contract tests can drive fixtures without touching real
-/// simulators or processes (mirrors the existing `$HOME` seam).
+/// exist only in binaries compiled with `SCOUR_TEST_SEAMS` so contract
+/// tests can drive fixtures without touching real simulators or
+/// processes (mirrors the existing `$HOME` seam); production builds
+/// ignore them.
 
 struct SimulatorEvidence {
     var udid: String
@@ -27,7 +29,7 @@ struct SimulatorEvidence {
 
 enum SimctlRunner {
     static func overrideExecutable() -> String? {
-        if let v = ProcessInfo.processInfo.environment["SCOUR_SIMCTL"], !v.isEmpty {
+        if let v = TestSeams.env("SCOUR_SIMCTL"), !v.isEmpty {
             return v
         }
         return nil
@@ -190,7 +192,7 @@ final class RunningAppsProvider: @unchecked Sendable {
         defer { lock.unlock() }
         if loaded { return }
         loaded = true
-        let exe = ProcessInfo.processInfo.environment["SCOUR_PS"].flatMap { $0.isEmpty ? nil : $0 } ?? "/bin/ps"
+        let exe = TestSeams.env("SCOUR_PS").flatMap { $0.isEmpty ? nil : $0 } ?? "/bin/ps"
         let result = GitRunner.run(executable: exe, args: ["-axo", "command="], timeoutSeconds: 10)
         guard result.exitCode == 0, !result.timedOut else { return }
         known = true
@@ -201,18 +203,49 @@ final class RunningAppsProvider: @unchecked Sendable {
     /// direction): the app name, or any significant name token, appearing
     /// in a running command line counts as running. Generic bundle-id
     /// tokens (`com`, `apple`, …) are ignored so `com.apple.Safari`
-    /// matches the Safari process.
+    /// matches the Safari process. Known bundle ids / cache names also
+    /// match their enumerated owning process names/argv tokens from
+    /// `RunningAppMapping`, so e.g. `com.apple.DeveloperTools` refuses
+    /// while Xcode/xcodebuild is running. Unknown names keep the original
+    /// basename/token behavior.
     func check(appName: String) -> (known: Bool, running: Bool) {
         load()
         guard known else { return (false, false) }
         let lower = appName.lowercased()
         if lines.contains(where: { $0.contains(lower) }) { return (true, true) }
+        let mapped = RunningAppMapping.ownerTokens(forName: appName)
+        if !mapped.isEmpty {
+            for line in lines {
+                for token in mapped where RunningAppMapping.lineContainsToken(line, token) {
+                    return (true, true)
+                }
+            }
+        }
         let stop: Set<String> = ["com", "apple", "org", "net", "app", "cache"]
         let tokens = lower.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
             .map(String.init)
             .filter { $0.count >= 4 && !stop.contains($0) }
         for line in lines {
             for token in tokens where line.contains(token) { return (true, true) }
+        }
+        return (true, false)
+    }
+
+    /// Mapping-only variant for categories whose owning bundle ids are
+    /// enumerated and already mapped (browser caches): match the exact
+    /// bundle id or its mapped process tokens without the broad fallback
+    /// tokens (which for e.g. `company.thebrowser.Browser` would include
+    /// generic `browser`).
+    func checkMapped(name: String) -> (known: Bool, running: Bool) {
+        load()
+        guard known else { return (false, false) }
+        let lower = name.lowercased()
+        if lines.contains(where: { $0.contains(lower) }) { return (true, true) }
+        for line in lines {
+            for token in RunningAppMapping.ownerTokens(forName: name)
+            where RunningAppMapping.lineContainsToken(line, token) {
+                return (true, true)
+            }
         }
         return (true, false)
     }

@@ -89,16 +89,16 @@ The default bundle is ad-hoc signed for local use only. There is no Developer ID
 
 ## Local verification and CI
 
-CI runs on GitHub-hosted macOS runners via `.github/workflows/ci.yml`. It builds the release engine, runs the black-box contract tests with `SCOUR_BIN` pointed at the built binary (all tests generate temporary fixtures under the runner's temp directory and never target real user paths), builds the menu bar app, and runs its unit tests. It uses no signing certificates, secrets, releases, or Homebrew publishing.
+CI runs on GitHub-hosted macOS runners via `.github/workflows/ci.yml`. It builds the release engine with `-Xswiftc -DSCOUR_TEST_SEAMS` (fixture-only process/simctl/tmutil overrides are compile-gated and absent from production builds), runs the black-box contract tests with `SCOUR_BIN` pointed at the built binary (all tests generate temporary fixtures under the runner's temp directory and never target real user paths), builds the menu bar app, and runs its unit tests. It uses no signing certificates, secrets, releases, or Homebrew publishing.
 
 Run the same core checks locally from the repo root:
 
 ```sh
-swift build -c release --package-path implementations/swift-cpp
-SCOUR_BIN="$(swift build -c release --package-path implementations/swift-cpp --show-bin-path)/scour" \
+swift build -c release -Xswiftc -DSCOUR_TEST_SEAMS --package-path implementations/swift-cpp
+SCOUR_BIN="$(swift build -c release -Xswiftc -DSCOUR_TEST_SEAMS --package-path implementations/swift-cpp --show-bin-path)/scour" \
   ./bench/contract-tests
 swift build --package-path apps/scour-menubar
 swift test --package-path apps/scour-menubar
 ```
 
-Contract tests accept `--binary PATH` as an alternative to `SCOUR_BIN`. They never need `sudo` and never apply changes against real paths.
+Production releases (`build-app.sh`, a normal `swift build -c release`) omit `SCOUR_TEST_SEAMS`, so the fixture environment variables are ignored. Contract tests accept `--binary PATH` as an alternative to `SCOUR_BIN`. They never need `sudo` and never apply changes against real paths.

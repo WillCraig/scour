@@ -117,10 +117,10 @@ enum TMSnapshotScanner {
     /// Locate tmutil executable: env override SCOUR_TMUTIL first, then /usr/bin/tmutil.
     /// Returns nil if not found (no snapshots discovered, not an error).
     static func findTmutil() -> String? {
-        if let env = ProcessInfo.processInfo.environment["SCOUR_TMUTIL"], !env.isEmpty {
+        if let env = TestSeams.env("SCOUR_TMUTIL"), !env.isEmpty {
             return env
         }
-        if let env2 = ProcessInfo.processInfo.environment["SCOUR_FAKE_TMUTIL"], !env2.isEmpty {
+        if let env2 = TestSeams.env("SCOUR_FAKE_TMUTIL"), !env2.isEmpty {
             return env2
         }
         let candidates = ["/usr/bin/tmutil", "/System/Library/PrivateFrameworks/TMHelper.framework/Helpers/tmutil"]
@@ -227,7 +227,7 @@ enum TMSnapshotScanner {
     /// For fixture tests: when SCOUR_FAKE_TMUTIL_OUTPUT is set to a newline-separated list of snapshot names,
     /// use that instead of invoking tmutil. Allows deterministic fixture snapshots without real tmutil.
     static func fixtureSnapshots() -> [Snapshot]? {
-        if let fake = ProcessInfo.processInfo.environment["SCOUR_FAKE_TMUTIL_OUTPUT"] {
+        if let fake = TestSeams.env("SCOUR_FAKE_TMUTIL_OUTPUT") {
             let names = fake.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty && $0.hasPrefix("com.apple.TimeMachine") }
             var out: [Snapshot] = []
             let now = Date()

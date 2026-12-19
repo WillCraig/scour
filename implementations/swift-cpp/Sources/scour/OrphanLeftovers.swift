@@ -135,7 +135,7 @@ enum OrphanLeftovers {
     /// Fixture-only seam: colon-separated app directories replacing
     /// `/Applications` and `~/Applications`. Unset => real dirs.
     static func appDirectories(home: String) -> [String] {
-        if let raw = ProcessInfo.processInfo.environment["SCOUR_TEST_APP_DIRS"] {
+        if let raw = TestSeams.env("SCOUR_TEST_APP_DIRS") {
             return raw.split(separator: ":").map { ScourPaths.normalize(String($0)) }
         }
         return ["/Applications", home + "/Applications"]
@@ -144,7 +144,7 @@ enum OrphanLeftovers {
     /// Fixture-only seam: comma-separated bundle ids/app names that are
     /// "running". Unset => live NSWorkspace running applications.
     static func runningOverride() -> [String]? {
-        guard let raw = ProcessInfo.processInfo.environment["SCOUR_FAKE_RUNNING_APPS"] else { return nil }
+        guard let raw = TestSeams.env("SCOUR_FAKE_RUNNING_APPS") else { return nil }
         return raw.split(separator: ",").map {
             String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         }.filter { !$0.isEmpty }

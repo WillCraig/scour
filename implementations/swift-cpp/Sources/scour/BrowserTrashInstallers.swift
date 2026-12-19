@@ -46,18 +46,28 @@ enum BrowserCaches {
     /// names or bundle ids; empty string means none running) replaces the
     /// live process check so fixture tests never depend on the real desktop.
     static func runningOverride() -> Set<String>? {
-        guard let raw = ProcessInfo.processInfo.environment["SCOUR_FAKE_RUNNING_BROWSERS"] else { return nil }
+        guard let raw = TestSeams.env("SCOUR_FAKE_RUNNING_BROWSERS") else { return nil }
         let parts = raw.split(separator: ",").map { normalizeBrowserName(String($0)) }.filter { !$0.isEmpty }
         return Set(parts)
     }
 
-    static func isRunning(browser: String, bundleID: String) -> Bool {
+    /// Running browser refusal: fixture override first, then live
+    /// NSWorkspace bundle-id match, then the shared process-table mapping
+    /// (`checkMapped`) so helper/WebKit processes whose names differ from
+    /// the bundle id are also caught. The caller supplies the evaluator's
+    /// `RunningAppsProvider`; scan and deletion-time evaluate use fresh
+    /// providers, so the same mapping is re-queried at deletion time.
+    static func isRunning(browser: String, bundleID: String, runningApps: RunningAppsProvider? = nil) -> Bool {
         if let override = runningOverride() {
             return override.contains(browser.lowercased()) || override.contains(bundleID.lowercased())
         }
-        return NSWorkspace.shared.runningApplications.contains { app in
-            app.bundleIdentifier == bundleID
+        if NSWorkspace.shared.runningApplications.contains(where: { $0.bundleIdentifier == bundleID }) {
+            return true
         }
+        if let provider = runningApps, provider.checkMapped(name: bundleID).running {
+            return true
+        }
+        return false
     }
 }
 

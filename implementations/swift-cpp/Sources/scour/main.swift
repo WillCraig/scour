@@ -571,7 +571,9 @@ func collectItems(
         }
         if cand.category == .browserCache, let loc = BrowserCaches.find(path: cand.path, home: home) {
             item.browser = loc.browser
-            item.browserRunning = BrowserCaches.isRunning(browser: loc.browser, bundleID: loc.bundleID)
+            item.browserRunning = BrowserCaches.isRunning(
+                browser: loc.browser, bundleID: loc.bundleID, runningApps: evaluator.runningApps
+            )
         }
         if cand.category == .installer {
             item.installerType = TrashInstallerRules.installerExtension(path: cand.path)
@@ -966,7 +968,7 @@ func runDoctor(json: Bool, configPath: String) -> Int32 {
         } else {
             checks.append((name: "time-machine-snapshot", status: names.isEmpty ? "ok" : "ok", detail: "Time Machine snapshots: \(names.count) local snapshots via tmutil (report-only; thin via `sudo tmutil thinlocalsnapshots / …`; see `scour scan --category time-machine-snapshot --include-global-caches --json`) — sizes unknown, not estimated"))
         }
-    } else if ProcessInfo.processInfo.environment["SCOUR_FAKE_TMUTIL_OUTPUT"] != nil {
+    } else if TestSeams.env("SCOUR_FAKE_TMUTIL_OUTPUT") != nil {
         checks.append((name: "time-machine-snapshot", status: "ok", detail: "Time Machine snapshots: fake tmutil output via SCOUR_FAKE_TMUTIL_OUTPUT (report-only test fixture)"))
     } else {
         checks.append((name: "time-machine-snapshot", status: "warn", detail: "tmutil not found; Time Machine snapshot discovery unavailable (report-only; install Xcode Command Line Tools or ensure /usr/bin/tmutil is executable)"))
