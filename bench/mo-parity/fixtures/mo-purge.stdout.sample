@@ -1,0 +1,5 @@
+Dry Run Mode, Preview only, no deletions
+[DRY RUN] /Users/example/Developer/rust-app/target, 1.00GB
+Skipped /Users/example/Developer/recent-app/.build (recent)
+Dry run complete - no changes made
+Would free approximately: 1.00GB | Items: 1 | Free: 20.00GB

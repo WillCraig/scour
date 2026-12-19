@@ -1,0 +1,18 @@
+# Mole Cleanup Preview - 2026-12-17 12:00:00
+#
+# How to protect files:
+# 1. Run mo clean --whitelist and press Enter to save your selections
+# 2. Append paths below to ~/.config/mole/whitelist, one per line
+
+=== Dev caches ===
+/Users/example/Developer/clean-swift/.build  # 1.20GB, 600 items
+/Users/example/Library/Developer/Xcode/DerivedData/App-abc  # 500.0MB
+/Users/example/Library/Developer/Xcode/DerivedData/App-abc-extra  # 10.0MB, counted under /Users/example/Library/Developer/Xcode/DerivedData/App-abc
+/Users/example/Developer/node-app/node_modules  # 200.0MB
+
+=== App caches ===
+/Users/example/Library/Caches/com.example.app  # 42KB
+/Users/example/Library/Caches/mystery  # size unknown
+
+=== Trash ===
+/Users/example/.Trash/old.dmg  # 3.00GB
