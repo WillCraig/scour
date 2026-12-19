@@ -1466,7 +1466,7 @@ def phase_v11_scan(s: Scour):
     check(r.returncode == 0 and data is not None, "v11 confined default scan exits 0", f"rc={r.returncode}")
     if data:
         for suffix in [U_OLD, U_XCT_OLD, DS + "15.0 (20A362)", ".gradle/caches",
-                       "Library/Caches/OldApp", "Library/Logs/OldTool"]:
+                       "Library/Caches/OldApp", "Library/Logs/OldTool", "Library/Logs/OldTool.log"]:
             check(s.by_suffix(data["items"], suffix) is None,
                   f"v11 item absent from default scan: {suffix}")
     r, data = s.run("scan", "--json", "--category", "simulator")
@@ -1485,8 +1485,15 @@ def phase_v11_scan(s: Scour):
                           (DS + "15.0 (20A362)", "superseded DeviceSupport"), (".gradle/caches", "gradle cache"),
                           (".m2/repository", "maven cache"), (".bun/install/cache", "bun cache"),
                           ("Library/Caches/OldApp", "old non-running app cache"),
-                          ("Library/Logs/OldTool", "old logs")]:
+                          ("Library/Logs/OldTool", "old logs"),
+                          ("Library/Logs/OldTool.log", "old top-level regular log file")]:
         expect_item(s, items, suffix, True, label)
+    old_log_it = s.by_suffix(items, "Library/Logs/OldTool.log")
+    if old_log_it is not None:
+        check(old_log_it.get("category") == "library-logs",
+              "top-level regular log file keeps library-logs category", str(old_log_it.get("category")))
+        check(old_log_it.get("file_count") == 1 and old_log_it.get("bytes", 0) > 0,
+              "top-level regular log file is sized as one file", str(old_log_it))
     for suffix, label in [(U_BOOTED, "BOOTED simulator"), (U_BOOTRT, "Shutdown on booted runtime"),
                           (U_RMTIME, "RECENT simulator (mtime)"), (U_RLAST, "RECENT simulator (lastUsedAt)"),
                           (U_UNKN, "UNKNOWN-state simulator"), (U_NOPLIST, "no-plist simulator"),
@@ -1495,7 +1502,10 @@ def phase_v11_scan(s: Scour):
                           (DS + "17.0 (21A329)", "NEWEST DeviceSupport"), (DS + "16.0 (21A305)", "recent DeviceSupport"),
                           (DS + "MysteryDir", "unparseable DeviceSupport"),
                           ("Library/Caches/Safari", "RUNNING app cache"),
-                          ("Library/Caches/FreshApp", "fresh app cache"), ("Library/Logs/FreshTool", "fresh logs")]:
+                          ("Library/Caches/FreshApp", "fresh app cache"), ("Library/Logs/FreshTool", "fresh logs"),
+                          ("Library/Logs/FreshTool.log", "fresh top-level regular log file"),
+                          ("Library/Logs/Protected.log", "protected top-level regular log file"),
+                          ("Library/Logs/Linked.log", "symlink top-level regular log file")]:
         expect_item(s, items, suffix, False, label)
     check(s.by_suffix(items, DEV + "NotADevice") is None, "non-UDID Devices child is not an item")
     check(s.by_suffix(items, "Library/Caches/Homebrew") is None,
@@ -1534,7 +1544,8 @@ def phase_v11_scan(s: Scour):
     if data:
         check(data.get("mode") == "dry-run", "v11 clean without --apply is dry-run")
         check(data.get("summary", {}).get("freed_bytes") == 0, "v11 dry-run freed == 0")
-    for suffix in [U_OLD, U_XCT_OLD, DS + "15.0 (20A362)", ".gradle/caches", "Library/Caches/OldApp"]:
+    for suffix in [U_OLD, U_XCT_OLD, DS + "15.0 (20A362)", ".gradle/caches", "Library/Caches/OldApp",
+                   "Library/Logs/OldTool.log"]:
         check(os.path.lexists(s.p(suffix)), f"v11 dry-run kept {suffix}")
     log = os.path.join(s.fixture, "simctl.log")
     check(not os.path.exists(log) or os.path.getsize(log) == 0,
@@ -1598,7 +1609,8 @@ def phase_v11_apply(s: Scour):
         return
     schema_checks(s, data, "clean")
     gone = [U_OLD, U_XCT_OLD, DS + "15.0 (20A362)", ".gradle/caches", ".m2/repository",
-            ".bun/install/cache", "Library/Caches/OldApp", "Library/Logs/OldTool"]
+            ".bun/install/cache", "Library/Caches/OldApp", "Library/Logs/OldTool",
+            "Library/Logs/OldTool.log"]
     for suffix in gone:
         it = s.by_suffix(data["items"], suffix)
         check(it is not None and it.get("deleted") is True, f"v11 deleted flag: {suffix}", str(it))
@@ -1606,6 +1618,7 @@ def phase_v11_apply(s: Scour):
     survived = [U_BOOTED, U_BOOTRT, U_RMTIME, U_RLAST, U_UNKN, U_NOPLIST, U_PROT, U_BOOTING, U_LINK,
                 U_XCT_RECENT, DS + "17.0 (21A329)", DS + "16.0 (21A305)", DS + "MysteryDir",
                 "Library/Caches/Safari", "Library/Caches/FreshApp", "Library/Logs/FreshTool",
+                "Library/Logs/FreshTool.log", "Library/Logs/Protected.log", "Library/Logs/Linked.log",
                 "Library/Developer/CoreSimulator/Devices/NotADevice"]
     for suffix in survived:
         check(os.path.lexists(s.p(suffix)), f"v11 SURVIVED apply: {suffix}")
@@ -1619,6 +1632,10 @@ def phase_v11_apply(s: Scour):
     with open(s.p(DS + "17.0 (21A329)/SENTINEL.txt")) as fh:
         check(fh.read() == "newest devicesupport sentinel\n", "newest DeviceSupport sentinel intact")
     check(os.path.islink(s.p(U_LINK)), "symlink simulator survives as symlink")
+    with open(s.p("Library/Logs/Protected.log")) as fh:
+        check(fh.read() == "protected top-level log sentinel\n", "protected top-level log file sentinel intact")
+    check(os.path.islink(s.p("Library/Logs/Linked.log")),
+          "symlink top-level log survives as symlink (never followed)")
     logged = simctl_log_udids(s)
     check(sorted(logged) == ["11111111-1111-1111-1111-111111111111",
                              "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB"],
