@@ -624,6 +624,22 @@ def main():
     set_mtime_tree(os.path.join(ll_base, "OldTool"), OLD)
     gen(os.path.join(ll_base, "FreshTool"), counts["misc"])
     set_mtime_tree(os.path.join(ll_base, "FreshTool"), NOW)
+    # Top-level regular log files directly under ~/Library/Logs (e.g. install
+    # logs): old -> safe, fresh -> too recent, protected -> config-protected,
+    # symlink -> refused without following (target stays intact).
+    old_log_file = os.path.join(ll_base, "OldTool.log")
+    write(old_log_file, "old top-level log line\n" * 64)
+    os.utime(old_log_file, (OLD, OLD))
+    fresh_log_file = os.path.join(ll_base, "FreshTool.log")
+    write(fresh_log_file, "fresh top-level log line\n" * 64)
+    os.utime(fresh_log_file, (NOW, NOW))
+    protected_log_file = os.path.join(ll_base, "Protected.log")
+    write(protected_log_file, "protected top-level log sentinel\n")
+    os.utime(protected_log_file, (OLD, OLD))
+    try:
+        os.symlink(old_log_file, os.path.join(ll_base, "Linked.log"))
+    except FileExistsError:
+        pass
 
     write(os.path.join(out, "sim-state.json"), json.dumps({"devices": sim_state}, indent=2) + "\n")
     write(os.path.join(out, "ps-state.txt"), "Safari\n")
@@ -646,6 +662,7 @@ def main():
         '  "~/Developer/measure",\n'
         '  "~/Developer/awake",\n'
         '  "~/Library/Developer/CoreSimulator/Devices/88888888-8888-8888-8888-888888888888",\n'
+        '  "~/Library/Logs/Protected.log",\n'
         "]\n"
         'scratch_dirs = ["~/Developer/t3-runs"]\n'
         "\n"

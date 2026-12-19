@@ -76,7 +76,7 @@ Unknown flags or categories are errors: print a message to stderr and exit `2`. 
 | `maven-cache` | `~/.m2/repository` *(global scope, v1.1 opt-in)* | 0 |
 | `bun-cache` | `~/.bun/install/cache` *(global scope, v1.1 opt-in)* | 0 |
 | `library-caches` | Per-app caches (`~/Library/Caches/*`, excluding `Homebrew`/`pip`, owned by their own categories) *(global scope, v1.1 opt-in)* | 14 |
-| `library-logs` | Per-app logs (`~/Library/Logs/*`) *(global scope, v1.1 opt-in)* | 30 |
+| `library-logs` | Per-app logs and top-level log files (`~/Library/Logs/*`, direct children: directories and regular files) *(global scope, v1.1 opt-in)* | 30 |
 | `browser-cache` | Explicit per-browser cache directories only: Safari (`~/Library/Caches/com.apple.Safari`, `com.apple.Safari.SafeBrowsing`), Chrome (`~/Library/Caches/Google/Chrome`), Firefox (`~/Library/Caches/Firefox`), Arc (`~/Library/Caches/Arc`, `company.thebrowser.Browser`) *(global scope)*. Never history/cookies/sessions/logins/bookmarks. A running browser is fail-closed: item is listed `safe: false` with "browser running; cache not touched" and skipped, re-checked at delete time. | 0 |
 | `trash` | Direct children of `~/.Trash` only (`~/.Trash` itself is never an item) *(global scope, opt-in: excluded from the default category set, requires explicit `--category trash`)*. No default rule: without an explicit `--older-than N` (`N > 0`) every item is `safe: false` (never blind-empty). With `N > 0`, only items with known age `>= N` are `safe`; younger/unknown-age/symlink/protected items are listed as skipped and left untouched. | none (explicit `--older-than > 0` required) |
 | `installer` | `.dmg`/`.pkg`/`.iso` regular files directly in `~/Downloads` or `~/Desktop` *(global scope)*; file age + type only. Younger/symlink/protected/non-matching items are listed as skipped. | 30 |
@@ -398,7 +398,7 @@ On systems where `xcodebuild test` clones live directly under `CoreSimulator/Dev
 
 **Library caches (`library-caches`).** Direct children of `~/Library/Caches` except `Homebrew` and `pip` (owned by their dedicated categories). An item is safe only past `library_caches_days` (default 14) **and** when its app does not appear to be running (process table via `ps`; matching is deliberately over-broad — app name or significant name token present in a running command line — because false positives refuse deletion, the safe direction). If the running-app check cannot be performed, items fail closed. The check re-runs at deletion time.
 
-**Library logs (`library-logs`).** Direct children of `~/Library/Logs`, safe only past `library_logs_days` (default 30) and all inherited guards.
+**Library logs (`library-logs`).** Direct children of `~/Library/Logs` — directories and top-level regular files (not special files; symlinks are refused, never followed) — safe only past `library_logs_days` (default 30) and all inherited guards.
 
 **Testing seams (informational).** `$SCOUR_SIMCTL` (simctl-compatible executable, invoked without the `simctl` prefix; default `/usr/bin/xcrun simctl`) and `$SCOUR_PS` (default `/bin/ps`) let contract tests drive fixtures without touching real devices or processes, mirroring the existing `$HOME` seam. They do not change any verdict rule.
 

@@ -347,7 +347,7 @@ func collectItems(
         discovery.scanKnownItem(path: home + "/.bun/install/cache", category: .bunCache, enabled: enabledSet)
         // Homebrew/pip stay owned by their dedicated categories above.
         discovery.scanLibraryChildren(base: home + "/Library/Caches", category: .libraryCaches, enabled: enabledSet, exclude: ["Homebrew", "pip"])
-        discovery.scanLibraryChildren(base: home + "/Library/Logs", category: .libraryLogs, enabled: enabledSet, exclude: [])
+        discovery.scanLibraryChildren(base: home + "/Library/Logs", category: .libraryLogs, enabled: enabledSet, exclude: [], includeRegularFiles: true)
         // Issue #5: browser caches, Trash entries, installer leftovers.
         discovery.scanBrowserCaches(home: home, enabled: enabledSet)
         discovery.scanTrash(home: home, enabled: enabledSet)

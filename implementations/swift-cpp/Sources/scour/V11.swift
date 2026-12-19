@@ -327,7 +327,11 @@ extension Discovery {
     /// Direct children of a per-app Library base (Caches/Logs). Excluded
     /// names stay owned by their dedicated categories (e.g. Homebrew and
     /// pip under Library/Caches) so paths are never double-categorised.
-    mutating func scanLibraryChildren(base: String, category: Category, enabled: Set<Category>, exclude: Set<String>) {
+    /// Library/Logs also has top-level regular log files (e.g. install
+    /// logs); callers opt in to regular files explicitly. Special files
+    /// (FIFOs, sockets, devices) are never candidates, and symlinks are
+    /// added only as refused-in-safety candidates, never followed.
+    mutating func scanLibraryChildren(base: String, category: Category, enabled: Set<Category>, exclude: Set<String>, includeRegularFiles: Bool = false) {
         guard enabled.contains(category) else { return }
         guard ScourPaths.isDirectory(base), !ScourPaths.isSymlink(base) else { return }
         do {
@@ -335,7 +339,7 @@ extension Discovery {
                 let child = base + "/" + name
                 guard let st = ScourPaths.lstat(child) else { continue }
                 let mode = st.st_mode & S_IFMT
-                if mode == S_IFDIR || mode == S_IFLNK {
+                if mode == S_IFDIR || mode == S_IFLNK || (includeRegularFiles && mode == S_IFREG) {
                     add(path: child, category: category)
                 }
             }
