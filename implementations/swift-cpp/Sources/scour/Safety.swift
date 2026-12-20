@@ -79,6 +79,12 @@ final class SafetyEvaluator: @unchecked Sendable {
     let includeGlobal: Bool
     let git: String?
     var gitCache: [String: GitGuard.Verdict] = [:]
+    /// Cache for the centralized git-tracked-path guard, keyed by
+    /// "repo\u{0}relativePath" (path-scoped `git ls-files` queries, one
+    /// query per candidate path per enclosing repo). Scan-time entries are
+    /// prewarmed concurrently; deletion-time re-checks (`recheck: true`)
+    /// bypass this cache and query fresh.
+    var trackedCache: [String: GitGuard.TrackedVerdict] = [:]
     /// v1.1 category oracles. Nil oracles fail closed for their
     /// categories. At deletion time callers pass freshly constructed
     /// oracles, so re-checks re-query simctl/ps/current versions.
@@ -128,10 +134,20 @@ final class SafetyEvaluator: @unchecked Sendable {
         ] + scratchDirs
     }
 
-    /// Evaluate git guards for `repos` concurrently (bounded by GCD's pool)
-    /// so a scan pays ~one repo's latency, not the sum over all repos.
-    func prewarm(repos: [String]) {
+    /// Evaluate git guards for `repos`, and the path-scoped tracked-file
+    /// guard for `candidates`, concurrently (bounded by GCD's pool) so a
+    /// scan pays ~one repo's latency, not the sum over all repos/candidates.
+    /// Queries are path-scoped (`git ls-files -- <path>`) and deduplicated
+    /// per (repo, relative path); the full repo index is never scanned once
+    /// per candidate.
+    func prewarm(repos: [String], candidates: [(path: String, category: Category)] = []) {
         let unique = Array(Set(repos))
+        var queries: [String: (repo: String, rel: String)] = [:]
+        for cand in candidates {
+            for q in trackedQueries(path: cand.path, category: cand.category) {
+                queries[q.key] = (q.repo, q.rel)
+            }
+        }
         let lock = NSLock()
         let git = self.git
         DispatchQueue.concurrentPerform(iterations: unique.count) { idx in
@@ -141,6 +157,65 @@ final class SafetyEvaluator: @unchecked Sendable {
             self.gitCache[repo] = verdict
             lock.unlock()
         }
+        let queryList = Array(queries)
+        DispatchQueue.concurrentPerform(iterations: queryList.count) { idx in
+            let (key, q) = queryList[idx]
+            let verdict = GitGuard.checkTracked(repo: q.repo, relativePath: q.rel, git: git)
+            lock.lock()
+            self.trackedCache[key] = verdict
+            lock.unlock()
+        }
+    }
+
+    /// Path-scoped tracked-file queries needed for a candidate across every
+    /// enclosing repo (innermost first, then parent repos/gitlinks). A
+    /// candidate that IS its own repo root for a whole-repo category
+    /// (scratch clone / linked worktree) skips its own index because those
+    /// categories delete a complete clean, pushed checkout guarded by the
+    /// existing git-state check; parent repos are still queried so a tracked
+    /// gitlink can never be removed. For every other candidate, its own or
+    /// enclosing repo index entries at or below the path refuse it.
+    private func trackedQueries(path: String, category: Category) -> [(key: String, repo: String, rel: String)] {
+        let p = ScourPaths.normalize(path)
+        let repos = GitGuard.enclosingRepos(for: p, home: home)
+        guard !repos.isEmpty else { return [] }
+        var out: [(key: String, repo: String, rel: String)] = []
+        for repo in repos {
+            if repo == p && (category == .scratchClone || category == .gitWorktree) {
+                continue
+            }
+            let rel: String
+            if p == repo {
+                rel = ""
+            } else if p.hasPrefix(repo + "/") {
+                rel = String(p.dropFirst(repo.count + 1))
+            } else {
+                rel = ScourPaths.basename(of: p)
+            }
+            out.append(("\(repo)\u{0}\(rel)", repo, rel))
+        }
+        return out
+    }
+
+    /// Centralized git-tracked-path guard (all destructive categories).
+    /// Returns a plain-language refusal reason, or nil when the path is
+    /// clearly outside any git repo (no git cost) or git proved no tracked
+    /// index entries at/below it. Fail-closed: any git failure/timeout or
+    /// unavailable git while inside a repo refuses the candidate.
+    private func trackedRefusalReason(path: String, category: Category, recheck: Bool) -> String? {
+        let queries = trackedQueries(path: path, category: category)
+        guard !queries.isEmpty else { return nil }
+        for q in queries {
+            let verdict: GitGuard.TrackedVerdict
+            if !recheck, let cached = trackedCache[q.key] {
+                verdict = cached
+            } else {
+                verdict = GitGuard.checkTracked(repo: q.repo, relativePath: q.rel, git: git)
+                if !recheck { trackedCache[q.key] = verdict }
+            }
+            if !verdict.clear { return verdict.reason }
+        }
+        return nil
     }
 
     func knownBases() -> [String] {
@@ -253,6 +328,14 @@ final class SafetyEvaluator: @unchecked Sendable {
             default:
                 return (false, "report-only (\(base)): never auto-deleted")
             }
+        }
+        // Git-tracked-path guard (Dec 20 incident): a candidate that is
+        // git-tracked or contains tracked files in its containing repo (or a
+        // parent repo's index, e.g. a gitlink) is never disposable, across
+        // ALL destructive categories. Centralized here so every category
+        // inherits it; re-queried fresh at deletion time (`recheck: true`).
+        if let refusal = trackedRefusalReason(path: p, category: category, recheck: recheck) {
+            return (false, refusal)
         }
         // Browser caches (issue #5): only the explicitly enumerated cache
         // directories; a running browser is fail-closed (cache not touched,
