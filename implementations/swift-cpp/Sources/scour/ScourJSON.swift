@@ -57,7 +57,7 @@ enum JSONOut {
     static func scanJSON(
         command: String, mode: String, roots: [String], categories: [Category],
         olderThanDays: Int, includeGlobalCaches: Bool, items: [Item], errors: [ScourErrorEntry],
-        selection: Selection? = nil
+        selection: Selection? = nil, excludedPaths: [ExcludedPath] = []
     ) -> String {
         // Summary aggregates count only non-contained items: a contained
         // item's bytes are already included in its ancestor's bytes, so
@@ -157,6 +157,8 @@ enum JSONOut {
             lines.append(roParts.joined(separator: ",\n"))
             lines.append("  },")
         }
+        let exclParts = excludedPaths.map { e in "{\"path\": \(escape(e.path)), \"reason\": \(escape(e.reason))}" }
+        lines.append("  \"excluded_paths\": [\(exclParts.joined(separator: ", "))],")
         lines.append("  \"items\": [")
         for (idx, item) in items.enumerated() {
             var s = "    { \"path\": \(escape(item.path)), \"category\": \(escape(item.category.rawValue)), \"bytes\": \(item.bytes), \"file_count\": \(item.fileCount), \"age_days\": \(item.ageDays), \"safe\": \(item.safe), \"reason\": \(escape(item.reason)), \"scope\": \(escape(item.scope))"

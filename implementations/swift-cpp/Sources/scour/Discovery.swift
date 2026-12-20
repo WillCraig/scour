@@ -129,15 +129,89 @@ struct Discovery {
     /// Optional per-directory heartbeat during `scanRoot` (used by the
     /// `--progress` stream; the receiver throttles and coarsens).
     var onDirectory: ((String) -> Void)? = nil
+    /// Home used for CoreDevice protection (always the live `$HOME`).
+    var home: String = ScourPaths.home()
+    /// Mount/device-boundary exclusions recorded during discovery (#30).
+    var excluded: [ExcludedPath] = []
+    private var excludedSeen = Set<String>()
 
+    mutating func noteExcluded(_ path: String, reason: String) {
+        let p = ScourPaths.normalize(path)
+        if excludedSeen.insert(p).inserted {
+            excluded.append(ExcludedPath(path: p, reason: reason))
+        }
+    }
+
+    /// Explicit CoreDevice protection: a path under
+    /// `$HOME/Library/Developer/CoreDevice` is never a candidate, even if
+    /// mount detection fails. Called from `add` as a final backstop.
     mutating func add(path: String, category: Category) {
+        if MountGuard.isCoreDevicePath(path, home: home) {
+            noteExcluded(path, reason: MountGuard.coreDeviceReason)
+            return
+        }
         if !candidatePaths.insert(path).inserted { return }
         candidates.append(Candidate(path: path, category: category, isSymlink: ScourPaths.isSymlink(path)))
     }
 
+    /// Base-directory guard for known global locations: must exist, be on the
+    /// home filesystem, have a determinable device id, and not be CoreDevice.
+    /// Missing bases are quiet (existing behavior); excluded bases are noted.
+    mutating func checkBase(_ base: String) -> (st: stat, dev: UInt64)? {
+        guard let st = ScourPaths.lstat(base) else { return nil }
+        if MountGuard.isCoreDevicePath(base, home: home) {
+            noteExcluded(base, reason: MountGuard.coreDeviceReason)
+            return nil
+        }
+        let probe = MountGuard.deviceProbe(base)
+        guard let dev = probe.dev else {
+            noteExcluded(base, reason: MountGuard.unknownDeviceExclusionReason(path: base, home: home))
+            return nil
+        }
+        guard let homeDev = MountGuard.deviceProbe(home).dev else {
+            noteExcluded(base, reason: MountGuard.unknownDeviceReason)
+            return nil
+        }
+        if dev != homeDev {
+            noteExcluded(base, reason: MountGuard.exclusionReason(path: base, home: home))
+            return nil
+        }
+        return (st, dev)
+    }
+
+    /// Direct-entry guard: fail closed on unknown device identity, exclude
+    /// entries on a different device than `referenceDev`, and exclude
+    /// CoreDevice paths explicitly. Returns lstat only when allowed.
+    mutating func checkEntry(_ path: String, referenceDev: UInt64) -> stat? {
+        guard let st = ScourPaths.lstat(path) else { return nil }
+        if MountGuard.isCoreDevicePath(path, home: home) {
+            noteExcluded(path, reason: MountGuard.coreDeviceReason)
+            return nil
+        }
+        let probe = MountGuard.deviceProbe(path)
+        guard let dev = probe.dev else {
+            noteExcluded(path, reason: MountGuard.unknownDeviceExclusionReason(path: path, home: home))
+            return nil
+        }
+        if dev != referenceDev {
+            noteExcluded(path, reason: MountGuard.exclusionReason(path: path, home: home))
+            return nil
+        }
+        return st
+    }
+
+    /// Device reference for an arbitrary discovered path (worktrees): the
+    /// containing named root's device if any, else the home filesystem.
+    func referenceDevice(for path: String, roots: [String]) -> UInt64? {
+        let matching = roots.filter { ScourPaths.isInside(child: path, parent: $0) }.sorted { $0.count > $1.count }
+        if let root = matching.first { return MountGuard.deviceProbe(root).dev }
+        return MountGuard.deviceProbe(home).dev
+    }
+
     /// Project-local artifacts + .xcresult + repo collection under one root.
-    /// Never follows symlinks; never crosses the root's device; never descends
-    /// into `.git` or into an already-found candidate.
+    /// Never follows symlinks; never crosses the root's device (unknown device
+    /// identity fails closed); never descends into `.git`, into an already-found
+    /// candidate, or into CoreDevice; refuses a root on a foreign mount.
     mutating func scanRoot(_ root: String, enabled: Set<Category>) {
         guard let rootStat = ScourPaths.lstat(root) else {
             errors.append(ScourErrorEntry(path: root, message: "root does not exist or is not readable"))
@@ -147,7 +221,14 @@ struct Discovery {
             errors.append(ScourErrorEntry(path: root, message: "root is not a directory"))
             return
         }
-        let rootDev = rootStat.st_dev
+        if let refusal = MountGuard.scanRootRefusalReason(root, home: home) {
+            errors.append(ScourErrorEntry(path: root, message: refusal))
+            return
+        }
+        guard let rootDev = MountGuard.deviceProbe(root).dev else {
+            errors.append(ScourErrorEntry(path: root, message: "refusing root \(root): \(MountGuard.unknownDeviceReason)"))
+            return
+        }
         var stack: [String] = [root]
         var seenRepos = Set<String>()
         while let dir = stack.popLast() {
@@ -175,12 +256,29 @@ struct Discovery {
                 let mode = st.st_mode & S_IFMT
                 if mode == S_IFLNK {
                     if let cat = candidateCategory(name: name, hasPackageJSON: hasPackageJSON, hasNextConfig: hasNextConfig, parent: dir, enabled: enabled) {
-                        add(path: child, category: cat)
+                        // A symlink is never followed; still refuse candidates
+                        // whose own entry identity is foreign/unknown/CoreDevice.
+                        if MountGuard.isCoreDevicePath(child, home: home) {
+                            noteExcluded(child, reason: MountGuard.coreDeviceReason)
+                            continue
+                        }
+                        let probe = MountGuard.deviceProbe(child)
+                        if let dev = probe.dev {
+                            if dev != rootDev {
+                                noteExcluded(child, reason: MountGuard.exclusionReason(path: child, home: home))
+                                continue
+                            }
+                            add(path: child, category: cat)
+                        } else {
+                            noteExcluded(child, reason: MountGuard.unknownDeviceExclusionReason(path: child, home: home))
+                        }
                     }
                     continue // never descend through a symlink
                 }
                 guard mode == S_IFDIR else { continue }
-                if st.st_dev != rootDev { continue } // never cross mount points
+                // Device boundary: fail closed on unknown identity; exclude
+                // entries on a different device, CoreDevice, and mounts.
+                guard checkEntry(child, referenceDev: rootDev) != nil else { continue }
                 // Prune candidate-shaped directories even when their category
                 // is disabled: build output is never descended into (it can
                 // contain checkouts/vendor trees that are not projects).
@@ -207,6 +305,7 @@ struct Discovery {
     mutating func scanKnownChildren(base: String, category: Category, enabled: Set<Category>) {
         guard enabled.contains(category) else { return }
         guard ScourPaths.isDirectory(base) else { return }
+        guard let info = checkBase(base) else { return }
         if ScourPaths.isSymlink(base) {
             add(path: base, category: category)
             return
@@ -214,7 +313,7 @@ struct Discovery {
         do {
             for name in try FileManager.default.contentsOfDirectory(atPath: base) {
                 let child = base + "/" + name
-                guard let st = ScourPaths.lstat(child) else { continue }
+                guard let st = checkEntry(child, referenceDev: info.dev) else { continue }
                 let mode = st.st_mode & S_IFMT
                 if mode == S_IFDIR || mode == S_IFLNK {
                     add(path: child, category: category)
@@ -228,8 +327,8 @@ struct Discovery {
     /// A known cache location that is itself the item.
     mutating func scanKnownItem(path: String, category: Category, enabled: Set<Category>) {
         guard enabled.contains(category) else { return }
-        guard let st = ScourPaths.lstat(path) else { return }
-        let mode = st.st_mode & S_IFMT
+        guard let info = checkBase(path) else { return }
+        let mode = info.st.st_mode & S_IFMT
         if mode == S_IFDIR || mode == S_IFLNK {
             add(path: path, category: category)
         }
@@ -240,8 +339,8 @@ struct Discovery {
     mutating func scanBrowserCaches(home: String, enabled: Set<Category>) {
         guard enabled.contains(.browserCache) else { return }
         for entry in BrowserCaches.entries(home: home) {
-            guard let st = ScourPaths.lstat(entry.path) else { continue }
-            let mode = st.st_mode & S_IFMT
+            guard let info = checkBase(entry.path) else { continue }
+            let mode = info.st.st_mode & S_IFMT
             if mode == S_IFDIR || mode == S_IFLNK {
                 add(path: entry.path, category: .browserCache)
             }
@@ -255,12 +354,12 @@ struct Discovery {
         guard enabled.contains(.trash) else { return }
         let base = TrashInstallerRules.trashBase(home: home)
         guard ScourPaths.isDirectory(base), !ScourPaths.isSymlink(base) else { return }
+        guard let info = checkBase(base) else { return }
         do {
             for name in try FileManager.default.contentsOfDirectory(atPath: base) {
                 if name == "." || name == ".." { continue }
                 let child = base + "/" + name
-                guard let st = ScourPaths.lstat(child) else { continue }
-                _ = st
+                guard checkEntry(child, referenceDev: info.dev) != nil else { continue }
                 add(path: child, category: .trash)
             }
         } catch {
@@ -275,12 +374,13 @@ struct Discovery {
         guard enabled.contains(.installer) else { return }
         for base in TrashInstallerRules.installerBases(home: home) {
             guard ScourPaths.isDirectory(base), !ScourPaths.isSymlink(base) else { continue }
+            guard let info = checkBase(base) else { continue }
             do {
                 for name in try FileManager.default.contentsOfDirectory(atPath: base) {
                     if name.hasPrefix(".") { continue }
                     let child = base + "/" + name
                     guard TrashInstallerRules.installerExtension(path: child) != nil else { continue }
-                    guard let st = ScourPaths.lstat(child) else { continue }
+                    guard let st = checkEntry(child, referenceDev: info.dev) else { continue }
                     let mode = st.st_mode & S_IFMT
                     if mode == S_IFREG || mode == S_IFLNK {
                         add(path: child, category: .installer)
@@ -302,15 +402,15 @@ struct Discovery {
         for base in OrphanLeftovers.enumeratedBases(home: home) {
             let insideRoots = roots.contains { ScourPaths.isInside(child: base, parent: $0) }
             if !insideRoots, !includeGlobal { continue }
-            guard let st = ScourPaths.lstat(base) else { continue }
-            let mode = st.st_mode & S_IFMT
+            guard let info = checkBase(base) else { continue }
+            let mode = info.st.st_mode & S_IFMT
             // Never follow a symlinked Library location.
             if mode == S_IFLNK || mode != S_IFDIR { continue }
             do {
                 for name in try FileManager.default.contentsOfDirectory(atPath: base) {
                     if name.hasPrefix(".") { continue }
                     let child = base + "/" + name
-                    guard let cst = ScourPaths.lstat(child) else { continue }
+                    guard let cst = checkEntry(child, referenceDev: info.dev) else { continue }
                     let cmode = cst.st_mode & S_IFMT
                     if cmode == S_IFDIR || cmode == S_IFREG || cmode == S_IFLNK {
                         add(path: child, category: .orphanLeftover)
@@ -330,10 +430,11 @@ struct Discovery {
             let insideRoots = roots.contains { ScourPaths.isInside(child: dir, parent: $0) }
             if !insideRoots, !includeGlobal { continue }
             guard ScourPaths.isDirectory(dir), !ScourPaths.isSymlink(dir) else { continue }
+            guard let info = checkBase(dir) else { continue }
             do {
                 for name in try FileManager.default.contentsOfDirectory(atPath: dir) {
                     let child = dir + "/" + name
-                    guard let st = ScourPaths.lstat(child) else { continue }
+                    guard let st = checkEntry(child, referenceDev: info.dev) else { continue }
                     if (st.st_mode & S_IFMT) == S_IFLNK { continue }
                     if (st.st_mode & S_IFMT) == S_IFDIR, ScourPaths.exists(child + "/.git") {
                         add(path: child, category: .scratchClone)
@@ -371,7 +472,26 @@ struct Discovery {
                 guard seen.insert(p).inserted else { continue }
                 let insideRoots = roots.contains { ScourPaths.isInside(child: p, parent: $0) }
                 if !insideRoots, !includeGlobal { continue }
-                if ScourPaths.exists(p) { add(path: p, category: .gitWorktree) }
+                if ScourPaths.exists(p) {
+                    if MountGuard.isCoreDevicePath(p, home: home) {
+                        noteExcluded(p, reason: MountGuard.coreDeviceReason)
+                        continue
+                    }
+                    guard let ref = referenceDevice(for: p, roots: roots) else {
+                        noteExcluded(p, reason: MountGuard.unknownDeviceReason)
+                        continue
+                    }
+                    let probe = MountGuard.deviceProbe(p)
+                    guard let dev = probe.dev else {
+                        noteExcluded(p, reason: MountGuard.unknownDeviceExclusionReason(path: p, home: home))
+                        continue
+                    }
+                    if dev != ref {
+                        noteExcluded(p, reason: MountGuard.exclusionReason(path: p, home: home))
+                        continue
+                    }
+                    add(path: p, category: .gitWorktree)
+                }
             }
         }
     }

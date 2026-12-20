@@ -34,7 +34,7 @@ A small library that does the hot path: walking directory trees and totaling all
 
 - Uses macOS `getattrlistbulk()` to fetch many directory entries and their attributes (type, allocated size, modification time, device id) per syscall, instead of one `readdir` + `lstat` pair per entry.
 - Bounded thread pool sized to the machine's performance cores; work stealing across subdirectories.
-- Never follows symlinks; records device ids to avoid crossing mount points and firmlinks.
+- Never follows symlinks; fail-closed device boundary on `st_dev` (issue #30): missing/unknown device identity is excluded without counting or descending, cross-device entries/mounts/firmlinks are excluded and reported, newest-mtime ignores excluded entries, and CoreDevice/DeviceFS is explicitly protected and never walked.
 - Returns per-subtree totals: allocated bytes, file count, newest modification time.
 
 ### Swift ↔ C++ boundary

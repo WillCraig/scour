@@ -518,10 +518,11 @@ extension Discovery {
     mutating func scanDeviceChildren(base: String, category: Category, enabled: Set<Category>) {
         guard enabled.contains(category) else { return }
         guard ScourPaths.isDirectory(base), !ScourPaths.isSymlink(base) else { return }
+        guard let info = checkBase(base) else { return }
         do {
             for name in try FileManager.default.contentsOfDirectory(atPath: base) where Discovery.isUDID(name) {
                 let child = base + "/" + name
-                guard let st = ScourPaths.lstat(child) else { continue }
+                guard let st = checkEntry(child, referenceDev: info.dev) else { continue }
                 let mode = st.st_mode & S_IFMT
                 if mode == S_IFDIR || mode == S_IFLNK {
                     add(path: child, category: category)
@@ -546,10 +547,11 @@ extension Discovery {
         guard enabled.contains(.deviceSupport) else { return }
         let base = home + "/Library/Developer/Xcode/iOS DeviceSupport"
         guard ScourPaths.isDirectory(base), !ScourPaths.isSymlink(base) else { return }
+        guard let info = checkBase(base) else { return }
         do {
             for name in try FileManager.default.contentsOfDirectory(atPath: base) {
                 let child = base + "/" + name
-                guard let st = ScourPaths.lstat(child) else { continue }
+                guard let st = checkEntry(child, referenceDev: info.dev) else { continue }
                 let mode = st.st_mode & S_IFMT
                 if mode == S_IFDIR || mode == S_IFLNK {
                     add(path: child, category: .deviceSupport)
@@ -570,10 +572,11 @@ extension Discovery {
     mutating func scanLibraryChildren(base: String, category: Category, enabled: Set<Category>, exclude: Set<String>, includeRegularFiles: Bool = false) {
         guard enabled.contains(category) else { return }
         guard ScourPaths.isDirectory(base), !ScourPaths.isSymlink(base) else { return }
+        guard let info = checkBase(base) else { return }
         do {
             for name in try FileManager.default.contentsOfDirectory(atPath: base) where !exclude.contains(name) {
                 let child = base + "/" + name
-                guard let st = ScourPaths.lstat(child) else { continue }
+                guard let st = checkEntry(child, referenceDev: info.dev) else { continue }
                 let mode = st.st_mode & S_IFMT
                 if mode == S_IFDIR || mode == S_IFLNK || (includeRegularFiles && mode == S_IFREG) {
                     add(path: child, category: category)

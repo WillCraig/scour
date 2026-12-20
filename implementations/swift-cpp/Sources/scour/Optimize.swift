@@ -209,11 +209,20 @@ enum OptimizeEngine {
     }
 
     /// Recursively scan `rawPath` without following symlinks and without
-    /// crossing devices. Records errors so callers fail closed.
-    static func scanTree(_ rawPath: String, expectedDev: dev_t, into acc: inout (bytes: UInt64, files: UInt64), scanError: inout String?) {
+    /// crossing devices. Records errors so callers fail closed. Device identity
+    /// is probed per entry via MountGuard; unknown identity refuses (fail-closed).
+    static func scanTree(_ rawPath: String, expectedDev: UInt64, into acc: inout (bytes: UInt64, files: UInt64), scanError: inout String?, recheck: Bool = false) {
         let p = ScourPaths.normalize(rawPath)
         guard let st = ScourPaths.lstat(p) else {
             scanError = "cannot stat \(p)"
+            return
+        }
+        guard let dev = MountGuard.deviceProbe(p, recheck: recheck).dev else {
+            scanError = "cannot determine filesystem device identity for \(p); refusing (fail-closed)"
+            return
+        }
+        if dev != expectedDev {
+            scanError = "crosses mount point at \(p); refusing"
             return
         }
         let mode = st.st_mode & S_IFMT
@@ -224,10 +233,6 @@ enum OptimizeEngine {
             acc.files += 1
             return
         }
-        if st.st_dev != expectedDev {
-            scanError = "crosses mount point at \(p); refusing"
-            return
-        }
         let entries: [String]
         do {
             entries = try FileManager.default.contentsOfDirectory(atPath: p)
@@ -236,12 +241,12 @@ enum OptimizeEngine {
             return
         }
         for name in entries {
-            scanTree(p == "/" ? "/" + name : p + "/" + name, expectedDev: expectedDev, into: &acc, scanError: &scanError)
+            scanTree(p == "/" ? "/" + name : p + "/" + name, expectedDev: expectedDev, into: &acc, scanError: &scanError, recheck: recheck)
             if scanError != nil { return }
         }
     }
 
-    static func preflight(target: String, home: String, config: ScourConfig, probeOwner: Bool) -> OptimizePreflight {
+    static func preflight(target: String, home: String, config: ScourConfig, probeOwner: Bool, recheck: Bool = false) -> OptimizePreflight {
         let normHome = ScourPaths.normalize(home)
         let p = ScourPaths.normalize(target)
         let cachesBase = ScourPaths.normalize(normHome + "/Library/Caches")
@@ -259,6 +264,12 @@ enum OptimizeEngine {
         }
         if ScourPaths.isSymlink(normHome) {
             return fail("home directory is a symlink; refusing to traverse", exists: true)
+        }
+        if MountGuard.isCoreDevicePath(p, home: normHome) {
+            return fail("\(MountGuard.coreDeviceReason) — refusing to target CoreDevice", exists: ScourPaths.exists(p))
+        }
+        guard let homeDev = MountGuard.deviceProbe(normHome, recheck: recheck).dev else {
+            return fail("home filesystem device identity could not be determined; failing closed", exists: true)
         }
         // Protected config paths: never touch a protected path or anything
         // inside/containing one.
@@ -288,11 +299,17 @@ enum OptimizeEngine {
             if mode == S_IFLNK {
                 return fail("path component \(current) is a symlink; refusing to traverse", exists: true)
             }
+            if MountGuard.isCoreDevicePath(current, home: normHome) {
+                return fail("\(MountGuard.coreDeviceReason) — refusing to target CoreDevice", exists: true)
+            }
             if idx < relative.count - 1 {
                 guard mode == S_IFDIR else {
                     return fail("path ancestor \(current) is not a directory; refusing", exists: false)
                 }
-                if st.st_dev != homeStat.st_dev {
+                guard let dev = MountGuard.deviceProbe(current, recheck: recheck).dev else {
+                    return fail("cannot determine filesystem device identity for \(current); refusing (fail-closed)", exists: true)
+                }
+                if dev != homeDev {
                     return fail("path ancestor \(current) crosses a mount point; refusing", exists: true)
                 }
                 continue
@@ -301,7 +318,10 @@ enum OptimizeEngine {
             if mode != S_IFDIR {
                 return fail("target is not a directory; refusing", exists: true)
             }
-            if st.st_dev != homeStat.st_dev {
+            guard let dev = MountGuard.deviceProbe(current, recheck: recheck).dev else {
+                return fail("cannot determine filesystem device identity for \(current); refusing (fail-closed)", exists: true)
+            }
+            if dev != homeDev {
                 return fail("target crosses a mount point; refusing", exists: true)
             }
             if probeOwner {
@@ -315,7 +335,7 @@ enum OptimizeEngine {
             }
             var acc: (bytes: UInt64, files: UInt64) = (0, 0)
             var treeError: String? = nil
-            scanTree(current, expectedDev: homeStat.st_dev, into: &acc, scanError: &treeError)
+            scanTree(current, expectedDev: homeDev, into: &acc, scanError: &treeError, recheck: recheck)
             if let treeError {
                 return fail("unsafe to remove: \(treeError)", exists: true, probeFailed: true)
             }
@@ -327,12 +347,18 @@ enum OptimizeEngine {
         return fail("not present; nothing to do", exists: false)
     }
 
-    /// Delete a tree rooted at `path` without following symlinks. Verifies
-    /// the root is a real directory on `expectedDev` first; symlink entries
-    /// are unlinked, directories are recursed only when on the same device.
-    static func removeTreeNoFollow(_ path: String, expectedDev: dev_t) throws {
+    /// Delete a tree rooted at `path` without following symlinks. Re-probes
+    /// device identity immediately before removing every entry (`recheck`
+    /// seam aware); unknown identity or a different device refuses.
+    static func removeTreeNoFollow(_ path: String, expectedDev: UInt64, recheck: Bool = true) throws {
         let p = ScourPaths.normalize(path)
         guard let st = ScourPaths.lstat(p) else { return }
+        guard let dev = MountGuard.deviceProbe(p, recheck: recheck).dev else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EIO), userInfo: [NSLocalizedDescriptionKey: "cannot determine filesystem device identity at \(p); refusing (fail-closed)"])
+        }
+        if dev != expectedDev {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EXDEV), userInfo: [NSLocalizedDescriptionKey: "refusing to cross mount point at \(p)"])
+        }
         let mode = st.st_mode & S_IFMT
         if mode == S_IFLNK {
             if Darwin.unlink(p) != 0 {
@@ -346,12 +372,9 @@ enum OptimizeEngine {
             }
             return
         }
-        if st.st_dev != expectedDev {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EXDEV), userInfo: [NSLocalizedDescriptionKey: "refusing to cross mount point at \(p)"])
-        }
         let entries = try FileManager.default.contentsOfDirectory(atPath: p)
         for name in entries {
-            try removeTreeNoFollow(p + "/" + name, expectedDev: expectedDev)
+            try removeTreeNoFollow(p == "/" ? "/" + name : p + "/" + name, expectedDev: expectedDev, recheck: recheck)
         }
         if Darwin.rmdir(p) != 0 {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "rmdir failed for \(p): \(String(cString: strerror(errno)))"])
@@ -440,7 +463,7 @@ enum OptimizeEngine {
                 }
                 // Apply: re-check every guard immediately before deletion,
                 // then remove without following symlinks.
-                let recheck = preflight(target: target, home: home, config: config, probeOwner: true)
+                let recheck = preflight(target: target, home: home, config: config, probeOwner: true, recheck: true)
                 if recheck.probeFailed {
                     errors.append(ScourErrorEntry(path: target, message: recheck.reason))
                 }
@@ -455,16 +478,16 @@ enum OptimizeEngine {
                     ))
                     continue
                 }
-                guard let homeStat = ScourPaths.lstat(ScourPaths.normalize(home)) else {
-                    errors.append(ScourErrorEntry(path: target, message: "home disappeared before deletion"))
+                guard let homeDev = MountGuard.deviceProbe(ScourPaths.normalize(home), recheck: true).dev else {
+                    errors.append(ScourErrorEntry(path: target, message: "home filesystem device identity unavailable before deletion"))
                     results.append(OptimizeTargetResult(
-                        path: target, action: "failed", safe: true, reason: "home disappeared before deletion; failing closed",
+                        path: target, action: "failed", safe: true, reason: "home filesystem device identity unavailable before deletion; failing closed",
                         exists: true, bytes: 0, fileCount: 0, deleted: false
                     ))
                     continue
                 }
                 do {
-                    try removeTreeNoFollow(target, expectedDev: homeStat.st_dev)
+                    try removeTreeNoFollow(target, expectedDev: homeDev, recheck: true)
                     if ScourPaths.exists(target) {
                         let msg = "delete failed: target still exists after removal attempt"
                         errors.append(ScourErrorEntry(path: target, message: msg))

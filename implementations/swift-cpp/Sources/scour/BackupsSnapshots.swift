@@ -250,16 +250,20 @@ extension Discovery {
         let base = IOSBackupScanner.backupRoot(home: home)
         let insideRoots = roots.contains { ScourPaths.isInside(child: base, parent: $0) }
         if !insideRoots, !includeGlobal { return }
-        guard ScourPaths.isDirectory(base) || ScourPaths.isSymlink(base) else { return }
+        guard ScourPaths.lstat(base) != nil else { return }
         if ScourPaths.isSymlink(base) {
+            guard let info = checkBase(base) else { return }
+            _ = info
             add(path: base, category: .iosBackup)
             return
         }
+        guard ScourPaths.isDirectory(base) else { return }
+        guard let info = checkBase(base) else { return }
         do {
             for name in try FileManager.default.contentsOfDirectory(atPath: base) {
                 if name.hasPrefix(".") { continue }
                 let child = base + "/" + name
-                guard let st = ScourPaths.lstat(child) else { continue }
+                guard let st = checkEntry(child, referenceDev: info.dev) else { continue }
                 let mode = st.st_mode & S_IFMT
                 if mode == S_IFDIR || mode == S_IFLNK {
                     add(path: child, category: .iosBackup)
