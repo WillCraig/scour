@@ -2,7 +2,6 @@ import Foundation
 import XCTest
 @testable import ScourMenuBar
 
-@MainActor
 final class ViewModelFlowTests: XCTestCase {
     private var dir: URL!
     private var supportDir: URL!
@@ -22,6 +21,7 @@ final class ViewModelFlowTests: XCTestCase {
         try await super.tearDown()
     }
 
+    @MainActor
     private func makeVM(override: String? = nil) -> ScourViewModel {
         ScourViewModel(
             engineOverride: override ?? stub.url.path,
@@ -31,6 +31,7 @@ final class ViewModelFlowTests: XCTestCase {
             bundledCandidates: [])
     }
 
+    @MainActor
     func testBootstrapReadyAndDoctorAttention() async {
         let vm = makeVM()
         await vm.bootstrap()
@@ -44,6 +45,7 @@ final class ViewModelFlowTests: XCTestCase {
         XCTAssertNotNil(vm.diskFreeBytes)
     }
 
+    @MainActor
     func testMissingEngineDisablesEverything() async {
         let vm = makeVM(override: "/nonexistent/scour-xyz")
         await vm.bootstrap()
@@ -55,6 +57,7 @@ final class ViewModelFlowTests: XCTestCase {
         XCTAssertTrue(vm.statusTitle.contains("no engine"))
     }
 
+    @MainActor
     func testWrongSchemaEngineIsIncompatible() async throws {
         let badDir = try StubEngine.makeTempDir(testName: "vm-schema")
         defer { try? FileManager.default.removeItem(at: badDir) }
@@ -70,6 +73,7 @@ final class ViewModelFlowTests: XCTestCase {
         XCTAssertNil(vm.scanResult)
     }
 
+    @MainActor
     func testFullCleanFlowPreviewConfirmApplyAudit() async throws {
         let vm = makeVM()
         await vm.bootstrap()
@@ -124,6 +128,7 @@ final class ViewModelFlowTests: XCTestCase {
         XCTAssertFalse(vm.showConfirm)
     }
 
+    @MainActor
     func testCancelPreviewNeverApplies() async {
         let vm = makeVM()
         await vm.bootstrap()
@@ -140,6 +145,7 @@ final class ViewModelFlowTests: XCTestCase {
         XCTAssertTrue(vm.auditEntries.isEmpty)
     }
 
+    @MainActor
     func testPreviewSelectionFileSentPathsOnly() async {
         let vm = makeVM()
         await vm.bootstrap()
@@ -177,6 +183,7 @@ final class ViewModelFlowTests: XCTestCase {
         return argv[idx + 1]
     }
 
+    @MainActor
     func testOptInAndTrashFlagsFlowToScanPreviewConfirmApply() async {
         let vm = makeVM()
         await vm.bootstrap()
@@ -225,6 +232,7 @@ final class ViewModelFlowTests: XCTestCase {
         XCTAssertEqual(vm.completion?.deleted.map(\.path), ["/Users/test/Developer/clean-swift/.build"])
     }
 
+    @MainActor
     func testTrashDefaultOffAndMissingOrZeroAgeBlocksScan() async {
         let vm = makeVM()
         await vm.bootstrap()
@@ -257,6 +265,7 @@ final class ViewModelFlowTests: XCTestCase {
                        "enabling Trash must not silently enable global scope")
     }
 
+    @MainActor
     func testReportOnlyCategoriesNeverSelectableOrSentToApply() async throws {
         let root = try StubEngine.makeTempDir(testName: "vm-report-only")
         defer { try? FileManager.default.removeItem(at: root) }
