@@ -2,7 +2,7 @@ import Foundation
 
 /// Fixture-only environment overrides (`SCOUR_SIMCTL`, `SCOUR_PS`,
 /// `SCOUR_FAKE_RUNNING_APPS`, `SCOUR_TEST_APP_DIRS`,
-/// `SCOUR_FAKE_RUNNING_BROWSERS`, `SCOUR_TMUTIL`, ...).
+/// `SCOUR_FAKE_RUNNING_BROWSERS`, `SCOUR_TMUTIL`, `SCOUR_GIT`, ...).
 ///
 /// These are compiled into the binary only when it is built for contract
 /// tests with `-Xswiftc -DSCOUR_TEST_SEAMS`. Production release builds
@@ -18,6 +18,11 @@ import Foundation
 /// - `SCOUR_FAKE_DEVICE_RECHECK_OVERRIDES`: same format, applied only when a
 ///   deletion-time safety re-check probes device identity (`recheck: true`),
 ///   so tests can prove a device change between scan and deletion is refused.
+/// Git-tracked-path seam:
+/// - `SCOUR_GIT`: executable used as `git` by tests (e.g. a wrapper that fails
+///   `ls-files` or flips a repo between scan and deletion), letting tests
+///   prove git-error fail-closed and deletion-time re-checks without touching
+///   real repos. Production builds ignore it like every other seam.
 enum TestSeams {
     static func env(_ name: String) -> String? {
         #if SCOUR_TEST_SEAMS

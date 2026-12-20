@@ -47,7 +47,7 @@ FLAGS:
 
 SAFETY: dry-run by default; discovery is confined to the named roots unless
 --include-global-caches is given; protected paths, dirty/unpushed git state,
-symlinks, and unknown-age items are never deleted. Analyze is read-only and
+git-tracked paths, symlinks, and unknown-age items are never deleted. Analyze is read-only and
 confined to its target path: it never follows symlinks or crosses mounts.
 v1.1 categories (simulator, xctest-device, device-support, gradle-cache,
 maven-cache, bun-cache, library-caches, library-logs) are opt-in only:
@@ -431,7 +431,7 @@ func collectItems(
     let candidateRepos = discovery.candidates.compactMap {
         GitGuard.enclosingRepo(for: $0.path, home: home)
     }
-    evaluator.prewarm(repos: candidateRepos)
+    evaluator.prewarm(repos: candidateRepos, candidates: discovery.candidates.map { ($0.path, $0.category) })
     let now = Int64(Date().timeIntervalSince1970)
     var items: [Item] = []
     for cand in discovery.candidates {
