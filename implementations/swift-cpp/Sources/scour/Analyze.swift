@@ -39,19 +39,20 @@ struct AnalyzeNode {
 final class AnalyzeBuilder {
     let top: Int
     let maxDepth: Int
-    private var rootDev: Int32 = 0
+    let home: String
+    private var rootDev: UInt64 = 0
     private(set) var errors: [ScourErrorEntry] = []
+    private let excludedCollector = ExcludedCollector()
+    var excluded: [ExcludedPath] { excludedCollector.all }
 
-    init(top: Int, maxDepth: Int) {
+    init(top: Int, maxDepth: Int, home: String = ScourPaths.home()) {
         self.top = top
         self.maxDepth = maxDepth
+        self.home = home
     }
 
-    func build(target: String) -> AnalyzeNode {
-        if let st = ScourPaths.lstat(target) {
-            rootDev = st.st_dev
-        }
-        return buildNode(path: target, depth: 0)
+    private func noteExcluded(_ path: String, _ reason: String) {
+        excludedCollector.add(path, reason: reason)
     }
 
     private func nodeName(for path: String) -> String {
@@ -59,13 +60,50 @@ final class AnalyzeBuilder {
         return (path as NSString).lastPathComponent
     }
 
+    func build(target: String) -> AnalyzeNode {
+        let name = nodeName(for: target)
+        if let refusal = MountGuard.analyzeTargetRefusalReason(target, home: home) {
+            errors.append(ScourErrorEntry(path: target, message: refusal))
+            return AnalyzeNode(name: name, path: target, bytes: 0, fileCount: 0, depth: 0, kind: "directory")
+        }
+        if ScourPaths.lstat(target) != nil {
+            if let dev = MountGuard.deviceProbe(target).dev {
+                rootDev = dev
+            }
+        }
+        return buildNode(path: target, depth: 0)
+    }
+
+    private func kindFor(_ mode: UInt16) -> String {
+        if mode == S_IFDIR { return "directory" }
+        if mode == S_IFLNK { return "symlink" }
+        if mode == S_IFREG { return "file" }
+        return "other"
+    }
+
     private func buildNode(path: String, depth: Int) -> AnalyzeNode {
         let name = nodeName(for: path)
+        // Explicit CoreDevice protection: never read or size anything under
+        // CoreDevice/DeviceFS, even if mount detection fails.
+        if MountGuard.isCoreDevicePath(path, home: home) {
+            noteExcluded(path, MountGuard.coreDeviceReason)
+            return AnalyzeNode(name: name, path: path, bytes: 0, fileCount: 0, depth: depth, kind: "directory")
+        }
         guard let st = ScourPaths.lstat(path) else {
             errors.append(ScourErrorEntry(path: path, message: "cannot stat path"))
             return AnalyzeNode(name: name, path: path, bytes: 0, fileCount: 0, depth: depth, kind: "other")
         }
         let mode = st.st_mode & S_IFMT
+        // Fail-closed device boundary: unknown identity excludes without
+        // counting; different device than target excludes without descending.
+        guard let dev = MountGuard.deviceProbe(path).dev else {
+            noteExcluded(path, MountGuard.unknownDeviceExclusionReason(path: path, home: home))
+            return AnalyzeNode(name: name, path: path, bytes: 0, fileCount: 0, depth: depth, kind: kindFor(mode))
+        }
+        if dev != rootDev {
+            noteExcluded(path, MountGuard.exclusionReason(path: path, home: home))
+            return AnalyzeNode(name: name, path: path, bytes: 0, fileCount: 0, depth: depth, kind: kindFor(mode))
+        }
         if mode == S_IFLNK {
             // Symlinks are never followed: the link itself is a leaf
             // with its own allocated size (walker semantics).
@@ -79,17 +117,15 @@ final class AnalyzeBuilder {
         guard mode == S_IFDIR else {
             return AnalyzeNode(name: name, path: path, bytes: 0, fileCount: 0, depth: depth, kind: "other")
         }
-        // Mount guard: never cross to a different device than the
-        // target the user named (walker drops such entries entirely).
-        if st.st_dev != rootDev {
-            return AnalyzeNode(name: name, path: path, bytes: 0, fileCount: 0, depth: depth, kind: "directory")
-        }
         if depth >= maxDepth {
             // Frontier: the walker sizes the whole subtree with the
             // scan engine's accounting; the tree does not expand it.
             let stats = WalkerBridge.walk(path: path)
             for e in stats.errors {
                 errors.append(ScourErrorEntry(path: e, message: "unreadable during walk"))
+            }
+            for ex in stats.excluded {
+                noteExcluded(ex.path, ex.reason)
             }
             return AnalyzeNode(name: name, path: path, bytes: stats.bytes,
                                fileCount: stats.fileCount, depth: depth, kind: "directory")
@@ -134,9 +170,10 @@ func analyzeNodeJSON(_ node: AnalyzeNode) -> String {
     return "{ \"name\": \(JSONOut.escape(node.name)), \"path\": \(JSONOut.escape(node.path)), \"bytes\": \(node.bytes), \"file_count\": \(node.fileCount), \"depth\": \(node.depth), \"kind\": \(JSONOut.escape(node.kind)), \"is_symlink\": \(node.isSymlink), \"children\": [\(childrenJSON)], \"children_truncated\": \(node.childrenTruncated), \"omitted_children\": \(node.omittedChildren), \"omitted_bytes\": \(node.omittedBytes) }"
 }
 
-func analyzeJSON(target: String, top: Int, maxDepth: Int, root: AnalyzeNode, errors: [ScourErrorEntry]) -> String {
+func analyzeJSON(target: String, top: Int, maxDepth: Int, root: AnalyzeNode, errors: [ScourErrorEntry], excluded: [ExcludedPath]) -> String {
     let nodeJSON = analyzeNodeJSON(root)
     let errParts = errors.map { e in "{\"path\": \(JSONOut.escape(e.path)), \"message\": \(JSONOut.escape(e.message))}" }
+    let exclParts = excluded.map { e in "{\"path\": \(JSONOut.escape(e.path)), \"reason\": \(JSONOut.escape(e.reason))}" }
     var lines: [String] = []
     lines.append("{")
     lines.append("  \"schema_version\": 1,")
@@ -149,6 +186,7 @@ func analyzeJSON(target: String, top: Int, maxDepth: Int, root: AnalyzeNode, err
     lines.append("  \"depth\": \(maxDepth),")
     lines.append("  \"filters\": { \"top\": \(top), \"depth\": \(maxDepth) },")
     lines.append("  \"summary\": { \"total_bytes\": \(root.bytes), \"file_count\": \(root.fileCount), \"node_count\": \(analyzeNodeCount(root)), \"error_count\": \(errors.count) },")
+    lines.append("  \"excluded_paths\": [\(exclParts.joined(separator: ", "))],")
     lines.append("  \"tree\": \(nodeJSON),")
     lines.append("  \"root\": \(nodeJSON),")
     lines.append("  \"errors\": [\(errParts.joined(separator: ", "))]")
@@ -169,12 +207,13 @@ func humanAnalyzeNode(_ node: AnalyzeNode, indent: String, isLast: Bool, lines: 
     }
 }
 
-func humanAnalyze(target: String, top: Int, maxDepth: Int, root: AnalyzeNode, errors: [ScourErrorEntry]) -> String {
+func humanAnalyze(target: String, top: Int, maxDepth: Int, root: AnalyzeNode, errors: [ScourErrorEntry], excluded: [ExcludedPath]) -> String {
     var lines: [String] = []
     lines.append("scour analyze (report)")
     lines.append("target: \(target)  top: \(top)  depth: \(maxDepth)")
     humanAnalyzeNode(root, indent: "", isLast: true, lines: &lines)
     lines.append("\(analyzeNodeCount(root)) nodes, \(root.bytes) bytes total, \(root.fileCount) files")
+    for ex in excluded { lines.append("excluded: \(ex.path) — \(ex.reason)") }
     for e in errors { lines.append("error: \(e.path): \(e.message)") }
     return lines.joined(separator: "\n")
 }
@@ -195,13 +234,15 @@ func runAnalyze(json: Bool, targetRaw: String?, top: Int, maxDepth: Int, configP
         return 2
     }
     let target = ScourPaths.absolutize(targetRaw ?? ".")
-    let builder = AnalyzeBuilder(top: top, maxDepth: maxDepth)
+    let home = ScourPaths.home()
+    let builder = AnalyzeBuilder(top: top, maxDepth: maxDepth, home: home)
     let root = builder.build(target: target)
     let errors = builder.errors
+    let excluded = builder.excluded
     if json {
-        print(analyzeJSON(target: target, top: top, maxDepth: maxDepth, root: root, errors: errors))
+        print(analyzeJSON(target: target, top: top, maxDepth: maxDepth, root: root, errors: errors, excluded: excluded))
     } else {
-        print(humanAnalyze(target: target, top: top, maxDepth: maxDepth, root: root, errors: errors))
+        print(humanAnalyze(target: target, top: top, maxDepth: maxDepth, root: root, errors: errors, excluded: excluded))
     }
     return errors.isEmpty ? 0 : 1
 }

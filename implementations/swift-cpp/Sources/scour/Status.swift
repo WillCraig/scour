@@ -244,6 +244,7 @@ enum StatusCollector {
         let roots = config.roots
         let enabled = Category.defaultOrder.filter { !config.disabledCategories.contains($0.rawValue) }
         var errors: [ScourErrorEntry] = []
+        var excluded: [ExcludedPath] = []
         let opts = Options()
         let reporter = ProgressReporter(enabled: false, command: "scan", mode: "report")
         let deadlineState = DeadlineState()
@@ -251,7 +252,7 @@ enum StatusCollector {
         let items = collectItems(
             opts: opts, config: config, roots: roots, enabled: enabled,
             includeGlobal: config.includeGlobalCaches, freshBuildDays: config.freshBuildDays,
-            git: git, errors: &errors, reporter: reporter,
+            git: git, errors: &errors, excluded: &excluded, reporter: reporter,
             deadline: deadline, deadlineState: deadlineState
         )
         let candidates = items.filter { $0.containedBy == nil }

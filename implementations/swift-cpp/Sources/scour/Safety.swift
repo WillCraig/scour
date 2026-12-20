@@ -151,6 +151,12 @@ final class SafetyEvaluator: @unchecked Sendable {
     /// completed makes the item unsafe.
     func evaluate(path: String, category: Category, ageDays: Int, ageThreshold: Int, recheck: Bool) -> (Bool, String) {
         let p = ScourPaths.normalize(path)
+        // Explicit CoreDevice/DeviceFS protection (issue #30): belt-and-
+        // suspenders regardless of mount detection, in every mode including
+        // deletion-time re-check. Never a candidate, never safe.
+        if MountGuard.isCoreDevicePath(p, home: home) {
+            return (false, MountGuard.coreDeviceReason)
+        }
         if ScourPaths.isSymlink(p) {
             return (false, "symlink candidate is never followed for deletion")
         }
@@ -163,6 +169,17 @@ final class SafetyEvaluator: @unchecked Sendable {
             }
             if ScourPaths.isInside(child: prot, parent: p) {
                 return (false, "contains protected path \(prot)")
+            }
+        }
+        // Device/mount boundary check, re-probed at deletion time (recheck:
+        // true) so a device-id change or a path becoming a mount point after
+        // the scan refuses deletion here. Time Machine snapshot paths are
+        // synthetic (report-only, never a filesystem walk/delete) and skip.
+        if category != .timeMachineSnapshot {
+            if let refusal = MountGuard.candidateDeviceRefusalReason(
+                path: p, home: home, roots: roots, recheck: recheck
+            ) {
+                return (false, refusal)
             }
         }
         // The pnpm store is prune-only: deleting it wholesale breaks store

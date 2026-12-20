@@ -337,11 +337,13 @@ func nearestContainingIndices(for paths: [String]) -> [Int?] {
 func collectItems(
     opts: Options, config: ScourConfig, roots: [String], enabled: [Category],
     includeGlobal: Bool, freshBuildDays: Int,
-    git: String?, errors: inout [ScourErrorEntry], reporter: ProgressReporter,
+    git: String?, errors: inout [ScourErrorEntry], excluded: inout [ExcludedPath], reporter: ProgressReporter,
     deadline: Date? = nil, deadlineState: DeadlineState? = nil
 ) -> [Item] {
     let home = ScourPaths.home()
     var discovery = Discovery()
+    discovery.home = home
+    let excludedCollector = ExcludedCollector()
     let enabledSet = Set(enabled)
     reporter.phaseProgress("discover", currentPath: roots.first)
     for root in roots {
@@ -403,6 +405,7 @@ func collectItems(
         reporter.errorEvent(path: e.path, message: e.message, phase: "discover")
     }
     errors.append(contentsOf: discovery.errors)
+    excludedCollector.add(discovery.excluded)
     reporter.setTotalCandidates(discovery.candidates.count)
     // Candidate-level containment (path ancestry among all candidates),
     // used only to keep the progress `bytes_found` counter equal to the
@@ -506,6 +509,7 @@ func collectItems(
                 errors.append(ScourErrorEntry(path: e, message: "unreadable during walk"))
                 reporter.errorEvent(path: e, message: "unreadable during walk", phase: "size")
             }
+            excludedCollector.add(stats.excluded)
         }
         // Zero/missing newest mtime => age unknown (-1), fail-closed. It
         // must never be reported as a huge age that passes age gates.
@@ -594,6 +598,7 @@ func collectItems(
     reporter.phaseProgress("size", currentPath: roots.first)
     items.sort { byteOrderLess($0.path, $1.path) }
     markContained(&items)
+    excluded = excludedCollector.all
     return items
 }
 
@@ -771,7 +776,7 @@ func mainWorktreePath(for worktree: String, git: String) -> String? {
     return nil
 }
 
-func humanScan(command: String, mode: String, items: [Item], errors: [ScourErrorEntry]) {
+func humanScan(command: String, mode: String, items: [Item], errors: [ScourErrorEntry], excluded: [ExcludedPath] = []) {
     print("scour \(command) (\(mode))")
     // Group by scope (root first, then global). Contained items are listed
     // under their own scope but excluded from all byte totals below.
@@ -850,6 +855,12 @@ func humanScan(command: String, mode: String, items: [Item], errors: [ScourError
         // Already covered in per-category totals, but surface a one-line note for any report-only item.
         if item.category == .iosBackup || item.category == .timeMachineSnapshot { continue }
         print("report-only \(item.category.rawValue): \(item.path) — \(item.reason)")
+    }
+    if !excluded.isEmpty {
+        print("== excluded mounted/phantom paths (not walked, not counted in totals) ==")
+        for ex in excluded {
+            print("excluded\t\(ex.path)\t— \(ex.reason)")
+        }
     }
     for e in errors { print("error: \(e.path): \(e.message)") }
 }
@@ -1064,10 +1075,11 @@ do {
 let mode = opts.command == "scan" ? "report" : (opts.apply ? "apply" : "dry-run")
 let reporter = ProgressReporter(enabled: opts.progress, command: opts.command, mode: mode)
 var errors: [ScourErrorEntry] = []
+var excludedPaths: [ExcludedPath] = []
 var items = collectItems(
     opts: opts, config: config, roots: roots, enabled: enabled,
     includeGlobal: effectiveIncludeGlobal, freshBuildDays: effectiveFreshBuildDays,
-    git: git, errors: &errors, reporter: reporter
+    git: git, errors: &errors, excluded: &excludedPaths, reporter: reporter
 )
 
 // Selection flags (SPEC "Selection"): path selection is exact and
@@ -1185,9 +1197,9 @@ if opts.json {
     print(JSONOut.scanJSON(
         command: opts.command, mode: mode, roots: roots, categories: enabled,
         olderThanDays: opts.olderThan ?? 0, includeGlobalCaches: effectiveIncludeGlobal,
-        items: items, errors: errors, selection: selection
+        items: items, errors: errors, selection: selection, excludedPaths: excludedPaths
     ))
 } else {
-    humanScan(command: opts.command, mode: mode, items: items, errors: errors)
+    humanScan(command: opts.command, mode: mode, items: items, errors: errors, excluded: excludedPaths)
 }
 exit(errors.isEmpty ? 0 : 1)

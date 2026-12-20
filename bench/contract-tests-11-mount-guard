@@ -1,0 +1,634 @@
+#!/usr/bin/env python3
+"""Contract tests for issue #30 — filesystem mount guard + CoreDevice protection.
+
+Fixtures only: every path is a temporary fixture under $TMPDIR; no real path is
+scanned, modified, or deleted. Simulated device-id changes use the compile-time
+test seams (`SCOUR_TEST_SEAMS`):
+  SCOUR_FAKE_DEVICE_OVERRIDES="prefix=dev;prefix2=unknown;..."
+  SCOUR_FAKE_DEVICE_RECHECK_OVERRIDES="prefix=dev;..."  (deletion re-check only)
+These seams exist only in contract-test binaries; production builds ignore them.
+
+Proves (simulated, not real mounts; real-Mac read-only verification is separate):
+- Walker/Discovery/Analyze/Optimize fail closed on the device boundary:
+  different-device entries are not counted/descended/candidates, missing device
+  identity is excluded fail-closed, the newest-mtime aggregate ignores excluded
+  entries, and excluded bytes never enter total/reclaimable totals.
+- CoreDevice/DeviceFS is explicitly protected and never a candidate or deletion
+  target in any mode, even when mount detection is forced to agree (same
+  simulated device id) or forced to fail (unknown identity); DeviceFS is never
+  walked (an unreadable nested tree cannot produce scan errors).
+- A scan root / analyze target on a foreign mount is refused by default with a
+  clear error; no loose opt-in exists.
+- Optimize refuses cross-device/unknown-device cache targets and re-checks
+  device identity at deletion time.
+- clean --apply re-checks device identity at deletion time: a device change
+  (or unknown identity) between scan and deletion refuses and preserves the item.
+- Honest reporting: JSON `excluded_paths` and human output name excluded
+  mounted/phantom/CoreDevice paths with plain-language reasons and no bytes.
+- Optional `--production-binary PATH`: probes that a production build (no
+  SCOUR_TEST_SEAMS) ignores the device seams.
+
+Usage: bench/contract-tests-11-mount-guard [--binary PATH] [--production-binary PATH]
+   env: SCOUR_BIN overrides the default contract-test binary location.
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(SCRIPT_DIR)
+NOW = time.time()
+DAY = 86400
+OLD = NOW - 40 * DAY
+BIG = 2 * 1024 * 1024
+
+FAILURES = []
+PASSES = [0]
+FIXTURES = []
+
+
+def check(cond, label, detail=""):
+    if cond:
+        PASSES[0] += 1
+        print(f"  ok: {label}")
+    else:
+        FAILURES.append(f"{label} {detail}".strip())
+        print(f"  FAIL: {label} {detail}")
+
+
+def write_bytes(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(data)
+
+
+def age_tree(root, ts=OLD):
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in filenames + dirnames:
+            p = os.path.join(dirpath, name)
+            try:
+                os.utime(p, (ts, ts), follow_symlinks=False)
+            except OSError:
+                pass
+    try:
+        os.utime(root, (ts, ts), follow_symlinks=False)
+    except OSError:
+        pass
+
+
+def base_env(home):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SCOUR_")}
+    env["HOME"] = home
+    env["SCOUR_TMUTIL"] = "/usr/bin/true"
+    env["SCOUR_FAKE_TMUTIL_OUTPUT"] = ""
+    return env
+
+
+class Fixture:
+    def __init__(self, prefix="scour-mount-"):
+        self.root_dir = tempfile.mkdtemp(prefix=prefix)
+        FIXTURES.append(self.root_dir)
+        self.home = os.path.join(self.root_dir, "home")
+        self.config = os.path.join(self.root_dir, "config.toml")
+        os.makedirs(self.home, exist_ok=True)
+        with open(self.config, "w") as fh:
+            fh.write('roots = ["~/Developer"]\n')
+        self.root = os.path.join(self.home, "Developer")
+        self.core_device = os.path.join(self.home, "Library", "Developer", "CoreDevice")
+        self.device_fs = os.path.join(self.core_device, "DeviceFS")
+
+    def p(self, rel):
+        return os.path.join(self.home, rel)
+
+    def cleanup(self):
+        for f in FIXTURES:
+            shutil.rmtree(f, ignore_errors=True)
+
+
+def run(binary, fixture, *args, overrides=None, recheck=None, expect_json=True, timeout=120):
+    env = base_env(fixture.home)
+    if overrides:
+        env["SCOUR_FAKE_DEVICE_OVERRIDES"] = overrides
+    if recheck:
+        env["SCOUR_FAKE_DEVICE_RECHECK_OVERRIDES"] = recheck
+    cmd = [binary, *args]
+    if args and args[0] in ("scan", "clean", "optimize", "analyze") \
+            and "--config" not in args and not any(a.startswith("--config=") for a in args):
+        cmd += ["--config", fixture.config]
+    r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
+    data = None
+    if expect_json and r.returncode in (0, 1) and r.stdout.strip().startswith("{"):
+        try:
+            data = json.loads(r.stdout)
+        except ValueError as e:
+            check(False, f"valid JSON for {' '.join(args)}", str(e))
+    return r, data
+
+
+def exclusions(data):
+    return data.get("excluded_paths", []) if data else []
+
+
+def has_exclusion(data, suffix, must_contain=()):
+    for e in exclusions(data):
+        if e.get("path", "").endswith(suffix):
+            reason = e.get("reason", "")
+            if all(m.lower() in reason.lower() for m in must_contain):
+                return True
+    return False
+
+
+def any_exclusion(data, suffix, must_contain=()):
+    for e in exclusions(data):
+        if suffix in e.get("path", ""):
+            reason = e.get("reason", "")
+            if all(m.lower() in reason.lower() for m in must_contain):
+                return True
+    return False
+
+
+def make_standard_fixture():
+    """Real app + simulated nested mounts + phantom CoreDevice/DeviceFS."""
+    fx = Fixture()
+    # Real project with a clean old Swift .build (the only legitimate item).
+    app = os.path.join(fx.root, "app")
+    write_bytes(os.path.join(app, "Package.swift"), b"// swift-tools-version: 6.0\n")
+    write_bytes(os.path.join(app, ".build", "obj", "real.o"), b"r" * 4096)
+    # Simulated mount (different device id) under the scan root: a candidate
+    # shaped tree that must never be discovered or walked.
+    mounted = os.path.join(fx.root, "mounted")
+    write_bytes(os.path.join(mounted, "Package.swift"), b"// fake\n")
+    write_bytes(os.path.join(mounted, ".build", "phantom.o"), b"m" * BIG)
+    # Simulated nested mount and unknown-device subtree inside the real candidate.
+    nested_mount = os.path.join(app, ".build", "nested-mount")
+    write_bytes(os.path.join(nested_mount, "phantom.o"), b"n" * BIG)
+    unknown_sub = os.path.join(app, ".build", "unknown-sub")
+    write_bytes(os.path.join(unknown_sub, "phantom.o"), b"u" * BIG)
+    # Phantom CoreDevice/DeviceFS tree (unreadable inner dir proves no walk:
+    # if Discovery/analyze descended, it would report a read error).
+    write_bytes(os.path.join(fx.device_fs, "Phantom", "Package.swift"), b"// phantom\n")
+    write_bytes(os.path.join(fx.device_fs, "Phantom", ".build", "Sentinel", "phantom.bin"), b"p" * BIG)
+    sealed = os.path.join(fx.device_fs, "Phantom", ".build", "Unreadable")
+    os.makedirs(sealed, exist_ok=True)
+    write_bytes(os.path.join(sealed, "hidden.bin"), b"h" * 4096)
+    os.chmod(sealed, 0o000)
+    age_tree(fx.home)
+    return fx, mounted, nested_mount, unknown_sub
+
+
+def device_override_string(pairs):
+    return ";".join(f"{p}={v}" for p, v in pairs)
+
+
+def dev_of(path):
+    return os.lstat(path).st_dev
+
+
+def phase_scan_mount_boundary(binary):
+    print("== scan: simulated mount boundary in Discovery + walker sizing ==")
+    fx, mounted, nested_mount, unknown_sub = make_standard_fixture()
+    try:
+        root_dev = dev_of(fx.root)
+        other = root_dev + 1000001
+        ov = device_override_string([(mounted, other), (nested_mount, other + 1), (unknown_sub, "unknown")])
+        r, data = run(binary, fx, "scan", "--json", "--root", fx.root,
+                      "--category", "swift-build", overrides=ov)
+        check(r.returncode == 0, "mount-boundary scan exits 0", f"rc={r.returncode} err={r.stderr!r}")
+        check(data is not None, "mount-boundary scan JSON parsed")
+        if data:
+            items = data.get("items", [])
+            check(len(items) == 1, "only the real project .build is a candidate", str([i.get("path") for i in items]))
+            item = next((i for i in items if i["path"].endswith("Developer/app/.build")), None)
+            check(item is not None, "real .build candidate present")
+            if item:
+                check(item["safe"] is True, "real old .build is safe", str(item))
+                check(item["bytes"] < 512 * 1024,
+                      "walker excluded nested simulated mounts from item bytes",
+                      f"bytes={item['bytes']} big={BIG}")
+                check(item.get("file_count", 0) < 10,
+                      "walker excluded nested simulated mounts from file_count", str(item.get("file_count")))
+            check(not any("/mounted/" in i["path"] for i in items),
+                  "child on different device was not discovered/descended")
+            check(not any("nested-mount" in i["path"] for i in items),
+                  "walker never turned nested mount into a candidate")
+            summary = data.get("summary", {})
+            if item:
+                check(summary.get("total_bytes") == item["bytes"],
+                      "total_bytes excludes all simulated mounted/phantom bytes",
+                      f"total={summary.get('total_bytes')} item={item['bytes']}")
+                check(summary.get("reclaimable_bytes") == item["bytes"],
+                      "reclaimable_bytes excludes all simulated mounted/phantom bytes",
+                      f"reclaimable={summary.get('reclaimable_bytes')}")
+            check(summary.get("total_bytes", BIG + 1) < 512 * 1024,
+                  "total_bytes far below phantom/mounted big files", str(summary))
+            check(has_exclusion(data, "Developer/mounted", ("mounted filesystem boundary",)),
+                  "Discovery records excluded mount path with plain-language reason",
+                  str(exclusions(data)))
+            check(any_exclusion(data, "nested-mount", ("mounted filesystem boundary",)),
+                  "walker records excluded nested mount path", str(exclusions(data)))
+            check(any_exclusion(data, "unknown-sub", ("device identity could not be determined",)),
+                  "walker records unknown-device exclusion (fail-closed)", str(exclusions(data)))
+            check(data.get("errors") == [], "excluded mounts are not errors", str(data.get("errors")))
+
+        print("== clean dry-run human output explains excluded paths ==")
+        r2, _ = run(binary, fx, "clean", "--root", fx.root, "--category", "swift-build",
+                    overrides=ov, expect_json=False)
+        check(r2.returncode == 0, "clean dry-run (human) exits 0", f"rc={r2.returncode}")
+        check("excluded" in r2.stdout.lower(), "human dry-run has excluded section")
+        check("mounted filesystem boundary" in r2.stdout, "human dry-run explains mount exclusion")
+        check("device identity could not be determined" in r2.stdout,
+              "human dry-run explains unknown-device fail-closed exclusion")
+        check("excluded" in r2.stdout.lower() and "not counted in totals" in r2.stdout,
+              "human dry-run says excluded paths are not counted in totals")
+
+        r3, data3 = run(binary, fx, "clean", "--json", "--root", fx.root,
+                        "--category", "swift-build", overrides=ov)
+        check(r3.returncode == 0 and data3 is not None and data3.get("mode") == "dry-run",
+              "clean --json dry-run reports excluded paths")
+        if data3:
+            check(has_exclusion(data3, "Developer/mounted", ("mounted filesystem boundary",))
+                  and any_exclusion(data3, "unknown-sub", ("device identity",)),
+                  "dry-run JSON carries excluded mount + unknown-device paths", str(exclusions(data3)))
+            check(data3.get("summary", {}).get("freed_bytes") == 0, "dry-run freed_bytes 0")
+    finally:
+        fx.cleanup()
+
+
+def phase_coredevice(binary):
+    print("== CoreDevice never a candidate, even with mount detection forced failing ==")
+    fx, mounted, nested_mount, unknown_sub = make_standard_fixture()
+    try:
+        home_dev = dev_of(fx.home)
+        phantom_sentinel = os.path.join(fx.device_fs, "Phantom", ".build", "Sentinel", "phantom.bin")
+        phantom_dir = os.path.join(fx.device_fs, "Phantom", ".build", "Sentinel")
+        real_build = os.path.join(fx.root, "app", ".build")
+        # Scan root = fake HOME so CoreDevice sits inside the scanned tree.
+        root_dev = dev_of(fx.root)
+        other = root_dev + 1000001
+        for label, value in [("mount-detection-agrees (same device id)", str(home_dev)),
+                             ("device-identity-unknown", "unknown")]:
+            ov = device_override_string([(fx.core_device, value),
+                                         (mounted, str(other)),
+                                         (nested_mount, str(other + 1)),
+                                         (unknown_sub, "unknown")])
+            r, data = run(binary, fx, "scan", "--json", "--root", fx.home,
+                          "--category", "swift-build", "--include-global-caches", overrides=ov)
+            check(r.returncode == 0, f"CoreDevice scan exits 0 ({label})", f"rc={r.returncode} err={r.stderr!r}")
+            check(data is not None, f"CoreDevice scan JSON parsed ({label})")
+            if data:
+                items = data.get("items", [])
+                check(not any("CoreDevice" in i["path"] or "DeviceFS" in i["path"] for i in items),
+                      f"CoreDevice/DeviceFS absent from candidates ({label})", str([i.get("path") for i in items]))
+                check(any("CoreDevice" in e["path"] for e in exclusions(data)),
+                      f"CoreDevice path noted as excluded ({label})", str(exclusions(data)))
+                check(any_exclusion(data, "CoreDevice", ("paired-device mount", "not Mac disk", "excluded")),
+                      f"CoreDevice exclusion has plain-language reason ({label})", str(exclusions(data)))
+                check(data.get("summary", {}).get("total_bytes", BIG + 1) < 512 * 1024,
+                      f"phantom CoreDevice bytes absent from total_bytes ({label})", str(data.get("summary")))
+                check(data.get("summary", {}).get("reclaimable_bytes", BIG + 1) < 512 * 1024,
+                      f"phantom CoreDevice bytes absent from reclaimable_bytes ({label})", str(data.get("summary")))
+                check(data.get("errors") == [],
+                      f"DeviceFS unreadable nested tree was never walked ({label})", str(data.get("errors")))
+
+        print("== CoreDevice apply never deletes; explicit selection refused ==")
+        ov = device_override_string([(fx.core_device, str(home_dev)),
+                                     (mounted, str(other)),
+                                     (nested_mount, str(other + 1)),
+                                     (unknown_sub, "unknown")])
+        # Explicit selection path pointing into CoreDevice must be refused as unknown.
+        r_sel, d_sel = run(binary, fx, "clean", "--json", "--apply", "--root", fx.home,
+                           "--category", "swift-build", "--include-global-caches",
+                           "--path", os.path.join(phantom_dir, "phantom.o"), overrides=ov)
+        check(r_sel.returncode == 1, "CoreDevice selection apply exits 1 (refused)", f"rc={r_sel.returncode}")
+        check(os.path.exists(phantom_sentinel), "CoreDevice phantom sentinel survives selection apply")
+        if d_sel:
+            msgs = [e.get("message", "") for e in d_sel.get("errors", [])]
+            check(any("not discovered as a candidate" in m or "refused" in m for m in msgs),
+                  "CoreDevice selection refused per-item", str(msgs))
+            check(not any(i.get("deleted") is True and "CoreDevice" in i.get("path", "")
+                          for i in d_sel.get("items", [])), "no CoreDevice item marked deleted")
+
+        # Legacy apply: only the real .build deletes; CoreDevice tree untouched.
+        r_apply, d_apply = run(binary, fx, "clean", "--json", "--apply", "--root", fx.home,
+                               "--category", "swift-build", "--include-global-caches", overrides=ov)
+        check(r_apply.returncode == 0, "legacy apply exits 0", f"rc={r_apply.returncode} err={r_apply.stderr!r}")
+        check(os.path.exists(phantom_sentinel), "CoreDevice phantom sentinel survives legacy apply")
+        check(os.path.exists(phantom_dir), "CoreDevice phantom directory survives legacy apply")
+        check(not os.path.exists(real_build), "real fixture .build was deleted by legacy apply")
+        if d_apply:
+            check(not any("CoreDevice" in i.get("path", "") for i in d_apply.get("items", [])),
+                  "CoreDevice absent from apply item list")
+            check(has_exclusion(d_apply, "CoreDevice", ("paired-device mount",)),
+                  "apply JSON notes CoreDevice excluded", str(exclusions(d_apply)))
+
+        print("== CoreDevice / DeviceFS roots refused ==")
+        r_root, d_root = run(binary, fx, "scan", "--json", "--root", fx.device_fs,
+                             "--category", "swift-build", overrides=ov)
+        check(r_root.returncode == 1, "scan root on CoreDevice/DeviceFS refused exit 1", f"rc={r_root.returncode}")
+        if d_root:
+            check(any("CoreDevice" in e.get("message", "") for e in d_root.get("errors", [])),
+                  "DeviceFS root refusal reason names CoreDevice", str(d_root.get("errors")))
+            check(d_root.get("items") == [] and d_root.get("summary", {}).get("total_bytes") == 0,
+                  "refused DeviceFS root yields no items/totals")
+        # Scanning the CoreDevice base directory itself is allowed, but it
+        # reports DeviceFS excluded with zero bytes and never descends.
+        r_base, d_base = run(binary, fx, "scan", "--json", "--root", fx.core_device,
+                             "--category", "swift-build", overrides=ov)
+        check(r_base.returncode == 0, "CoreDevice base dry-run exits 0", f"rc={r_base.returncode}")
+        if d_base:
+            check(d_base.get("items") == [], "CoreDevice base scan yields no candidates")
+            check(d_base.get("summary", {}).get("total_bytes") == 0, "CoreDevice base total_bytes 0")
+            check(has_exclusion(d_base, "CoreDevice/DeviceFS", ("paired-device mount",)),
+                  "CoreDevice base notes DeviceFS excluded with plain reason", str(exclusions(d_base)))
+    finally:
+        try:
+            os.chmod(os.path.join(fx.device_fs, "Phantom", ".build", "Unreadable"), 0o755)
+        except OSError:
+            pass
+        fx.cleanup()
+
+
+def phase_foreign_root(binary):
+    print("== root-on-foreign-mount refused by default (scan + analyze) ==")
+    fx, mounted, nested_mount, unknown_sub = make_standard_fixture()
+    try:
+        root_dev = dev_of(fx.root)
+        other = root_dev + 2000001
+        ov = device_override_string([(fx.root, str(other))])
+        r, data = run(binary, fx, "scan", "--json", "--root", fx.root,
+                      "--category", "swift-build", overrides=ov)
+        check(r.returncode == 1, "foreign-mount root scan refused exit 1", f"rc={r.returncode}")
+        if data:
+            check(data.get("items") == [], "foreign-mount root scan yields no items")
+            check(data.get("summary", {}).get("total_bytes") == 0
+                  and data.get("summary", {}).get("reclaimable_bytes") == 0,
+                  "foreign-mount root scan totals 0")
+            msgs = [e.get("message", "") for e in data.get("errors", [])]
+            check(any("foreign mount" in m and "refusing root" in m for m in msgs),
+                  "foreign-mount root clear refusal reason", str(msgs))
+        r_h, _ = run(binary, fx, "clean", "--root", fx.root, "--category", "swift-build",
+                     overrides=ov, expect_json=False)
+        check(r_h.returncode == 1 and "foreign mount" in (r_h.stdout + r_h.stderr).lower(),
+              "human output explains foreign-mount root refusal")
+
+        # Unknown root device identity fails closed too.
+        ov_unknown = device_override_string([(fx.root, "unknown")])
+        r_u, d_u = run(binary, fx, "scan", "--json", "--root", fx.root,
+                       "--category", "swift-build", overrides=ov_unknown)
+        check(r_u.returncode == 1, "unknown-root-device scan refused exit 1", f"rc={r_u.returncode}")
+        if d_u:
+            msgs = [e.get("message", "") for e in d_u.get("errors", [])]
+            check(any("device identity could not be determined" in m for m in msgs),
+                  "unknown-root-device refusal is fail-closed and clear", str(msgs))
+
+        # Analyze target on foreign mount refused.
+        r_a, d_a = run(binary, fx, "analyze", "--json", "--root", fx.root, overrides=ov)
+        check(r_a.returncode == 1, "foreign-mount analyze target refused exit 1", f"rc={r_a.returncode}")
+        if d_a:
+            check(d_a.get("summary", {}).get("total_bytes") == 0, "refused analyze total_bytes 0")
+            msgs = [e.get("message", "") for e in d_a.get("errors", [])]
+            check(any("foreign mount" in m and "refusing analyze target" in m for m in msgs),
+                  "analyze foreign-mount refusal reason clear", str(msgs))
+    finally:
+        fx.cleanup()
+
+
+def phase_optimize(binary):
+    print("== optimize: fail-closed device boundary + deletion-time recheck ==")
+    fx = Fixture()
+    try:
+        home_dev = dev_of(fx.home)
+        font_target = os.path.join(fx.home, "Library", "Caches", "com.apple.FontRegistry")
+        font_file = os.path.join(font_target, "font.cache")
+        write_bytes(font_file, b"f" * 8192)
+        age_tree(fx.home)
+        other = home_dev + 3000001
+        ov = device_override_string([(font_target, str(other))])
+        r, data = run(binary, fx, "optimize", "clear-font-caches", "--json", overrides=ov)
+        check(r.returncode == 0, "optimize cross-device dry-run exits 0 (skipped target)", f"rc={r.returncode}")
+        if data:
+            t = next((x for x in data.get("targets", []) if x["path"].endswith("com.apple.FontRegistry")), None)
+            check(t is not None and t["action"] == "skipped" and t["safe"] is False,
+                  "optimize cross-device target skipped", str(t))
+            check(t is not None and ("crosses a mount point" in t["reason"] or "device identity" in t["reason"]),
+                  "optimize cross-device refusal reason explicit", str(t))
+            check(data.get("summary", {}).get("freed_bytes") == 0, "optimize dry-run freed 0")
+
+        ov_unknown = device_override_string([(font_target, "unknown")])
+        r_u, d_u = run(binary, fx, "optimize", "clear-font-caches", "--json", overrides=ov_unknown)
+        if d_u:
+            t = next((x for x in d_u.get("targets", []) if x["path"].endswith("com.apple.FontRegistry")), None)
+            check(r_u.returncode == 0 and t is not None and t["action"] == "skipped"
+                  and "device identity" in t["reason"],
+                  "optimize unknown-device target skipped fail-closed", str(t))
+
+        # Deletion-time re-check flip: scan-time device identity normal, recheck
+        # sees a different device -> target refused and file survives.
+        r_re, d_re = run(binary, fx, "optimize", "clear-font-caches", "--json", "--apply",
+                         recheck=ov)
+        check(r_re.returncode == 1, "optimize deletion-time device flip exits 1", f"rc={r_re.returncode}")
+        check(os.path.exists(font_file), "optimize deletion-time device flip preserves target file")
+        if d_re:
+            t = next((x for x in d_re.get("targets", []) if x["path"].endswith("com.apple.FontRegistry")), None)
+            check(t is not None and t["action"] == "skipped" and t["deleted"] is False,
+                  "optimize deletion-time flip target skipped/not deleted", str(t))
+            check(t is not None and "re-check refused" in t["reason"],
+                  "optimize deletion-time refusal names re-check", str(t))
+            check(d_re.get("summary", {}).get("freed_bytes") == 0, "optimize flip freed 0")
+    finally:
+        fx.cleanup()
+
+
+def phase_deletion_recheck(binary):
+    print("== clean --apply: deletion-time device change / unknown identity refused ==")
+    fx = Fixture()
+    try:
+        item = os.path.join(fx.root, "old.xcresult")
+        item_file = os.path.join(item, "result.bin")
+        write_bytes(item_file, b"x" * 16384)
+        age_tree(fx.home)
+        r, data = run(binary, fx, "scan", "--json", "--root", fx.root, "--category", "xcresult")
+        check(r.returncode == 0 and data is not None, "baseline xcresult scan exits 0", f"rc={r.returncode}")
+        it = next((i for i in (data or {}).get("items", []) if i["path"] == item), None)
+        check(it is not None and it["safe"] is True, "baseline xcresult is safe", str(it))
+
+        item_dev = dev_of(item)
+        other = item_dev + 4000001
+        for label, value in [("different-device", str(other)), ("unknown-device", "unknown")]:
+            re = device_override_string([(item, value)])
+            ra, da = run(binary, fx, "clean", "--json", "--apply", "--root", fx.root,
+                         "--category", "xcresult", "--path", item, recheck=re)
+            check(ra.returncode == 1, f"deletion-time {label} flip apply exits 1", f"rc={ra.returncode}")
+            check(os.path.exists(item_file), f"deletion-time {label} flip preserves item file")
+            if da:
+                ita = next((i for i in da.get("items", []) if i["path"] == item), None)
+                check(ita is not None and ita.get("deleted") is False,
+                      f"deletion-time {label} flip marks item not deleted", str(ita))
+                msgs = [e.get("message", "") for e in da.get("errors", [])]
+                check(any("skipped at deletion time" in m and
+                          ("mounted filesystem boundary" in m or "device identity" in m) for m in msgs),
+                      f"deletion-time {label} flip reports device refusal", str(msgs))
+                check(da.get("summary", {}).get("freed_bytes") == 0,
+                      f"deletion-time {label} flip freed 0", str(da.get("summary")))
+
+        # Sanity: without the deletion-time flip the fixture item deletes normally.
+        rb, db = run(binary, fx, "clean", "--json", "--apply", "--root", fx.root,
+                     "--category", "xcresult", "--path", item)
+        check(rb.returncode == 0 and not os.path.exists(item),
+              "baseline apply deletes fixture xcresult when recheck passes", f"rc={rb.returncode}")
+    finally:
+        fx.cleanup()
+
+
+def phase_analyze(binary):
+    print("== analyze: mount boundary + CoreDevice exclusion reporting ==")
+    fx = Fixture()
+    try:
+        target = os.path.join(fx.home, "target")
+        write_bytes(os.path.join(target, "real.bin"), b"r" * 16384)
+        mounted = os.path.join(target, "mounted")
+        write_bytes(os.path.join(mounted, "big.bin"), b"m" * BIG)
+        unknown = os.path.join(target, "unknown")
+        write_bytes(os.path.join(unknown, "big2.bin"), b"u" * BIG)
+        write_bytes(os.path.join(fx.device_fs, "Phantom", "big.bin"), b"p" * BIG)
+        age_tree(fx.home)
+        root_dev = dev_of(target)
+        other = root_dev + 5000001
+        ov = device_override_string([(mounted, str(other)), (unknown, "unknown")])
+        r, data = run(binary, fx, "analyze", "--json", "--root", target, "--top", "50", "--depth", "5",
+                      overrides=ov)
+        check(r.returncode == 0, "analyze boundary tree exits 0", f"rc={r.returncode} err={r.stderr!r}")
+        if data:
+            summ = data.get("summary", {})
+            check(summ.get("total_bytes", BIG + 1) < 512 * 1024,
+                  "analyze total_bytes excludes mounted + unknown-device files", str(summ))
+            check(has_exclusion(data, "target/mounted", ("mounted filesystem boundary",)),
+                  "analyze notes mounted child excluded", str(exclusions(data)))
+            check(has_exclusion(data, "target/unknown", ("device identity could not be determined",)),
+                  "analyze notes unknown-device child excluded fail-closed", str(exclusions(data)))
+            check(data.get("errors") == [], "analyze exclusions are not errors", str(data.get("errors")))
+
+        rh, _ = run(binary, fx, "analyze", "--root", target, overrides=ov, expect_json=False)
+        check(rh.returncode == 0 and "excluded:" in rh.stdout
+              and "mounted filesystem boundary" in rh.stdout,
+              "analyze human output explains excluded mount")
+
+        print("== analyze: CoreDevice excluded even when mount detection is forced to agree ==")
+        home_dev = dev_of(fx.home)
+        ovc = device_override_string([(fx.core_device, str(home_dev)),
+                                      (mounted, str(other)),
+                                      (unknown, "unknown")])
+        rc, dc = run(binary, fx, "analyze", "--json", "--root", fx.home, "--top", "50", "--depth", "6",
+                     overrides=ovc)
+        check(rc.returncode == 0, "analyze home with CoreDevice override exits 0", f"rc={rc.returncode}")
+        if dc:
+            check(dc.get("summary", {}).get("total_bytes", BIG + 1) < 512 * 1024,
+                  "analyze home total_bytes excludes phantom CoreDevice big file", str(dc.get("summary")))
+            check(any_exclusion(dc, "CoreDevice", ("paired-device mount", "not Mac disk", "excluded")),
+                  "analyze notes CoreDevice excluded with plain-language reason", str(exclusions(dc)))
+            check(dc.get("errors") == [], "analyze never descended into unreadable phantom tree",
+                  str(dc.get("errors")))
+
+        # Target inside DeviceFS refused; target = CoreDevice base reports excluded with 0 bytes.
+        rd, dd = run(binary, fx, "analyze", "--json", "--root", fx.device_fs, overrides=ovc)
+        check(rd.returncode == 1, "analyze target on CoreDevice/DeviceFS refused exit 1", f"rc={rd.returncode}")
+        if dd:
+            msgs = [e.get("message", "") for e in dd.get("errors", [])]
+            check(any("CoreDevice" in m for m in msgs), "analyze DeviceFS refusal names CoreDevice", str(msgs))
+
+        rb, db = run(binary, fx, "analyze", "--json", "--root", fx.core_device, overrides=ovc)
+        check(rb.returncode == 0, "analyze CoreDevice base exits 0 (excluded note, no walk)", f"rc={rb.returncode}")
+        if db:
+            check(db.get("summary", {}).get("total_bytes") == 0, "analyze CoreDevice base total_bytes 0")
+            check(any_exclusion(db, "CoreDevice", ("paired-device mount",)), "analyze CoreDevice base notes exclusion",
+                  str(exclusions(db)))
+    finally:
+        try:
+            os.chmod(os.path.join(fx.device_fs, "Phantom"), 0o755)
+        except OSError:
+            pass
+        fx.cleanup()
+
+
+def phase_production_probe(prod_binary, seam_binary):
+    print("== production build ignores device seams (probe) ==")
+    fx = Fixture()
+    try:
+        item = os.path.join(fx.root, "old.xcresult")
+        write_bytes(os.path.join(item, "result.bin"), b"z" * 8192)
+        age_tree(fx.home)
+        root_dev = dev_of(fx.root)
+        ov = device_override_string([(fx.root, str(root_dev + 6000001))])
+        rp, dp = run(prod_binary, fx, "scan", "--json", "--root", fx.root,
+                     "--category", "xcresult", overrides=ov)
+        check(rp.returncode == 0 and dp is not None, "production scan ignores foreign-root seam override",
+              f"rc={rp.returncode}")
+        if dp:
+            it = next((i for i in dp.get("items", []) if i["path"] == item), None)
+            check(it is not None and it["safe"] is True, "production scan still discovers fixture item")
+            check(dp.get("errors") == [], "production scan has no seam-induced refusal", str(dp.get("errors")))
+        rs, ds = run(seam_binary, fx, "scan", "--json", "--root", fx.root,
+                     "--category", "xcresult", overrides=ov)
+        check(rs.returncode == 1, "seam binary refuses same foreign-root override (control)", f"rc={rs.returncode}")
+
+        # Production must also ignore the deletion-time recheck seam.
+        item_dev = dev_of(item)
+        re = device_override_string([(item, str(item_dev + 6100001))])
+        rap, dap = run(prod_binary, fx, "clean", "--json", "--apply", "--root", fx.root,
+                       "--category", "xcresult", "--path", item, recheck=re)
+        check(rap.returncode == 0 and not os.path.exists(item),
+              "production apply ignores recheck seam and deletes fixture item", f"rc={rap.returncode}")
+    finally:
+        fx.cleanup()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--binary", default=os.environ.get("SCOUR_BIN"))
+    ap.add_argument("--production-binary", default=None)
+    ap.add_argument("--keep-fixtures", action="store_true")
+    args = ap.parse_args()
+    binary = args.binary or os.path.join(
+        REPO, "implementations/swift-cpp/.build/release/scour")
+    binary = os.path.abspath(binary)
+    if not os.path.isfile(binary) or not os.access(binary, os.X_OK):
+        print(f"FATAL: scour binary not found/executable: {binary}\n"
+              "build it first: (cd implementations/swift-cpp && swift build -c release -Xswiftc -DSCOUR_TEST_SEAMS)",
+              file=sys.stderr)
+        return 2
+    print(f"binary: {binary}")
+    phase_scan_mount_boundary(binary)
+    phase_coredevice(binary)
+    phase_foreign_root(binary)
+    phase_optimize(binary)
+    phase_deletion_recheck(binary)
+    phase_analyze(binary)
+    if args.production_binary:
+        prod = os.path.abspath(args.production_binary)
+        if not os.path.isfile(prod) or not os.access(prod, os.X_OK):
+            print(f"FATAL: production binary not found/executable: {prod}", file=sys.stderr)
+            return 2
+        print(f"production binary: {prod}")
+        phase_production_probe(prod, binary)
+    if args.keep_fixtures:
+        print(f"fixtures kept: {FIXTURES}")
+    else:
+        for f in FIXTURES:
+            shutil.rmtree(f, ignore_errors=True)
+    print(f"\n{PASSES[0]} passed, {len(FAILURES)} failed")
+    if FAILURES:
+        print("MOUNT GUARD CONTRACT TESTS FAILED:", file=sys.stderr)
+        for f in FAILURES:
+            print(f"  - {f}", file=sys.stderr)
+        return 1
+    print("MOUNT GUARD CONTRACT TESTS PASSED (simulated device-id boundaries)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
