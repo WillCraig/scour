@@ -61,7 +61,14 @@ def load():
         return json.load(fh)
 def main():
     args = sys.argv[1:]
+    mode = os.environ.get("SCOUR_FAKE_SIMCTL_MODE", "")
     if args[:2] == ["list", "devices"]:
+        if mode == "malformed":
+            sys.stdout.write("{not json at all")
+            return 0
+        if mode == "fail":
+            print("simctl: simulated failure", file=sys.stderr)
+            return 1
         groups = {}
         for udid, d in load().get("devices", {}).items():
             rt = d.get("runtime", "com.apple.CoreSimulator.SimRuntime.iOS-17-0")

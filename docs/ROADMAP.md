@@ -24,7 +24,7 @@ Each phase builds on the previous one. Safety and correctness come before speed 
 
 ### Phase 1.5 (optional)
 
-- [ ] CoreSimulator pruning via `xcrun simctl`, opt-in, without counting `CoreDevice/DeviceFS` virtual sizes.
+- [x] CoreSimulator pruning via `xcrun simctl` (`simulator` category, #4), opt-in, without counting `CoreDevice/DeviceFS` virtual sizes. Runtimes are report-only (named in device evidence, never items, never deleted); `gradle-cache` (`~/.gradle/caches`) ships alongside as a global opt-in cache.
 
 ## Phase 2: Blood v2 port
 
