@@ -311,4 +311,36 @@ final class ViewModelFlowTests: XCTestCase {
             XCTAssertFalse(paths.contains(snapshotPath), "report-only snapshot path must never be sent")
         }
     }
+
+    @MainActor
+    func testConfirmNamesContainedItemsDeletedWithSelectedParent() async throws {
+        // Real engine behaviour (found by RealEngineIntegrationTests):
+        // a dry-run marks only the selected parent `selected`, but
+        // --apply also deletes items contained in it. The confirm
+        // sheet must name them, with bytes counted once.
+        let root = try StubEngine.makeTempDir(testName: "vm-contained")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let parent = "/Users/test/Developer/t3-runs/scratch-old"
+        let child = parent + "/.build"
+        let items = """
+        [
+          {"path": "\(parent)", "category": "scratch-clone", "bytes": 8192, "file_count": 20, "age_days": 40, "safe": true, "reason": "clean scratch clone past age threshold", "scope": "root"},
+          {"path": "\(child)", "category": "swift-build", "bytes": 4096, "file_count": 10, "age_days": 40, "safe": true, "reason": "SwiftPM build directory", "scope": "root", "contained_by": "\(parent)"},
+          {"path": "/Users/test/Developer/node-app/node_modules", "category": "node-modules", "bytes": 2048, "file_count": 5, "age_days": 40, "safe": true, "reason": "node_modules directory", "scope": "root"}
+        ]
+        """
+        let customStub = try StubEngine.make(in: root, itemsJSON: items)
+        let support = root.appendingPathComponent("support", isDirectory: true)
+        let vm = ScourViewModel(engineOverride: customStub.url.path, supportDir: support,
+                                notifier: notifier, searchDirs: [], bundledCandidates: [])
+        await vm.bootstrap()
+        await vm.runScan()
+        await vm.startPreview()
+        vm.previewToggleItem(path: parent)
+        XCTAssertEqual(vm.preview?.selectedPaths, [parent])
+        await vm.confirmSelection()
+        XCTAssertEqual(vm.confirmModel?.items.map(\.path).sorted(), [child, parent].sorted())
+        XCTAssertEqual(vm.confirmModel?.countedBytes, 8192, "contained bytes count through the parent, once")
+        XCTAssertEqual(vm.confirmModel?.grossBytes, 12288)
+    }
 }
