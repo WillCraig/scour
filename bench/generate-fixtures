@@ -374,10 +374,19 @@ def main():
     make_pushed_repo(node_app, os.path.join(remotes, "node-app.git"),
                      {"package.json": "{}\n", "src.txt": "node\n", ".gitignore": "node_modules/\n"})
     gen(os.path.join(node_app, "node_modules"), counts["node"])
+    # A package inside the proper node_modules carries its own nested
+    # node_modules: only the outer tree may surface as a candidate.
+    write(os.path.join(node_app, "node_modules", "pkg", "package.json"), "{}\n")
+    gen(os.path.join(node_app, "node_modules", "pkg", "node_modules"), counts["misc"])
     set_mtime_tree(os.path.join(node_app, "node_modules"), OLD)
 
     no_marker_node = os.path.join(dev, "node-no-marker")
     gen(os.path.join(no_marker_node, "node_modules"), counts["misc"])
+    # Markerless outer node_modules is not a candidate, and descent stops
+    # at its name: the nested package's own node_modules (whose parent has
+    # a package.json) must not surface as a standalone candidate either.
+    write(os.path.join(no_marker_node, "node_modules", "pkg", "package.json"), "{}\n")
+    gen(os.path.join(no_marker_node, "node_modules", "pkg", "node_modules"), counts["misc"])
     set_mtime_tree(os.path.join(no_marker_node, "node_modules"), OLD)
 
     real_modules = os.path.join(dev, "real-modules-data")
