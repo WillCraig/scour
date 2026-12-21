@@ -529,7 +529,7 @@ enum OptimizeEngine {
             }
             let total = results.filter { $0.action == "would_remove" || $0.action == "removed" }.reduce(UInt64(0)) { $0 + $1.bytes }
             let freed = results.filter { $0.deleted }.reduce(UInt64(0)) { $0 + $1.bytes }
-            print("\(results.count) targets, \(total) bytes total, \(freed) freed")
+            print("\(results.count) targets, \(HumanFormat.bytes(total)) total, \(HumanFormat.bytes(freed)) freed")
             for e in errors { print("error: \(e.path): \(e.message)") }
         }
         return errors.isEmpty ? 0 : 1

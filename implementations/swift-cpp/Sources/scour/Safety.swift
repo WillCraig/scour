@@ -92,6 +92,9 @@ final class SafetyEvaluator: @unchecked Sendable {
     /// prewarmed concurrently; deletion-time re-checks (`recheck: true`)
     /// bypass this cache and query fresh.
     var trackedCache: [String: GitGuard.TrackedVerdict] = [:]
+    /// Cache for the narrow path-scoped untracked check, same keying and
+    /// recheck semantics as `trackedCache`.
+    var untrackedCache: [String: GitGuard.TrackedVerdict] = [:]
     /// v1.1 category oracles. Nil oracles fail closed for their
     /// categories. At deletion time callers pass freshly constructed
     /// oracles, so re-checks re-query simctl/ps/current versions.
@@ -150,9 +153,13 @@ final class SafetyEvaluator: @unchecked Sendable {
     func prewarm(repos: [String], candidates: [(path: String, category: Category)] = []) {
         let unique = Array(Set(repos))
         var queries: [String: (repo: String, rel: String)] = [:]
+        var untrackedQueries: [String: (repo: String, rel: String)] = [:]
         for cand in candidates {
             for q in trackedQueries(path: cand.path, category: cand.category) {
                 queries[q.key] = (q.repo, q.rel)
+            }
+            if let q = untrackedQuery(path: cand.path, category: cand.category) {
+                untrackedQueries[q.key] = (q.repo, q.rel)
             }
         }
         let lock = NSLock()
@@ -172,6 +179,34 @@ final class SafetyEvaluator: @unchecked Sendable {
             self.trackedCache[key] = verdict
             lock.unlock()
         }
+        let untrackedList = Array(untrackedQueries)
+        DispatchQueue.concurrentPerform(iterations: untrackedList.count) { idx in
+            let (key, q) = untrackedList[idx]
+            let verdict = GitGuard.checkUntrackedNonIgnored(repo: q.repo, relativePath: q.rel, git: git)
+            lock.lock()
+            self.untrackedCache[key] = verdict
+            lock.unlock()
+        }
+    }
+
+    /// The narrow guard's single query: nearest enclosing repo only (a
+    /// parent repo sees a nested checkout itself as untracked, which says
+    /// nothing about the artifact's contents). Nil for repo-deleting
+    /// categories (they get the full repo-wide guard instead) and for
+    /// candidates with no enclosing repo (current behaviour: no git cost).
+    private func untrackedQuery(path: String, category: Category) -> (key: String, repo: String, rel: String)? {
+        guard !category.isRepoDeleting else { return nil }
+        let p = ScourPaths.normalize(path)
+        guard let repo = GitGuard.enclosingRepo(for: p, home: home) else { return nil }
+        let rel: String
+        if p == repo {
+            rel = ""
+        } else if p.hasPrefix(repo + "/") {
+            rel = String(p.dropFirst(repo.count + 1))
+        } else {
+            rel = ScourPaths.basename(of: p)
+        }
+        return ("\(repo)\u{0}\(rel)", repo, rel)
     }
 
     /// Path-scoped tracked-file queries needed for a candidate across every
@@ -204,11 +239,11 @@ final class SafetyEvaluator: @unchecked Sendable {
         return out
     }
 
-    /// Centralized git-tracked-path guard (all destructive categories).
-    /// Returns a plain-language refusal reason, or nil when the path is
-    /// clearly outside any git repo (no git cost) or git proved no tracked
-    /// index entries at/below it. Fail-closed: any git failure/timeout or
-    /// unavailable git while inside a repo refuses the candidate.
+    /// Centralized path-scoped git guard (all destructive categories):
+    /// tracked entries in any enclosing repo, plus — for non-repo-deleting
+    /// categories — non-ignored untracked/modified entries in the nearest
+    /// repo. Returns a refusal reason, or nil when clearly outside any git
+    /// repo (no git cost) or git proved the item clear. Fail-closed.
     private func trackedRefusalReason(path: String, category: Category, recheck: Bool) -> String? {
         let queries = trackedQueries(path: path, category: category)
         guard !queries.isEmpty else { return nil }
@@ -219,6 +254,19 @@ final class SafetyEvaluator: @unchecked Sendable {
             } else {
                 verdict = GitGuard.checkTracked(repo: q.repo, relativePath: q.rel, git: git)
                 if !recheck { trackedCache[q.key] = verdict }
+            }
+            if !verdict.clear { return verdict.reason }
+        }
+        // Narrow guard: non-ignored untracked/modified entries at/below the
+        // item itself (nearest repo, path-scoped). Ignored build output and
+        // repo-wide dirt elsewhere never block; any git error fails closed.
+        if let q = untrackedQuery(path: path, category: category) {
+            let verdict: GitGuard.TrackedVerdict
+            if !recheck, let cached = untrackedCache[q.key] {
+                verdict = cached
+            } else {
+                verdict = GitGuard.checkUntrackedNonIgnored(repo: q.repo, relativePath: q.rel, git: git)
+                if !recheck { untrackedCache[q.key] = verdict }
             }
             if !verdict.clear { return verdict.reason }
         }
@@ -310,15 +358,10 @@ final class SafetyEvaluator: @unchecked Sendable {
                     return (false, "report-only (\(base)): outside named roots and known global locations")
                 }
             }
-            if let repo = GitGuard.enclosingRepo(for: p, home: home) {
-                let verdict: GitGuard.Verdict
-                if !recheck, let cached = gitCache[repo] {
-                    verdict = cached
-                } else {
-                    verdict = GitGuard.evaluate(repo: repo, git: git)
-                    if !recheck { gitCache[repo] = verdict }
-                }
-                if !verdict.ok { return (false, "report-only (\(base)): \(verdict.reason)") }
+            // Report-only categories are never repo-deleting, so they get
+            // the narrow path-scoped guard, not the full repo-wide one.
+            if let refusal = trackedRefusalReason(path: p, category: category, recheck: recheck) {
+                return (false, "report-only (\(base)): \(refusal)")
             }
             if ageDays < 0 {
                 return (false, "report-only (\(base)): age unknown (no trustworthy newest modification time); failing closed")
@@ -425,7 +468,13 @@ final class SafetyEvaluator: @unchecked Sendable {
                 return (false, "outside named roots and known global locations")
             }
         }
-        if let repo = GitGuard.enclosingRepo(for: p, home: home) {
+        // Full repo-wide git guard (dirty incl. untracked, stash, unpushed,
+        // no-remote) applies ONLY to categories that delete a whole
+        // checkout. Regenerable in-repo artifacts already passed the narrow
+        // path-scoped guard above (`trackedRefusalReason`): deleting
+        // gitignored build output cannot lose work, so a dirty or unpushed
+        // enclosing repo must not block it.
+        if category.isRepoDeleting, let repo = GitGuard.enclosingRepo(for: p, home: home) {
             let verdict: GitGuard.Verdict
             if !recheck, let cached = gitCache[repo] {
                 verdict = cached
