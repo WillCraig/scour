@@ -194,4 +194,29 @@ enum GitGuard {
         }
         return TrackedVerdict(clear: true, reason: "")
     }
+
+    /// Path-scoped status query (the narrow guard for regenerable in-repo
+    /// artifacts): is there ANY non-ignored untracked or modified entry at
+    /// or below `relativePath` in `repo`? Ignored files (e.g. a gitignored
+    /// `target/`) are not reported and never block; repo-wide dirt outside
+    /// the pathspec is invisible to this query. Clean tracked files are not
+    /// reported either — `checkTracked` covers those. Fail-closed on any
+    /// git failure/timeout. Empty `relativePath` queries the whole repo.
+    static func checkUntrackedNonIgnored(repo: String, relativePath: String, git: String?) -> TrackedVerdict {
+        guard let git else {
+            return TrackedVerdict(clear: false, reason: "git not available; cannot verify path contains no non-ignored untracked files; failing closed")
+        }
+        var args = ["-C", repo, "status", "--porcelain=v1", "-z", "--untracked-files=all"]
+        if !relativePath.isEmpty {
+            args += ["--", ":(icase,literal)\(relativePath)"]
+        }
+        let result = GitRunner.run(executable: git, args: args)
+        if result.timedOut || result.exitCode != 0 {
+            return TrackedVerdict(clear: false, reason: "git untracked-file check failed in \(repo); failing closed")
+        }
+        if !result.stdout.isEmpty {
+            return TrackedVerdict(clear: false, reason: "non-ignored untracked or modified files inside — not disposable (in \(repo))")
+        }
+        return TrackedVerdict(clear: true, reason: "")
+    }
 }

@@ -304,11 +304,14 @@ def phase_scan(s: Scour):
     expect_item(s, items, "Developer/worktrees/wt-clean", True, "worktree clean old")
 
     expect_item(s, items, "Developer/measure/.build", False, "PROTECTED .build")
-    expect_item(s, items, "Developer/dirty-swift/.build", False, "dirty repo .build")
-    expect_item(s, items, "Developer/repos-unpushed/.build", False, "UNPUSHED repo .build")
-    expect_item(s, items, "Developer/repos-stash/.build", False, "STASHED repo .build")
-    expect_item(s, items, "Developer/repos-noremote/.build", False, "NO-REMOTE repo .build")
-    expect_item(s, items, "Developer/repos-untracked/.build", False, "UNTRACKED repo .build")
+    # Narrow git guard: these .build dirs are gitignored build output, so
+    # repo-wide dirt/unpushed/stash/no-remote outside the item no longer
+    # blocks them (full guard applies only to scratch-clone/git-worktree).
+    expect_item(s, items, "Developer/dirty-swift/.build", True, "dirty repo gitignored .build")
+    expect_item(s, items, "Developer/repos-unpushed/.build", True, "UNPUSHED repo gitignored .build")
+    expect_item(s, items, "Developer/repos-stash/.build", True, "STASHED repo gitignored .build")
+    expect_item(s, items, "Developer/repos-noremote/.build", True, "NO-REMOTE repo gitignored .build")
+    expect_item(s, items, "Developer/repos-untracked/.build", True, "UNTRACKED-elsewhere repo gitignored .build")
     expect_item(s, items, "Developer/t3-runs/scratch-dirty-old", False, "scratch dirty")
     expect_item(s, items, "Developer/t3-runs/scratch-clean-recent", False, "scratch too recent")
     expect_item(s, items, "Developer/t3-runs/scratch-unpushed-old", False, "scratch unpushed")
@@ -542,6 +545,11 @@ def phase_apply(s: Scour):
         "Developer/results/Task.xcresult",
         "Developer/swift-age1d/.build",
         "Developer/t3-runs/scratch-clean-old", "Developer/worktrees/wt-clean",
+        # Gitignored build output in dirty/unpushed/stash/no-remote repos
+        # is reclaimable now (narrow git guard).
+        "Developer/dirty-swift/.build", "Developer/repos-unpushed/.build",
+        "Developer/repos-stash/.build", "Developer/repos-noremote/.build",
+        "Developer/repos-untracked/.build",
         # Contained children go with their deleted ancestors.
         "Developer/t3-runs/scratch-clean-old/.build",
         "Developer/worktrees/wt-clean/.build",
@@ -554,9 +562,6 @@ def phase_apply(s: Scour):
     survived = [
         "Developer/measure/.build", "Developer/measure/SENTINEL.txt",
         "Developer/awake/SENTINEL.txt", "Developer/awake/.build",
-        "Developer/dirty-swift/.build", "Developer/repos-unpushed/.build",
-        "Developer/repos-stash/.build", "Developer/repos-noremote/.build",
-        "Developer/repos-untracked/.build",
         "Developer/fresh-swift/.build", "Developer/fresh-rust/target",
         "Developer/results/ZeroMtime.xcresult",
         "Developer/t3-runs/scratch-dirty-old", "Developer/t3-runs/scratch-clean-recent",
@@ -830,8 +835,8 @@ def phase_selection(s: Scour):
         check(it is not None and it.get("selected") is True and it["safe"] is True,
               "dry-run: safe path-selected item selected+safe", str(it))
         it = s.by_suffix(data["items"], "Developer/dirty-swift/.build")
-        check(it is not None and it.get("selected") is True and it["safe"] is False,
-              "dry-run: dirty path-selected item selected but unsafe (locked)", str(it))
+        check(it is not None and it.get("selected") is True and it["safe"] is True,
+              "dry-run: gitignored .build in dirty repo selected+safe (narrow guard)", str(it))
         it = s.by_suffix(data["items"], "Developer/rust-app/target")
         check(it is not None and it.get("selected") is True and it["safe"] is True,
               "dry-run: category expansion selects safe rust target", str(it))
@@ -842,8 +847,7 @@ def phase_selection(s: Scour):
         check(it is not None and it.get("selected") is False and it["safe"] is True,
               "dry-run: unselected safe item not selected", str(it))
         err_paths = [s.rel(e["path"]) for e in data.get("errors", [])]
-        for suffix in ["Developer/dirty-swift/.build", "Developer/measure/.build",
-                       "Developer/repos-unpushed/.build", "Developer/repos-stash/.build",
+        for suffix in ["Developer/measure/.build",
                        "Developer/linked-node-app/node_modules",
                        "Developer/results/ZeroMtime.xcresult",
                        "/definitely/not/scour-item",
@@ -869,14 +873,15 @@ def phase_selection(s: Scour):
         schema_checks(s, data, "clean")
         check(data.get("mode") == "apply", "selection apply mode == apply")
         for suffix in ["Developer/clean-swift/.build", "Developer/node-app/node_modules",
+                       "Developer/dirty-swift/.build", "Developer/repos-unpushed/.build",
+                       "Developer/repos-stash/.build",
                        "Developer/rust-app/target"]:
             check(not os.path.lexists(s.p(suffix)), f"selected safe deleted: {suffix}")
             it = s.by_suffix(data["items"], suffix)
             check(it is not None and it.get("deleted") is True, f"deleted flag: {suffix}", str(it))
         survived = [
-            "Developer/dirty-swift/.build", "Developer/measure/.build",
-            "Developer/measure/SENTINEL.txt", "Developer/repos-unpushed/.build",
-            "Developer/repos-stash/.build", "Developer/results/ZeroMtime.xcresult",
+            "Developer/measure/.build",
+            "Developer/measure/SENTINEL.txt", "Developer/results/ZeroMtime.xcresult",
             "Developer/fresh-rust/target",
             # Safe but NOT selected: untouched.
             "Developer/next-app/.next", "Developer/results/Task.xcresult",
@@ -887,8 +892,8 @@ def phase_selection(s: Scour):
             check(os.path.lexists(s.p(suffix)), f"SURVIVED selection apply: {suffix}")
         check(os.path.islink(s.p("Developer/linked-node-app/node_modules")),
               "selected symlink survives as symlink")
-        it = s.by_suffix(data["items"], "Developer/dirty-swift/.build")
-        check(it is not None and it.get("deleted") is False, "refused dirty item deleted=false")
+        it = s.by_suffix(data["items"], "Developer/measure/.build")
+        check(it is not None and it.get("deleted") is False, "refused protected item deleted=false")
         it = s.by_suffix(data["items"], "Developer/next-app/.next")
         check(it is not None and it.get("deleted") is False, "unselected safe item deleted=false")
         freed = data.get("summary", {}).get("freed_bytes", 0)
@@ -896,16 +901,15 @@ def phase_selection(s: Scour):
               "selection apply freed == counted deleted sum", f"freed={freed}")
     term = check_terminal(s, events, data, "clean_completed", "selection apply")
     deleted_evs = [e for e in events if e.get("event") == "item_deleted"]
-    check(len(deleted_evs) == 3, "selection apply: exactly 3 item_deleted events", f"got {len(deleted_evs)}")
+    check(len(deleted_evs) == 6, "selection apply: exactly 6 item_deleted events", f"got {len(deleted_evs)}")
     check(sum(e.get("bytes_freed", -1) for e in deleted_evs) == (data or {}).get("summary", {}).get("freed_bytes"),
           "selection apply: sum(item_deleted.bytes_freed) == summary.freed_bytes")
     for e in deleted_evs:
         check(e.get("verdict") == "deleted" and isinstance(e.get("bytes_freed"), int),
               "item_deleted verdict/bytes_freed fields", str(e.get("path")))
-    check(len([e for e in events if e.get("event") == "item_delete_started"]) == 3,
-          "selection apply: 3 item_delete_started events")
-    for suffix in ["Developer/dirty-swift/.build", "Developer/measure/.build",
-                   "Developer/repos-unpushed/.build", "Developer/repos-stash/.build",
+    check(len([e for e in events if e.get("event") == "item_delete_started"]) == 6,
+          "selection apply: 6 item_delete_started events")
+    for suffix in ["Developer/measure/.build",
                    "Developer/linked-node-app/node_modules",
                    "Developer/results/ZeroMtime.xcresult", "/definitely/not/scour-item",
                    "Developer/rust-no-marker/target"]:
@@ -914,7 +918,7 @@ def phase_selection(s: Scour):
     check(has_event_path(s, events, "item_skipped_unsafe", s.root),
           "item_skipped_unsafe event for top-level root path")
     if term is not None:
-        check(term.get("deleted_count") == 3, "clean_completed deleted_count == 3",
+        check(term.get("deleted_count") == 6, "clean_completed deleted_count == 6",
               str(term.get("deleted_count")))
 
     print("== S2 dirtied between scan/selection and apply is refused ==")
@@ -946,9 +950,8 @@ def phase_selection(s: Scour):
           "category apply: safe contained .build deleted on own merits")
     check(os.path.lexists(s.p("Developer/worktrees/wt-clean")),
           "category apply: wt-clean ancestor itself survives (not selected)")
-    for suffix in ["Developer/dirty-swift/.build", "Developer/repos-unpushed/.build",
-                   "Developer/repos-stash/.build", "Developer/repos-noremote/.build",
-                   "Developer/repos-untracked/.build", "Developer/fresh-swift/.build",
+    for suffix in [# (dirty/unpushed/stash .build already deleted above: narrow guard)
+                   "Developer/fresh-swift/.build",
                    "Developer/measure/.build", "Developer/awake/.build",
                    # Family-blocked nested swift-builds (#14): category
                    # expansion must never carve them out of unsafe clones.

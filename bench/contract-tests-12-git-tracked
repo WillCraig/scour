@@ -230,8 +230,8 @@ def setup_main_fixture():
     write(os.path.join(excluded, "node_modules/x/index.js"), "x\n")
     age_tree(excluded)
 
-    # 5. Visible untracked node_modules (not ignored, not tracked): tracked
-    #    guard does NOT fire; existing dirty/untracked git guard refuses.
+    # 5. Visible untracked node_modules (not ignored, not tracked): the
+    #    narrow path-scoped guard refuses (non-ignored untracked inside).
     vis = fx.repo("Developer/visible-untracked-node", files={"package.json": "{}\n"})
     write(os.path.join(vis, "node_modules/x/index.js"), "x\n")
 
@@ -336,6 +336,34 @@ def setup_main_fixture():
     git(parent_scratch, "commit", "-q", "-m", "track scratch clone as gitlink")
     git(parent_scratch, "push", "-q", "origin", "main")
 
+    # 18. Narrow git guard (repo-wide state must not block gitignored build
+    #     output): a dirty + unpushed + stash-carrying repo whose rust
+    #     `target/` is fully gitignored keeps `target/` eligible, while a
+    #     `target/` holding a non-ignored untracked file stays refused, and
+    #     a dirty scratch clone (repo-deleting) stays refused by the full
+    #     guard.
+    dur = fx.repo("Developer/dirty-unpushed-rust", files={
+        "Cargo.toml": "[package]\nname='x'\n", "src.txt": "v1\n",
+    }, ignore="target/\n")
+    write(os.path.join(dur, "src.txt"), "stash me\n")
+    git(dur, "stash", "push", "-q", "-m", "fixture stash")
+    write(os.path.join(dur, "unpushed.txt"), "unpushed\n")
+    git(dur, "add", "-A")
+    git(dur, "commit", "-q", "-m", "unpushed commit")  # no push
+    write(os.path.join(dur, "src.txt"), "dirty change\n")
+    write(os.path.join(dur, "target/debug/out"), "gitignored build output\n")
+    age_tree(dur)
+
+    uir = fx.repo("Developer/untracked-inside-rust", files={
+        "Cargo.toml": "[package]\nname='x'\n",
+    })
+    write(os.path.join(uir, "target/debug/out"), "unignored untracked output\n")
+    age_tree(uir)
+
+    scratch_dirty = fx.repo("Developer/scratch-runs/clone-dirty", files={"src.txt": "clean\n"})
+    write(os.path.join(scratch_dirty, "src.txt"), "dirty scratch clone\n")
+    age_tree(scratch_dirty)
+
     return fx
 
 
@@ -406,10 +434,11 @@ def phase_scan_and_apply(binary):
     expect_item(fx, items, "Developer/excluded-node/node_modules", True,
                 "untracked (info/exclude) node_modules eligible", category="node-modules")
     vis = expect_item(fx, items, "Developer/visible-untracked-node/node_modules", False,
-                      "visible untracked node_modules still blocked by dirty-worktree guard",
+                      "visible untracked node_modules blocked by narrow path-scoped guard",
+                      reason_contains="non-ignored untracked or modified files inside",
                       reason_excludes="git-tracked files inside")
     if vis:
-        check("untracked" in vis.get("reason", ""), "visible untracked reason is dirty/untracked guard",
+        check("untracked" in vis.get("reason", ""), "visible untracked reason is narrow untracked guard",
               vis.get("reason", ""))
     expect_item(fx, items, "Developer/partial-node/node_modules", False,
                 "partially tracked node_modules refused", reason_contains="git-tracked files inside")
@@ -455,6 +484,17 @@ def phase_scan_and_apply(binary):
     expect_item(fx, items, "Developer/gitlink-parent/scratch/clone-gitlink", False,
                 "scratch clone tracked as parent gitlink refused",
                 reason_contains="git-tracked files inside", category="scratch-clone")
+
+    expect_item(fx, items, "Developer/dirty-unpushed-rust/target", True,
+                "gitignored rust target in dirty+unpushed+stash repo eligible (narrow guard)",
+                reason_excludes="unpushed", category="rust-target")
+    expect_item(fx, items, "Developer/untracked-inside-rust/target", False,
+                "rust target with non-ignored untracked file refused (narrow guard)",
+                reason_contains="non-ignored untracked or modified files inside",
+                category="rust-target")
+    expect_item(fx, items, "Developer/scratch-runs/clone-dirty", False,
+                "dirty scratch clone still refused by full repo-wide guard",
+                reason_contains="uncommitted or untracked changes", category="scratch-clone")
 
     print("== central guard covers non-build categories (tracked installer in repo) ==")
     r, di = run(binary, fx, "scan", "--json", "--include-global-caches", "--category", "installer")

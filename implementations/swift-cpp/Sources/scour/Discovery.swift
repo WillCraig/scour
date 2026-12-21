@@ -66,6 +66,18 @@ enum Category: String, CaseIterable {
     /// True for categories that are report-only: never safe, never deleted,
     /// even with --apply. Issue #8 (backups/snapshots) is the first such
     /// group; its items are visible but always skipped.
+    /// True for categories that delete a whole git checkout. Only these
+    /// get the full repo-wide git guard (dirty/stash/unpushed/no-remote);
+    /// every other in-repo candidate gets the narrower path-scoped check
+    /// (tracked or non-ignored untracked files at/below the item itself),
+    /// so gitignored build output stays reclaimable in a dirty repo.
+    var isRepoDeleting: Bool {
+        switch self {
+        case .gitWorktree, .scratchClone: return true
+        default: return false
+        }
+    }
+
     var isReportOnly: Bool {
         switch self {
         case .iosBackup, .timeMachineSnapshot: return true
