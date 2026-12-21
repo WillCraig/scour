@@ -7,7 +7,19 @@ import SwiftUI
 /// attention state.
 @main
 struct ScourMenuBarApp: App {
-    @StateObject private var viewModel = ScourViewModel()
+    @StateObject private var viewModel: ScourViewModel
+
+    init() {
+        let vm = ScourViewModel()
+        _viewModel = StateObject(wrappedValue: vm)
+        // Bootstrap at launch, not only when the panel first opens
+        // (PanelView.task): otherwise the status item never leaves
+        // the placeholder "Scour" label, the persisted last-scan
+        // total is never loaded, and no engine/doctor check runs
+        // until first click. (A .task on the MenuBarExtra label
+        // does not run — labels are rendered snapshots.)
+        Task { @MainActor in await vm.bootstrap() }
+    }
 
     var body: some Scene {
         MenuBarExtra {

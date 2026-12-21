@@ -458,7 +458,18 @@ final class ScourViewModel: ObservableObject {
             let spec = SelectionFileSpec(paths: preview.sortedSelectedPaths)
             let url = try auditStore.writeSelectionFile(spec: spec, timestamp: scourTimestamp())
             let (result, _) = try await client.cleanDryRun(selectionFile: url.path, options: options, onEvent: eventHandler())
-            let intended = result.items.filter { $0.selected == true && $0.safe && !$0.isReportOnly }
+            // The engine marks only explicitly selected paths `selected`,
+            // but on --apply it also deletes (and emits item_deleted for)
+            // items contained inside a selected parent. Name those in
+            // the confirm sheet too, or "exactly these items" undercounts
+            // what will be deleted. Counted bytes already dedupe them.
+            let selectedPaths = Set(result.items.filter { $0.selected == true && $0.safe && !$0.isReportOnly }.map(\.path))
+            let intended = result.items.filter { item in
+                guard item.safe, !item.isReportOnly else { return false }
+                if selectedPaths.contains(item.path) { return true }
+                if let parent = item.containedBy { return selectedPaths.contains(parent) }
+                return false
+            }
             confirmModel = ConfirmModel(
                 items: intended,
                 countedBytes: ScanSummary.countedBytes(of: intended),
