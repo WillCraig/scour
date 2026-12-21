@@ -14,6 +14,7 @@ FAIL with context and the process exits 1.
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -756,6 +757,12 @@ def phase_progress(s: Scour):
           "human scan --progress: human stdout intact", r.stdout[:80])
     events = parse_ndjson(s, r, "human scan progress")
     check(events and events[-1].get("event") == "done", "human scan --progress: events still emitted")
+    # Human (non-JSON) sizes are B/KiB/MiB/GiB formatted, never raw counts;
+    # JSON above stays byte-exact integers.
+    check(re.search(r"\d+(?:\.\d)? (?:B|KiB|MiB|GiB|TiB) total", r.stdout) is not None,
+          "human scan: summary total is human-formatted", r.stdout[-200:])
+    check(re.search(r"\d+ bytes total", r.stdout) is None,
+          "human scan: no raw 'N bytes total'")
     r, data = s.run("clean", "--json", "--progress")
     check(r.returncode == 0 and data and data.get("mode") == "dry-run",
           "clean dry-run --progress exits 0, mode dry-run", f"rc={r.returncode}")
@@ -1420,7 +1427,9 @@ def phase_analyze(s: Scour, binary):
                             capture_output=True, text=True, env=env, timeout=120)
         check(rr.returncode == 0 and rr.stdout.startswith("scour analyze"),
               "analyze plain text header", rr.stdout[:80])
-        check("big" in rr.stdout and "bytes" in rr.stdout, "analyze plain text lists tree")
+        check("big" in rr.stdout and re.search(r"\d+(?:\.\d)? (?:B|KiB|MiB|GiB|TiB)", rr.stdout),
+              "analyze plain text lists tree with human-formatted sizes")
+        check(re.search(r"\d+ bytes", rr.stdout) is None, "analyze plain text: no raw byte counts")
         for fp, content in before.items():
             with open(fp, "rb") as fh:
                 check(fh.read() == content, f"analyze read-only: content unchanged {os.path.basename(fp)}")

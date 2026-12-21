@@ -197,13 +197,13 @@ func analyzeJSON(target: String, top: Int, maxDepth: Int, root: AnalyzeNode, err
 func humanAnalyzeNode(_ node: AnalyzeNode, indent: String, isLast: Bool, lines: inout [String]) {
     let branch = indent.isEmpty ? "" : (isLast ? "└── " : "├── ")
     let linkMark = node.isSymlink ? " [symlink]" : ""
-    lines.append("\(indent)\(branch)\(node.name)\t\(node.bytes) bytes\t\(node.fileCount) files\tdepth \(node.depth)\t\(node.path)\(linkMark)")
+    lines.append("\(indent)\(branch)\(node.name)\t\(HumanFormat.bytes(node.bytes))\t\(node.fileCount) files\tdepth \(node.depth)\t\(node.path)\(linkMark)")
     let childIndent = indent + (isLast ? "    " : "│   ")
     for (idx, child) in node.children.enumerated() {
         humanAnalyzeNode(child, indent: childIndent, isLast: idx == node.children.count - 1, lines: &lines)
     }
     if node.childrenTruncated {
-        lines.append("\(childIndent)└── ... (\(node.omittedChildren) more, \(node.omittedBytes) bytes omitted)")
+        lines.append("\(childIndent)└── ... (\(node.omittedChildren) more, \(HumanFormat.bytes(node.omittedBytes)) omitted)")
     }
 }
 
@@ -212,7 +212,7 @@ func humanAnalyze(target: String, top: Int, maxDepth: Int, root: AnalyzeNode, er
     lines.append("scour analyze (report)")
     lines.append("target: \(target)  top: \(top)  depth: \(maxDepth)")
     humanAnalyzeNode(root, indent: "", isLast: true, lines: &lines)
-    lines.append("\(analyzeNodeCount(root)) nodes, \(root.bytes) bytes total, \(root.fileCount) files")
+    lines.append("\(analyzeNodeCount(root)) nodes, \(HumanFormat.bytes(root.bytes)) total, \(root.fileCount) files")
     for ex in excluded { lines.append("excluded: \(ex.path) — \(ex.reason)") }
     for e in errors { lines.append("error: \(e.path): \(e.message)") }
     return lines.joined(separator: "\n")

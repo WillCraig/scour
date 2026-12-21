@@ -1,10 +1,12 @@
 name: CI
 
-# CI policy (Dec 17, 2026): for this private app the local T3 gate is the PR
-# gate. CI runs on push to main, nightly, and manual dispatch only —
-# never on pull_request. Any future XCUI/UI job must be
+# CI policy (updated Dec 20, 2026): CI runs on pull requests, pushes to
+# main, nightly, and manual dispatch, so the black-box contract suite and
+# the menu bar tests gate every change instead of running only when
+# someone remembers locally. Any future XCUI/UI job must still be
 # schedule/workflow_dispatch only.
 on:
+  pull_request:
   push:
     branches: [main]
   schedule:
@@ -32,6 +34,20 @@ jobs:
 
       - name: Show Swift toolchain
         run: swift --version
+
+      # Cache the SwiftPM build directories so repeat runs only rebuild
+      # what changed. Keyed on both package manifests; the restore-keys
+      # fallback still gives an incremental warm start after manifest edits.
+      - name: Cache SwiftPM builds
+        uses: actions/cache@v4
+        with:
+          path: |
+            implementations/swift-cpp/.build
+            apps/scour-menubar/.build
+          key: swiftpm-${{ runner.os }}-${{ hashFiles('implementations/swift-cpp/Package.swift', 'apps/scour-menubar/Package.swift') }}-${{ hashFiles('implementations/swift-cpp/Sources/**', 'apps/scour-menubar/Sources/**', 'apps/scour-menubar/Tests/**') }}
+          restore-keys: |
+            swiftpm-${{ runner.os }}-${{ hashFiles('implementations/swift-cpp/Package.swift', 'apps/scour-menubar/Package.swift') }}-
+            swiftpm-${{ runner.os }}-
 
       # Contract-test seams (SCOUR_PS, SCOUR_SIMCTL, ...) are compile-gated
       # behind SCOUR_TEST_SEAMS and are ignored by production release builds.
