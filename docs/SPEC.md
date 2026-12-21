@@ -34,7 +34,8 @@ Running `scour` with no command prints help and exits `0`. `scour --version` pri
 | `--depth <n>` | `analyze` | Max tree depth (`0`–`10`, default `3`); `0` reports only the target aggregate. Out-of-range values are usage errors (exit `2`). |
 | `<path>` (positional) | `analyze` | The single target path to explore (default: current directory). `--root <dir>` is accepted as a synonym. |
 | `--apply` on `analyze` | `analyze` | Always a usage error (exit `2`): analyze is report-only in this slice. |
-| `--apply` | `clean` | Actually delete. Without it, `clean` reports what *would* be deleted. |
+| `--apply` | `clean` | Actually remove items. Without it, `clean` reports what *would* be removed. By default removal **moves items to the user's Trash** (recoverable); see `--permanent`. |
+| `--permanent` | `clean` | Hard-delete instead of trashing. Without it, `clean --apply` moves each removed item to Trash via `FileManager.trashItem`, so a mistaken clean can be undone from Trash. Trashed bytes still occupy disk until Trash is emptied, so they are reported as `trashed_bytes`/`disposition: "trashed"` and **never** as freed. Exceptions that cannot be trashed: `git-worktree` items always go through `git worktree remove` (Trash cannot unregister the worktree from its parent repo, so a trashed worktree would leave a stale registration) and `simulator`/`xctest-device` items through `simctl delete` (CoreSimulator-managed registrations, same reason); items in category `trash` are already in Trash, so removing them is always the permanent step. Those tool-mediated/`trash`-category removals count as freed, as before. `--permanent` on any other command is a usage error (exit `2`); every safety guard (scope, protection, git state, deletion-time re-check, selection) refuses a trash exactly where it refused a deletion. |
 | `--progress` | `scan`, `clean` | Emit NDJSON progress events on **stderr** (see "Progress stream" below). Stdout is unchanged: with `--json` it still carries exactly one JSON document. Without `--progress`, no events are emitted and behavior is byte-identical to before. |
 | `--selection-file <path>` | `clean` | Explicit non-interactive selection for this clean (see "Selection" below). Malformed selection input exits `2` and deletes nothing. |
 | `--path <path>` | `clean` | One explicitly selected item path. Repeatable; equivalent to adding the path to a selection file's `paths`. |
@@ -111,6 +112,7 @@ All sizes are **allocated bytes on disk** (not apparent size). All paths are abs
     "reclaimable_bytes": 11811160064,
     "skipped_bytes": 1073741824,
     "freed_bytes": 0,
+    "trashed_bytes": 0,
     "by_category": {
       "derived-data": { "item_count": 2, "bytes": 9663676416 },
       "swift-build": { "item_count": 1, "bytes": 3221225472 }
@@ -157,7 +159,9 @@ Field definitions:
 | `summary.total_bytes` | integer | Sum of `bytes` over all **non-contained** items. A contained item's bytes are already included in its ancestor's `bytes`, so counting both would double-count (see `contained_by`). |
 | `summary.reclaimable_bytes` | integer | Sum of `bytes` over non-contained items with `safe: true`. |
 | `summary.skipped_bytes` | integer | Sum of `bytes` over non-contained items with `safe: false`. |
-| `summary.freed_bytes` | integer | Bytes actually deleted, each physical byte counted once: deleted non-contained items plus contained items deleted on their own whose ancestor was **not** deleted. A contained item deleted through its ancestor adds `0` (already inside the ancestor's bytes). Only non-zero in `apply` mode. |
+| `summary.freed_bytes` | integer | Bytes actually **permanently** deleted (space reclaimed), each physical byte counted once: permanently deleted non-contained items plus contained items deleted on their own whose ancestor was **not** deleted. A contained item deleted through its ancestor adds `0` (already inside the ancestor's bytes). Trashed items contribute `0` here. Only non-zero in `apply` mode. |
+| `summary.trashed_bytes` | integer | *(additive, schema 1)* Bytes moved to Trash by this run, counted with the same once-only containment rule as `freed_bytes`. These bytes are **not freed** — they occupy disk until the user empties Trash — and are reported separately so no output ever claims space was reclaimed when it was only trashed. `0` outside `apply` mode and under `--permanent`. |
+| `filters.permanent` | boolean | *(additive, schema 1)* Whether `--permanent` was given (`clean`); `false` means `--apply` trashes by default. |
 | `summary.by_category` | object | Per-category `item_count` and `bytes` over non-contained items. |
 | `summary.by_scope` | object | Per-scope (`root`/`global`) `item_count` and `bytes` over non-contained items. Absent scopes are omitted. |
 | `filters.include_global_caches` | boolean | Effective global-scope opt-in (CLI flag or config) for this run. |
@@ -175,7 +179,9 @@ Field definitions:
 | `items[].owner_app_name` | string \| null | *(orphan-leftover only)* Inferred owning app name (last bundle-id component, or the bare item name), for human audit. |
 | `items[].owner_bundle_id` | string \| null | *(orphan-leftover only)* Inferred owning bundle id; `null` when the name is only a bare app name (never deletable). |
 | `items[].match_basis` | string | *(orphan-leftover only)* `"bundle-id"` (exact bundle-id correspondence) or `"app-name"` (ambiguous/skipped). |
-| `items[].deleted` | boolean | *(apply mode only)* whether the item was deleted. |
+| `items[].deleted` | boolean | *(apply mode only)* whether the item was removed from its original location (trashed, permanently deleted, or tool-removed). Kept for schema-1 compatibility; use `disposition` for *how* it was removed. |
+| `items[].disposition` | string | *(apply mode only, when removed; additive, schema 1)* `"trashed"` (in Trash, recoverable, bytes not freed), `"deleted"` (permanently removed), `"worktree-removed"` (via `git worktree remove`), or `"simulator-deleted"` (via `simctl delete`). |
+| `items[].trash_path` | string | *(only when `disposition: "trashed"` and the destination is known; additive, schema 1)* Where the item now sits in Trash, so it can be restored. |
 | `items[].selected` | boolean | *(selection mode only — a `--selection-file` and/or `--path` was given)* whether this item is in the requested selection. Path-selected items are `selected: true` even when `safe: false` (they are refused at apply, per-item); category-only selection expands to `safe: true` items only, so unsafe items matched by category alone are `selected: false`. Absent when no selection was given. |
 | `filters.selection` | object | *(selection mode only)* The effective selection echoed back: `{ "paths": [...], "categories": [...] }` with paths normalized to absolute form. Absent when no selection was given. |
 | `errors` | object[] | `{ "path": string, "message": string }` entries for unreadable or failed paths. In selection mode, each refused selected path (unsafe, unknown, or re-check-flipped) also appears here, and the run exits `1`. |
@@ -309,18 +315,19 @@ Every event carries the envelope `{ "schema_version": 1, "event": ..., "command"
 
 Emission is throttled (minimum interval and/or minimum items/files between emits, including inside the C++ walker) so backpressure cannot measurably slow a scan; counters are cumulative snapshots, so dropped intermediate emits lose nothing.
 
-The terminal event (`done` / `clean_completed`, `phase: "done"`) additionally carries `item_count`, `total_bytes`, `reclaimable_bytes`, `skipped_bytes`, and `freed_bytes`, which **must equal** the final JSON `summary` fields of the same names. For `clean --apply` it also carries `deleted_count`. Mid-run errors appear both as `"error"` events (`path`, `message`) and in the final JSON `errors[]`; exit code `1` (partial) is preserved.
+The terminal event (`done` / `clean_completed`, `phase: "done"`) additionally carries `item_count`, `total_bytes`, `reclaimable_bytes`, `skipped_bytes`, `freed_bytes`, and `trashed_bytes`, which **must equal** the final JSON `summary` fields of the same names. For `clean --apply` it also carries `deleted_count` (items removed from their origin, any disposition) and `trashed_count`. Mid-run errors appear both as `"error"` events (`path`, `message`) and in the final JSON `errors[]`; exit code `1` (partial) is preserved.
 
 Deletion events (apply mode, `--progress` only; phases all `"delete"`):
 
 | Event | Extra fields |
 |---|---|
 | `item_delete_started` | `path`, `category`, `bytes`, `verdict: "deleting"` |
-| `item_deleted` | `path`, `category`, `bytes`, `bytes_freed` (the item's bytes, credited once; `0` only for a contained item deleted through its ancestor, whose bytes are counted through the ancestor), `verdict: "deleted"` |
+| `item_deleted` | `path`, `category`, `bytes`, `bytes_freed` (the item's bytes, credited once; `0` only for a contained item deleted through its ancestor, whose bytes are counted through the ancestor), `verdict: "deleted"` — permanently removed items (including `git worktree remove` and `simctl delete`) |
+| `item_trashed` | `path`, `category`, `bytes`, `bytes_freed: 0`, `bytes_trashed` (credited once, `0` for a contained item trashed through its ancestor), `trash_path` (when known), `verdict: "trashed"` — the item is recoverable in Trash and **no space was freed** |
 | `item_delete_failed` | `path`, `category`, `bytes`, `bytes_freed: 0`, `verdict: "failed"`, `reason` |
 | `item_skipped_unsafe` | `path`, `category` (or `null` for an undiscovered path), `bytes`, `bytes_freed: 0`, `verdict: "skipped_unsafe"`, `reason` — emitted for refused selections (unsafe/protected/symlink/outside-scope at discovery, unknown paths, and deletion-time re-check flips). In legacy no-selection apply, only re-check flips emit this; items never attempted because unsafe at scan do not. |
 
-These events are the audit trail: summing `bytes_freed` over `item_deleted` events equals the final JSON `summary.freed_bytes`, and the terminal `clean_completed.freed_bytes` equals it directly. Tool-mediated deletions (e.g. `git worktree remove`) emit the same events.
+These events are the audit trail: summing `bytes_freed` over `item_deleted` events equals `summary.freed_bytes`, summing `bytes_trashed` over `item_trashed` events equals `summary.trashed_bytes`, and the terminal `clean_completed` event carries both directly. Tool-mediated deletions (e.g. `git worktree remove`) emit `item_deleted`, never `item_trashed`. The human-readable summary follows the same accounting: it prints `… freed` and, when anything was trashed, `… trashed (recoverable; not freed until Trash is emptied)`. All of this is additive over schema 1: `schema_version` stays `1`, existing field meanings are unchanged except that `freed_bytes` now honestly excludes trashed bytes it would previously have claimed (previously every removal was permanent, so no historical document is reinterpreted).
 
 ## Selection (`--selection-file` / `--path`)
 
@@ -367,7 +374,7 @@ These are regenerated by the next build, so the main risks are deleting somethin
 4. For worktrees, the same checks run inside the worktree.
 5. The item is older than the age threshold.
 
-If any git command fails or times out, the item is `safe: false`. Removal of stale worktrees goes through `git worktree remove` (or an equivalent that also prunes the administrative entry) rather than a raw delete, so the parent repo's worktree list stays consistent.
+If any git command fails or times out, the item is `safe: false`. Removal of stale worktrees goes through `git worktree remove` (or an equivalent that also prunes the administrative entry) rather than a raw delete, so the parent repo's worktree list stays consistent. For the same reason worktrees are **never trashed**, even though `clean --apply` trashes other categories by default: moving a worktree directory to Trash would not unregister it, leaving the parent repo pointing at a path in Trash. Undo for a removed clean worktree is `git worktree add` (its commits were required to be pushed/clean before it was ever `safe`).
 
 ### 3. Package and tool caches
 

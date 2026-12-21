@@ -50,7 +50,7 @@ scour/
 
 ## Safety at a glance
 
-- `scour clean` is a **dry run by default**; it only deletes when passed `--apply`.
+- `scour clean` is a **dry run by default**; it only removes items when passed `--apply`, and then it **moves them to Trash by default** (recoverable — reported as `trashed_bytes`, not freed, since the bytes occupy disk until Trash is emptied). Passing `--permanent` restores hard deletion. Git worktrees still go through `git worktree remove` and simulators through `simctl delete`, because Trash can't unregister them from their parent tools.
 - Scans are **confined to the named roots** (`--root <dir>` or positional, e.g. `scour scan ~/Developer`); known caches/DerivedData and out-of-root worktrees are included only with the explicit `--include-global-caches` opt-in, and `--apply` never deletes outside the named roots without it.
 - Protected paths from `~/.config/scour/config.toml` are never touched (and `doctor` warns loudly when none are configured).
 - Whole checkouts (worktrees/scratch clones) with uncommitted or unpushed git work are never deleted; other in-repo items use a path-scoped check — git-tracked paths and directories containing tracked or non-ignored untracked files are never deleted, while gitignored build output stays reclaimable even in a dirty/unpushed repo — checked at scan time and again at deletion time, failing closed if git errors; unknown-age items (untrustworthy newest mtime) fail closed, and just-built DerivedData/`.build`/`target` output is not safe by default.

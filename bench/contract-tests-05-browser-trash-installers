@@ -214,7 +214,7 @@ def phase_confined(fx, binary):
         check(not (cats & {"browser-cache", "trash", "installer"}), "confined scan lists no browser/trash/installer", str(cats))
     r, data = fx.run(binary, "scan", "--json", "--category", "trash")
     check(r.returncode == 0 and data is not None and data["items"] == [], "trash --category alone stays confined (no global opt-in)")
-    r, data = fx.run(binary, "clean", "--json", "--apply")
+    r, data = fx.run(binary, "clean", "--json", "--apply", "--permanent")
     check(r.returncode == 0 and data is not None and data["items"] == [], "confined apply deletes nothing of #5 categories")
     survivors(fx, list(fx.files.keys()))
 
@@ -306,7 +306,7 @@ def phase_trash(binary):
     fx = Fixture(binary).build()
     try:
         for extra in [[], ["--older-than", "0"]]:
-            r, data = fx.run(binary, "clean", "--json", "--apply", "--include-global-caches",
+            r, data = fx.run(binary, "clean", "--json", "--apply", "--permanent", "--include-global-caches",
                              "--category", "trash", *extra)
             check(r.returncode == 0 and data is not None, f"trash apply {extra} exits 0", f"rc={r.returncode} err={r.stderr[:200]}")
             if data:
@@ -333,7 +333,7 @@ def phase_trash(binary):
                   "dry-run: unknown age fails closed", str(unk))
         survivors(fx, ["trash_old", "trash_olddir", "trash_recent", "trash_unknown", "trash_link", "victim"])
 
-        r, data = fx.run(binary, "clean", "--json", "--apply", "--include-global-caches",
+        r, data = fx.run(binary, "clean", "--json", "--apply", "--permanent", "--include-global-caches",
                          "--category", "trash", "--older-than", "30")
         check(r.returncode == 0 and data is not None, "trash rule apply exits 0", f"rc={r.returncode} err={r.stderr[:300]}")
         if data:
@@ -366,7 +366,7 @@ def phase_installers(binary):
     print("\n== #5 installers: default 30d rule apply ==")
     fx = Fixture(binary).build()
     try:
-        r, data = fx.run(binary, "clean", "--json", "--apply", "--include-global-caches", "--category", "installer")
+        r, data = fx.run(binary, "clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "installer")
         check(r.returncode == 0 and data is not None, "installer apply exits 0", f"rc={r.returncode} err={r.stderr[:300]}")
         if data:
             schema_checks(data, "clean")
@@ -432,7 +432,7 @@ def phase_browser_running(binary):
                 else:
                     check(it["safe"] is True and it.get("browser_running") is False,
                           f"idle browser cache safe: {it['path']}", str(it))
-        r, data = fx.run(binary, "clean", "--json", "--apply", "--include-global-caches",
+        r, data = fx.run(binary, "clean", "--json", "--apply", "--permanent", "--include-global-caches",
                          "--category", "browser-cache", running=running)
         check(r.returncode == 0 and data is not None, "apply with running browsers exits 0", f"rc={r.returncode} err={r.stderr[:300]}")
         if data:
@@ -451,7 +451,7 @@ def phase_browser_running(binary):
             check(os.path.exists(fx.files[key]), f"profile data untouched: {key}")
 
         print("\n== #5 browser caches: once browser quits, cache can be deleted (profile data still untouched) ==")
-        r, data = fx.run(binary, "clean", "--json", "--apply", "--include-global-caches",
+        r, data = fx.run(binary, "clean", "--json", "--apply", "--permanent", "--include-global-caches",
                          "--category", "browser-cache", running="")
         check(r.returncode == 0 and data is not None, "apply after browsers quit exits 0")
         if data:
@@ -473,7 +473,7 @@ def phase_browser_symlink(binary):
         victim_dir = fx.dev + "/victim-cache-target"
         victim_file = write(victim_dir + "/precious.dat", b"precious", NOW - 60 * DAY)
         os.symlink(victim_dir, fx.path("Library/Caches/Firefox"))
-        r, data = fx.run(binary, "clean", "--json", "--apply", "--include-global-caches",
+        r, data = fx.run(binary, "clean", "--json", "--apply", "--permanent", "--include-global-caches",
                          "--category", "browser-cache", running="")
         check(r.returncode == 0 and data is not None, "apply with symlink browser cache exits 0")
         if data:

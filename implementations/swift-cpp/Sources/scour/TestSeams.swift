@@ -18,6 +18,12 @@ import Foundation
 /// - `SCOUR_FAKE_DEVICE_RECHECK_OVERRIDES`: same format, applied only when a
 ///   deletion-time safety re-check probes device identity (`recheck: true`),
 ///   so tests can prove a device change between scan and deletion is refused.
+/// Trash seam:
+/// - `SCOUR_TRASH_DIR`: directory trashed items are moved into instead of
+///   the real user Trash (via `FileManager.trashItem`, which ignores
+///   `$HOME`). In seam builds without it, `$HOME/.Trash` is used, so
+///   fixture runs with a fake HOME never touch the real Trash.
+///   Production builds ignore the variable and always use `trashItem`.
 /// Git-tracked-path seam:
 /// - `SCOUR_GIT`: executable used as `git` by tests (e.g. a wrapper that fails
 ///   `ls-files` or flips a repo between scan and deletion), letting tests

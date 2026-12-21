@@ -309,7 +309,7 @@ def phase_browser_mapping(fx):
     fx.set_queue([["/usr/bin/unrelatedd --serve"],
                   ["/Applications/Arc.app/Contents/MacOS/Arc"]])
     target = fx.p("company.thebrowser.Browser")
-    r, data = fx.run("clean", "--json", "--apply", "--include-global-caches",
+    r, data = fx.run("clean", "--json", "--apply", "--permanent", "--include-global-caches",
                      "--category", "browser-cache", "--path", target,
                      queue=fx.ps_queue)
     check(r.returncode == 1, "Arc deletion-flip apply exits 1", f"rc={r.returncode}")
@@ -331,7 +331,7 @@ def phase_deletion_recheck(fx):
     fx.set_queue([["/usr/bin/unrelatedd --serve"],
                   ["/Applications/Xcode.app/Contents/MacOS/Xcode"]])
     target = fx.p("com.apple.DeveloperTools")
-    r, data = fx.run("clean", "--json", "--apply", "--include-global-caches",
+    r, data = fx.run("clean", "--json", "--apply", "--permanent", "--include-global-caches",
                      "--category", "library-caches", "--path", target,
                      queue=fx.ps_queue)
     check(r.returncode == 1, "DeveloperTools deletion-flip apply exits 1", f"rc={r.returncode}")
@@ -350,7 +350,7 @@ def phase_deletion_recheck(fx):
 
     print("== non-running DeveloperTools cache remains eligible and deletable (fixture) ==")
     fx.set_state(["/usr/bin/unrelatedd --serve"])
-    r, data = fx.run("clean", "--json", "--apply", "--include-global-caches",
+    r, data = fx.run("clean", "--json", "--apply", "--permanent", "--include-global-caches",
                      "--category", "library-caches", "--path", target)
     check(r.returncode == 0, "DeveloperTools safe apply exits 0",
           f"rc={r.returncode} stderr={r.stderr[:200]}")
@@ -483,7 +483,7 @@ def phase_process_identity_self_and_argv(fx):
         ["__SELF_PID__ 1 /opt/homebrew/bin/deno run /tmp/self-delete.ts",
          "424210 1 /bin/zsh -c 'cat selection-canary2-deno-20261219.json'"],
     ])
-    r, data = fx.run("clean", "--json", "--apply", "--include-global-caches",
+    r, data = fx.run("clean", "--json", "--apply", "--permanent", "--include-global-caches",
                      "--category", "library-caches", "--path", deno,
                      queue=fx.ps_queue)
     check(r.returncode == 0, "self/argv-only deletion re-check exits 0",
@@ -500,7 +500,7 @@ def phase_process_identity_self_and_argv(fx):
         ["/usr/bin/unrelatedd --serve"],
         ["424211 1 /opt/homebrew/bin/deno run /tmp/flip.ts"],
     ])
-    r, data = fx.run("clean", "--json", "--apply", "--include-global-caches",
+    r, data = fx.run("clean", "--json", "--apply", "--permanent", "--include-global-caches",
                      "--category", "library-caches", "--path", deno,
                      queue=fx.ps_queue)
     check(r.returncode == 1, "real-deno deletion flip exits 1", f"rc={r.returncode}")
@@ -550,7 +550,7 @@ def phase_internal_symlink_pin(fx):
     check(os.path.islink(link), "fixture symlink present before apply")
     check(os.path.exists(outside_file), "outside target present before apply")
 
-    r, data = fx.run("clean", "--json", "--apply", "--include-global-caches",
+    r, data = fx.run("clean", "--json", "--apply", "--permanent", "--include-global-caches",
                      "--category", "library-caches", "--path", deno)
     check(r.returncode == 0, "symlink-pin apply exits 0",
           f"rc={r.returncode} stderr={r.stderr[:200]} errors={(data or {}).get('errors')}")

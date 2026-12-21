@@ -41,6 +41,13 @@ struct Item {
     var ownerBundleID: String? = nil
     var matchBasis: String? = nil
     var deleted: Bool? = nil
+    /// Apply-mode outcome detail (additive, schema 1): `"trashed"`
+    /// (moved to Trash, recoverable, bytes not freed), `"deleted"`
+    /// (permanently removed), `"worktree-removed"`, or
+    /// `"simulator-deleted"`. Nil outside apply / when not removed.
+    var disposition: String? = nil
+    /// Destination in Trash when `disposition == "trashed"`, when known.
+    var trashPath: String? = nil
     var isSymlink: Bool = false
     /// Selection-mode verdict (SPEC "Selection"): nil when no selection
     /// was given, else whether the item is in the requested selection.

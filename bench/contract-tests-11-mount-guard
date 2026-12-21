@@ -301,7 +301,7 @@ def phase_coredevice(binary):
                                      (nested_mount, str(other + 1)),
                                      (unknown_sub, "unknown")])
         # Explicit selection path pointing into CoreDevice must be refused as unknown.
-        r_sel, d_sel = run(binary, fx, "clean", "--json", "--apply", "--root", fx.home,
+        r_sel, d_sel = run(binary, fx, "clean", "--json", "--apply", "--permanent", "--root", fx.home,
                            "--category", "swift-build", "--include-global-caches",
                            "--path", os.path.join(phantom_dir, "phantom.o"), overrides=ov)
         check(r_sel.returncode == 1, "CoreDevice selection apply exits 1 (refused)", f"rc={r_sel.returncode}")
@@ -314,7 +314,7 @@ def phase_coredevice(binary):
                           for i in d_sel.get("items", [])), "no CoreDevice item marked deleted")
 
         # Legacy apply: only the real .build deletes; CoreDevice tree untouched.
-        r_apply, d_apply = run(binary, fx, "clean", "--json", "--apply", "--root", fx.home,
+        r_apply, d_apply = run(binary, fx, "clean", "--json", "--apply", "--permanent", "--root", fx.home,
                                "--category", "swift-build", "--include-global-caches", overrides=ov)
         check(r_apply.returncode == 0, "legacy apply exits 0", f"rc={r_apply.returncode} err={r_apply.stderr!r}")
         check(os.path.exists(phantom_sentinel), "CoreDevice phantom sentinel survives legacy apply")
@@ -461,7 +461,7 @@ def phase_deletion_recheck(binary):
         other = item_dev + 4000001
         for label, value in [("different-device", str(other)), ("unknown-device", "unknown")]:
             re = device_override_string([(item, value)])
-            ra, da = run(binary, fx, "clean", "--json", "--apply", "--root", fx.root,
+            ra, da = run(binary, fx, "clean", "--json", "--apply", "--permanent", "--root", fx.root,
                          "--category", "xcresult", "--path", item, recheck=re)
             check(ra.returncode == 1, f"deletion-time {label} flip apply exits 1", f"rc={ra.returncode}")
             check(os.path.exists(item_file), f"deletion-time {label} flip preserves item file")
@@ -477,7 +477,7 @@ def phase_deletion_recheck(binary):
                       f"deletion-time {label} flip freed 0", str(da.get("summary")))
 
         # Sanity: without the deletion-time flip the fixture item deletes normally.
-        rb, db = run(binary, fx, "clean", "--json", "--apply", "--root", fx.root,
+        rb, db = run(binary, fx, "clean", "--json", "--apply", "--permanent", "--root", fx.root,
                      "--category", "xcresult", "--path", item)
         check(rb.returncode == 0 and not os.path.exists(item),
               "baseline apply deletes fixture xcresult when recheck passes", f"rc={rb.returncode}")
@@ -579,7 +579,7 @@ def phase_production_probe(prod_binary, seam_binary):
         # Production must also ignore the deletion-time recheck seam.
         item_dev = dev_of(item)
         re = device_override_string([(item, str(item_dev + 6100001))])
-        rap, dap = run(prod_binary, fx, "clean", "--json", "--apply", "--root", fx.root,
+        rap, dap = run(prod_binary, fx, "clean", "--json", "--apply", "--permanent", "--root", fx.root,
                        "--category", "xcresult", "--path", item, recheck=re)
         check(rap.returncode == 0 and not os.path.exists(item),
               "production apply ignores recheck seam and deletes fixture item", f"rc={rap.returncode}")
