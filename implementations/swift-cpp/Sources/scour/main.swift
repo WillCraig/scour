@@ -428,7 +428,10 @@ func collectItems(
         deviceSupportNewestVersion: DeviceSupportVersion.newest(home: home),
         simulatorFloorDays: config.simulatorDays, xctestFloorDays: config.xctestDeviceDays
     )
-    let candidateRepos = discovery.candidates.compactMap {
+    // Full repo-wide git verdicts are only needed for repo-deleting
+    // categories; other candidates use the path-scoped checks prewarmed
+    // from the candidate list below.
+    let candidateRepos = discovery.candidates.filter { $0.category.isRepoDeleting }.compactMap {
         GitGuard.enclosingRepo(for: $0.path, home: home)
     }
     evaluator.prewarm(repos: candidateRepos, candidates: discovery.candidates.map { ($0.path, $0.category) })

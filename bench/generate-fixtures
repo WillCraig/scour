@@ -277,7 +277,7 @@ def main():
     gen(os.path.join(clean_swift, ".build"), counts["swift"])
     set_mtime_tree(os.path.join(clean_swift, ".build"), OLD)
 
-    # --- Dirty Swift project: .build unsafe (dirty tree) --------------------
+    # --- Dirty Swift project: gitignored .build safe (narrow guard) ----------
     dirty_swift = os.path.join(dev, "dirty-swift")
     git_init(dirty_swift)
     write(os.path.join(dirty_swift, "Package.swift"), "// dirty swift\n")
@@ -291,7 +291,7 @@ def main():
     set_mtime_tree(os.path.join(dirty_swift, ".build"), OLD)
     write(os.path.join(dirty_swift, "src.txt"), "dirty uncommitted change\n")
 
-    # --- Swift projects in other unsafe git states (.build unsafe) ----------
+    # --- Swift projects in other git states (gitignored .build safe) --------
     def swift_project(name, setup):
         path = os.path.join(dev, name)
         git_init(path)
