@@ -94,10 +94,12 @@ class Scour:
         self.root = os.path.join(self.home, "Developer")
         self.config = os.path.join(fixture, "config.toml")
 
-    def run(self, *args, expect_json=True, auto_root=True):
+    def run(self, *args, expect_json=True, auto_root=True, env_extra=None):
         # Keep tmutil out of fixture runs: no real snapshots/commands.
         env = {**os.environ, "HOME": self.home,
                "SCOUR_FAKE_TMUTIL_OUTPUT": "", "SCOUR_TMUTIL": "/usr/bin/true"}
+        if env_extra:
+            env.update(env_extra)
         # v1.1 oracle seams (#4): fake simctl/ps from the fixture, so tests
         # never touch real simulators or the real process table.
         for key, name in [("SCOUR_SIMCTL", "fake-simctl"),
@@ -1474,6 +1476,12 @@ def phase_v11_scan(s: Scour):
           and s.by_suffix(data["items"], U_OLD) is None,
           "--category simulator alone stays confined (needs global opt-in)", f"rc={r.returncode}")
 
+    # Runtime bundles are report-only (#4): never items, never deleted.
+    runtime_dir = s.p("Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 17.0.simruntime")
+    os.makedirs(runtime_dir, exist_ok=True)
+    with open(os.path.join(runtime_dir, "SENTINEL.txt"), "w") as fh:
+        fh.write("runtime sentinel\n")
+
     print("== v1.1 opt-in scan verdicts + simulator evidence (#4) ==")
     r, data = s.run("scan", "--json", "--include-global-caches", "--category", V11_CATEGORIES)
     check(r.returncode == 0 and data is not None, "v11 opt-in scan exits 0", f"rc={r.returncode} err={r.stderr!r}")
@@ -1508,6 +1516,8 @@ def phase_v11_scan(s: Scour):
                           ("Library/Logs/Linked.log", "symlink top-level regular log file")]:
         expect_item(s, items, suffix, False, label)
     check(s.by_suffix(items, DEV + "NotADevice") is None, "non-UDID Devices child is not an item")
+    check(s.by_suffix(items, "iOS 17.0.simruntime") is None,
+          "simulator runtime bundle is never an item (report-only, #4)")
     check(s.by_suffix(items, "Library/Caches/Homebrew") is None,
           "Homebrew stays owned by homebrew-cache (category-filtered run excludes it)")
     check(s.by_suffix(items, "Library/Caches/pip") is None,
@@ -1551,6 +1561,26 @@ def phase_v11_scan(s: Scour):
     check(not os.path.exists(log) or os.path.getsize(log) == 0,
           "v11 dry-run never invoked simctl delete")
 
+    print("== simctl malformed/failing fails closed (#4) ==")
+    for mode in ("malformed", "fail"):
+        r, data = s.run("scan", "--json", "--include-global-caches", "--category", "simulator",
+                        env_extra={"SCOUR_FAKE_SIMCTL_MODE": mode})
+        check(r.returncode == 0 and data is not None, f"simctl {mode}: scan still exits 0", f"rc={r.returncode}")
+        if data:
+            it = s.by_suffix(data["items"], U_OLD)
+            check(it is not None and it.get("safe") is False,
+                  f"simctl {mode}: previously-safe device fails closed", str(it))
+            check(it is not None and it.get("simulator", {}).get("state_known") is False
+                  and it.get("simulator", {}).get("state") is None,
+                  f"simctl {mode}: state evidence is unknown", str(it.get("simulator") if it else None))
+            check(all(not i.get("safe") for i in data["items"]),
+                  f"simctl {mode}: no simulator item is safe")
+        r, data = s.run("clean", "--json", "--apply", "--include-global-caches", "--category", "simulator",
+                        env_extra={"SCOUR_FAKE_SIMCTL_MODE": mode})
+        check(os.path.lexists(s.p(U_OLD)), f"simctl {mode}: device SURVIVES apply")
+    check("11111111-1111-1111-1111-111111111111" not in simctl_log_udids(s),
+          "simctl malformed/fail: delete never invoked")
+
 
 def simctl_log_udids(s: Scour):
     log = os.path.join(s.fixture, "simctl.log")
@@ -1566,6 +1596,10 @@ def simctl_log_udids(s: Scour):
 
 
 def phase_v11_apply(s: Scour):
+    runtime_dir = s.p("Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 17.0.simruntime")
+    os.makedirs(runtime_dir, exist_ok=True)
+    with open(os.path.join(runtime_dir, "SENTINEL.txt"), "w") as fh:
+        fh.write("runtime sentinel\n")
     print("== v1.1 deletion-time re-check: state flips refuse (#4) ==")
     sim_state_path = os.path.join(s.fixture, "sim-state.json")
     with open(sim_state_path) as fh:
@@ -1632,6 +1666,8 @@ def phase_v11_apply(s: Scour):
     with open(s.p(DS + "17.0 (21A329)/SENTINEL.txt")) as fh:
         check(fh.read() == "newest devicesupport sentinel\n", "newest DeviceSupport sentinel intact")
     check(os.path.islink(s.p(U_LINK)), "symlink simulator survives as symlink")
+    with open(s.p("Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 17.0.simruntime/SENTINEL.txt")) as fh:
+        check(fh.read() == "runtime sentinel\n", "simulator runtime sentinel intact after apply (never deleted, #4)")
     with open(s.p("Library/Logs/Protected.log")) as fh:
         check(fh.read() == "protected top-level log sentinel\n", "protected top-level log file sentinel intact")
     check(os.path.islink(s.p("Library/Logs/Linked.log")),

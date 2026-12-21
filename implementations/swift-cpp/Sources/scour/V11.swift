@@ -68,7 +68,7 @@ final class SimctlOracle: @unchecked Sendable {
         defer { lock.unlock() }
         if loaded { return }
         loaded = true
-        let result = SimctlRunner.run(["list", "devices", "-j"], timeoutSeconds: 20)
+        let result = SimctlRunner.run(["list", "devices", "--json"], timeoutSeconds: 20)
         guard result.exitCode == 0, !result.timedOut,
               let data = result.stdout.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data),

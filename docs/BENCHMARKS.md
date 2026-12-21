@@ -188,7 +188,10 @@ the SPEC must be amended first:
 11. **Doctor honesty:** an empty protected list (including defaults from a
     missing config) makes the `config` check `warn` with an explicit
     WARNING; the `full-disk-access` detail states the check is shallow; a
-    `simulator` check warns that discovery is unimplemented until v1.1 (#4).
+    `simulator` check reports `simctl` availability: `ok` when present
+    (v1.1 simulator discovery is functional under its opt-in rules, #4),
+    `warn` when absent — devices are then listed with unknown state and
+    are never safe.
 9. **Argument parsing** is hand-rolled (no ArgumentParser dependency) so the
    package builds offline with zero external dependencies; exit-code and
    unknown-flag/category semantics match SPEC.
