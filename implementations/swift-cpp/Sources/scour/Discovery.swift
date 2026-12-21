@@ -145,7 +145,22 @@ struct Discovery {
     /// Explicit CoreDevice protection: a path under
     /// `$HOME/Library/Developer/CoreDevice` is never a candidate, even if
     /// mount detection fails. Called from `add` as a final backstop.
+    /// Directory names shaped like project-local build artifacts. Descent
+    /// always stops at these, marker or not, and no candidate is ever
+    /// emitted from inside one: a nested tree (e.g. a package's own
+    /// `node_modules` inside a markerless outer `node_modules`) is part of
+    /// its parent tree, never a standalone item.
+    static func isArtifactShaped(name: String) -> Bool {
+        name == "node_modules" || name == ".build" || name == "target"
+            || name == ".next" || name.hasSuffix(".xcresult")
+    }
+
     mutating func add(path: String, category: Category) {
+        // Backstop for every discovery path (scanRoot prunes descent, but
+        // worktree/scratch/known-location scans reach `add` directly, and
+        // a scan root may itself sit inside an artifact-shaped directory).
+        let ancestors = path.split(separator: "/").dropLast()
+        if ancestors.contains(where: { Self.isArtifactShaped(name: String($0)) }) { return }
         if MountGuard.isCoreDevicePath(path, home: home) {
             noteExcluded(path, reason: MountGuard.coreDeviceReason)
             return
@@ -287,6 +302,11 @@ struct Discovery {
                     if enabled.contains(cat) { add(path: child, category: cat) }
                     continue
                 }
+                // Artifact-shaped names stop descent even when the marker
+                // check does not promote them (e.g. a markerless
+                // node_modules): never descend, so nested artifact trees
+                // inside cannot surface as standalone candidates.
+                if Self.isArtifactShaped(name: name) { continue }
                 stack.append(child)
             }
         }

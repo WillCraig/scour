@@ -322,6 +322,20 @@ def phase_scan(s: Scour):
     print("== markerless directories are not reported ==")
     check(s.by_suffix(items, "Developer/rust-no-marker/target") is None, "rust target w/o Cargo.toml absent")
     check(s.by_suffix(items, "Developer/node-no-marker/node_modules") is None, "node_modules w/o package.json absent")
+
+    print("== artifact-shaped names prune descent (nested node_modules) ==")
+    check(s.by_suffix(items, "Developer/node-no-marker/node_modules/pkg/node_modules") is None,
+          "nested node_modules inside markerless node_modules absent")
+    node_app_items = [i for i in items if "/Developer/node-app/" in s.rel(i["path"])]
+    check(len(node_app_items) == 1
+          and s.rel(node_app_items[0]["path"]).endswith("Developer/node-app/node_modules"),
+          "proper node_modules yields exactly one candidate (nested tree not separate)",
+          f"got {[i['path'] for i in node_app_items]}")
+    for it in items:
+        parts = s.rel(it["path"]).split("/")
+        check(not any(p in ("node_modules", ".build", "target", ".next") or p.endswith(".xcresult")
+                      for p in parts[:-1]),
+              f"no candidate inside an artifact-shaped directory: {it['path']}")
     for it in items:
         check(s.rel(it["path"]) not in (s.rel(s.root), s.rel(s.home), "/"), f"top-level never an item: {it['path']}")
 
