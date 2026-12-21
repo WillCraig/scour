@@ -32,11 +32,12 @@ enum JSONOut {
     /// through its ancestor is already inside the ancestor's bytes (#14).
     /// Shared by the JSON document and the `--progress` terminal event
     /// so they cannot drift.
-    static func summaryCounts(_ items: [Item]) -> (total: UInt64, reclaimable: UInt64, skipped: UInt64, freed: UInt64) {
+    static func summaryCounts(_ items: [Item]) -> (total: UInt64, reclaimable: UInt64, skipped: UInt64, freed: UInt64, trashed: UInt64) {
         var total: UInt64 = 0
         var reclaimable: UInt64 = 0
         var skipped: UInt64 = 0
         var freed: UInt64 = 0
+        var trashed: UInt64 = 0
         let deletedPaths = Set(items.filter { $0.deleted == true }.map(\.path))
         for item in items {
             if item.containedBy == nil {
@@ -44,20 +45,21 @@ enum JSONOut {
                 if item.safe { reclaimable += item.bytes } else { skipped += item.bytes }
             }
             if item.deleted == true {
-                if let containedBy = item.containedBy {
-                    if !deletedPaths.contains(containedBy) { freed += item.bytes }
-                } else {
-                    freed += item.bytes
+                // Trashed bytes still occupy disk until Trash is emptied:
+                // they are never counted as freed.
+                let credited = (item.containedBy == nil || !deletedPaths.contains(item.containedBy!))
+                if credited {
+                    if item.disposition == "trashed" { trashed += item.bytes } else { freed += item.bytes }
                 }
             }
         }
-        return (total, reclaimable, skipped, freed)
+        return (total, reclaimable, skipped, freed, trashed)
     }
 
     static func scanJSON(
         command: String, mode: String, roots: [String], categories: [Category],
         olderThanDays: Int, includeGlobalCaches: Bool, items: [Item], errors: [ScourErrorEntry],
-        selection: Selection? = nil, excludedPaths: [ExcludedPath] = []
+        selection: Selection? = nil, excludedPaths: [ExcludedPath] = [], permanent: Bool = false
     ) -> String {
         // Summary aggregates count only non-contained items: a contained
         // item's bytes are already included in its ancestor's bytes, so
@@ -87,7 +89,7 @@ enum JSONOut {
         lines.append("  \"mode\": \(escape(mode)),")
         lines.append("  \"generated_at\": \(escape(nowRFC3339())),")
         lines.append("  \"roots\": [\(roots.map(escape).joined(separator: ", "))],")
-        var filtersLine = "  \"filters\": { \"categories\": [\(categories.map { escape($0.rawValue) }.joined(separator: ", "))], \"older_than_days\": \(olderThanDays), \"include_global_caches\": \(includeGlobalCaches)"
+        var filtersLine = "  \"filters\": { \"categories\": [\(categories.map { escape($0.rawValue) }.joined(separator: ", "))], \"older_than_days\": \(olderThanDays), \"include_global_caches\": \(includeGlobalCaches), \"permanent\": \(permanent)"
         if let selection {
             filtersLine += ", \"selection\": { \"paths\": [\(selection.paths.map(escape).joined(separator: ", "))], \"categories\": [\(selection.categories.map { escape($0.rawValue) }.joined(separator: ", "))]}"
         }
@@ -99,6 +101,7 @@ enum JSONOut {
         lines.append("    \"reclaimable_bytes\": \(reclaimable),")
         lines.append("    \"skipped_bytes\": \(skipped),")
         lines.append("    \"freed_bytes\": \(freed),")
+        lines.append("    \"trashed_bytes\": \(s.trashed),")
         let byCatParts = byCat.keys.sorted().map { key -> String in
             let e = byCat[key]!
             return "\(escape(key)): { \"item_count\": \(e.count), \"bytes\": \(e.bytes) }"
@@ -186,6 +189,8 @@ enum JSONOut {
             }
             if let selected = item.selected { s += ", \"selected\": \(selected)" }
             if let deleted = item.deleted { s += ", \"deleted\": \(deleted)" }
+            if let disposition = item.disposition { s += ", \"disposition\": \(escape(disposition))" }
+            if let trashPath = item.trashPath { s += ", \"trash_path\": \(escape(trashPath))" }
             // iOS backup metadata (fail-soft, never guessed)
             if item.category == .iosBackup {
                 if let dn = item.deviceName { s += ", \"device_name\": \(escape(dn))" } else { s += ", \"device_name\": null" }

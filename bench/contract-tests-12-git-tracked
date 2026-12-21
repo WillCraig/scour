@@ -468,7 +468,7 @@ def phase_scan_and_apply(binary):
     sel = os.path.join(fx.dir, "selection-tracked.json")
     with open(sel, "w") as fh:
         json.dump({"schema_version": 1, "paths": [fx.p("Developer/tracked-node/node_modules")]}, fh)
-    r, data = run(binary, fx, "clean", "--json", "--apply", "--category", "node-modules",
+    r, data = run(binary, fx, "clean", "--json", "--apply", "--permanent", "--category", "node-modules",
                   "--selection-file", sel)
     check(r.returncode == 1, "tracked selection apply exits 1", f"rc={r.returncode} err={r.stderr!r}")
     check(os.path.isdir(fx.p("Developer/tracked-node/node_modules")),
@@ -517,7 +517,7 @@ def phase_scan_and_apply(binary):
     sel2 = os.path.join(fx2.dir, "selection-flip.json")
     with open(sel2, "w") as fh:
         json.dump({"schema_version": 1, "paths": [flip_repo + "/node_modules"]}, fh)
-    r, d1 = run(binary, fx2, "clean", "--json", "--apply", "--category", "node-modules",
+    r, d1 = run(binary, fx2, "clean", "--json", "--apply", "--permanent", "--category", "node-modules",
                 "--selection-file", sel2, extra_env={"SCOUR_GIT": flip_wrapper})
     check(r.returncode == 1, "became-tracked selection apply exits 1",
           f"rc={r.returncode} err={r.stderr!r} errors={d1.get('errors') if d1 else None}")

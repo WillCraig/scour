@@ -106,6 +106,14 @@ final class ProgressReporter: @unchecked Sendable {
         lock.unlock()
     }
 
+    func itemTrashed(_ item: Item, bytesTrashed: UInt64, trashPath: String?) {
+        guard enabled else { return }
+        lock.lock()
+        deleteProcessed += 1
+        emitLocked(event: "item_trashed", phase: "delete", currentPath: ScourPaths.parent(of: item.path), percent: deletePercentLocked(), extra: itemFieldsLocked(item, verdict: "trashed", bytesFreed: 0, bytesTrashed: bytesTrashed, trashPath: trashPath, reason: nil), force: true)
+        lock.unlock()
+    }
+
     func itemDeleteFailed(_ item: Item, reason: String) {
         guard enabled else { return }
         lock.lock()
@@ -136,8 +144,10 @@ final class ProgressReporter: @unchecked Sendable {
         guard enabled else { return }
         let s = JSONOut.summaryCounts(items)
         lock.lock()
-        var extra = ", \"item_count\": \(items.count), \"total_bytes\": \(s.total), \"reclaimable_bytes\": \(s.reclaimable), \"skipped_bytes\": \(s.skipped), \"freed_bytes\": \(s.freed)"
-        if mode == "apply" { extra += ", \"deleted_count\": \(deletedCount)" }
+        var extra = ", \"item_count\": \(items.count), \"total_bytes\": \(s.total), \"reclaimable_bytes\": \(s.reclaimable), \"skipped_bytes\": \(s.skipped), \"freed_bytes\": \(s.freed), \"trashed_bytes\": \(s.trashed)"
+        if mode == "apply" {
+            extra += ", \"deleted_count\": \(deletedCount), \"trashed_count\": \(items.filter { $0.disposition == "trashed" }.count)"
+        }
         let event = mode == "apply" ? "clean_completed" : "done"
         // Terminal snapshot: bytes_found must equal summary.total_bytes.
         let savedBytes = bytesFound
@@ -159,9 +169,11 @@ final class ProgressReporter: @unchecked Sendable {
         return min(100, Double(deleteProcessed) / Double(total) * 100)
     }
 
-    private func itemFieldsLocked(_ item: Item, verdict: String, bytesFreed: UInt64?, reason: String?) -> String {
+    private func itemFieldsLocked(_ item: Item, verdict: String, bytesFreed: UInt64?, bytesTrashed: UInt64? = nil, trashPath: String? = nil, reason: String?) -> String {
         var extra = ", \"path\": \(JSONOut.escape(item.path)), \"category\": \(JSONOut.escape(item.category.rawValue)), \"bytes\": \(item.bytes), \"verdict\": \(JSONOut.escape(verdict))"
         if let bytesFreed { extra += ", \"bytes_freed\": \(bytesFreed)" }
+        if let bytesTrashed { extra += ", \"bytes_trashed\": \(bytesTrashed)" }
+        if let trashPath { extra += ", \"trash_path\": \(JSONOut.escape(trashPath))" }
         if let reason { extra += ", \"reason\": \(JSONOut.escape(reason))" }
         return extra
     }

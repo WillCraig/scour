@@ -94,10 +94,12 @@ class Scour:
         self.root = os.path.join(self.home, "Developer")
         self.config = os.path.join(fixture, "config.toml")
 
-    def run(self, *args, expect_json=True, auto_root=True):
+    def run(self, *args, expect_json=True, auto_root=True, extra_env=None):
         # Keep tmutil out of fixture runs: no real snapshots/commands.
         env = {**os.environ, "HOME": self.home,
                "SCOUR_FAKE_TMUTIL_OUTPUT": "", "SCOUR_TMUTIL": "/usr/bin/true"}
+        if extra_env:
+            env.update(extra_env)
         # v1.1 oracle seams (#4): fake simctl/ps from the fixture, so tests
         # never touch real simulators or the real process table.
         for key, name in [("SCOUR_SIMCTL", "fake-simctl"),
@@ -163,6 +165,7 @@ def schema_checks(s: Scour, data, command="scan"):
         check(summ.get("total_bytes") == total, "summary.total_bytes == sum(bytes of non-contained items)")
         check(summ.get("reclaimable_bytes") == rec, "summary.reclaimable_bytes")
         check(summ.get("skipped_bytes") == skip, "summary.skipped_bytes")
+        check(isinstance(summ.get("trashed_bytes"), int) and summ["trashed_bytes"] >= 0, "summary.trashed_bytes present (additive)")
         check(rec + skip == total, "reclaimable + skipped == total")
         cats = {}
         scopes = {}
@@ -502,17 +505,24 @@ def phase_scan(s: Scour):
 
 
 def counted_deleted_sum(items):
-    # freed_bytes rule (#14): each deleted byte once — non-contained
-    # deletions plus contained items deleted on their own (ancestor not
-    # deleted); contained-through-ancestor adds 0.
+    # freed_bytes rule (#14): each permanently-deleted byte once. Trashed
+    # items (disposition == "trashed") never count as freed.
     deleted_paths = {i["path"] for i in items if i.get("deleted")}
     return sum(i["bytes"] for i in items if i.get("deleted")
+               and i.get("disposition") != "trashed"
+               and ("contained_by" not in i or i["contained_by"] not in deleted_paths))
+
+
+def counted_trashed_sum(items):
+    deleted_paths = {i["path"] for i in items if i.get("deleted")}
+    return sum(i["bytes"] for i in items if i.get("deleted")
+               and i.get("disposition") == "trashed"
                and ("contained_by" not in i or i["contained_by"] not in deleted_paths))
 
 
 def phase_apply(s: Scour):
     print("== APPLY (confined) deletes only safe root items; global decoys survive (#11 item 1) ==")
-    r, data = s.run("clean", "--json", "--apply")
+    r, data = s.run("clean", "--json", "--apply", "--permanent")
     check(r.returncode == 0, "confined clean --apply exits 0", f"rc={r.returncode} err={r.stderr!r} errors={data.get('errors') if data else None}")
     if not data:
         return
@@ -587,7 +597,7 @@ def phase_apply(s: Scour):
           f"freed={freed} sum={deleted_sum}")
 
     print("== APPLY (global opt-in) deletes global safe items; pnpm store survives prune-only (#11 items 1+3) ==")
-    r, data = s.run("clean", "--json", "--apply", "--include-global-caches")
+    r, data = s.run("clean", "--json", "--apply", "--permanent", "--include-global-caches")
     check(r.returncode == 0, "opt-in clean --apply exits 0", f"rc={r.returncode} err={r.stderr!r} errors={data.get('errors') if data else None}")
     if not data:
         return
@@ -629,7 +639,7 @@ def phase_apply(s: Scour):
 
 
 KNOWN_EVENTS = {"progress", "error", "done", "clean_completed",
-                "item_delete_started", "item_deleted", "item_delete_failed",
+                "item_delete_started", "item_deleted", "item_trashed", "item_delete_failed",
                 "item_skipped_unsafe"}
 KNOWN_PHASES = {"discover", "size", "git-check", "delete", "done"}
 
@@ -692,6 +702,7 @@ def check_terminal(s, events, data, event_name, label):
           f"{label}: terminal reclaimable_bytes == summary")
     check(term.get("skipped_bytes") == summ.get("skipped_bytes"), f"{label}: terminal skipped_bytes == summary")
     check(term.get("freed_bytes") == summ.get("freed_bytes"), f"{label}: terminal freed_bytes == summary")
+    check(term.get("trashed_bytes") == summ.get("trashed_bytes"), f"{label}: terminal trashed_bytes == summary")
     check(term.get("bytes_found") == summ.get("total_bytes"), f"{label}: terminal bytes_found == total_bytes")
     return term
 
@@ -838,7 +849,7 @@ def phase_selection(s: Scour):
             check(False, f"selection dry-run deleted nothing: {p}", "missing after dry-run!")
 
     print("== S2 selection apply: exactly the selected safe set ==")
-    r, data = s.run("clean", "--json", "--progress", "--apply", "--selection-file", sel_path)
+    r, data = s.run("clean", "--json", "--progress", "--apply", "--permanent", "--selection-file", sel_path)
     check(r.returncode == 1, "selection apply with refusals exits 1", f"rc={r.returncode}")
     events = parse_ndjson(s, r, "selection apply progress")
     check_event_envelope(s, events, "clean", "apply", "selection apply")
@@ -901,7 +912,7 @@ def phase_selection(s: Scour):
         json.dump({"schema_version": 1, "paths": [scratch]}, fh)
     with open(os.path.join(scratch, "src.txt"), "a") as fh:
         fh.write("dirtied after selection was authored\n")
-    r, data = s.run("clean", "--json", "--progress", "--apply", "--selection-file", sel2)
+    r, data = s.run("clean", "--json", "--progress", "--apply", "--permanent", "--selection-file", sel2)
     check(r.returncode == 1, "dirtied-before-apply exits 1", f"rc={r.returncode}")
     check(os.path.lexists(scratch) and os.path.lexists(os.path.join(scratch, ".build")),
           "dirtied scratch clone survives apply (re-check/refusal)")
@@ -913,7 +924,7 @@ def phase_selection(s: Scour):
     sel3 = os.path.join(s.fixture, "selection-cat.json")
     with open(sel3, "w") as fh:
         json.dump({"schema_version": 1, "categories": ["swift-build"]}, fh)
-    r, data = s.run("clean", "--json", "--progress", "--apply", "--selection-file", sel3)
+    r, data = s.run("clean", "--json", "--progress", "--apply", "--permanent", "--selection-file", sel3)
     check(r.returncode == 0, "category-only apply exits 0 (unsafe simply not selected)",
           f"rc={r.returncode} err={r.stderr[:160]!r}")
     events = parse_ndjson(s, r, "category apply progress")
@@ -943,16 +954,16 @@ def phase_selection(s: Scour):
     sel4 = os.path.join(s.fixture, "selection-global.json")
     with open(sel4, "w") as fh:
         json.dump({"schema_version": 1, "paths": [s.p("Library/Caches/Homebrew")]}, fh)
-    r, data = s.run("clean", "--json", "--apply", "--selection-file", sel4)
+    r, data = s.run("clean", "--json", "--apply", "--permanent", "--selection-file", sel4)
     check(r.returncode == 1, "confined selection of global path exits 1 (refused)", f"rc={r.returncode}")
     check(os.path.lexists(s.p("Library/Caches/Homebrew")), "global cache survives confined selection apply")
-    r, data = s.run("clean", "--json", "--apply", "--include-global-caches", "--selection-file", sel4)
+    r, data = s.run("clean", "--json", "--apply", "--permanent", "--include-global-caches", "--selection-file", sel4)
     check(r.returncode == 0, "opt-in selection apply exits 0", f"rc={r.returncode}")
     check(not os.path.lexists(s.p("Library/Caches/Homebrew")), "opt-in: selected global cache deleted")
     sel5 = os.path.join(s.fixture, "selection-pnpm.json")
     with open(sel5, "w") as fh:
         json.dump({"schema_version": 1, "categories": ["pnpm-store"]}, fh)
-    r, data = s.run("clean", "--json", "--apply", "--include-global-caches", "--selection-file", sel5)
+    r, data = s.run("clean", "--json", "--apply", "--permanent", "--include-global-caches", "--selection-file", sel5)
     check(r.returncode == 0, "pnpm category selection exits 0", f"rc={r.returncode}")
     if data:
         pnpm = s.by_suffix(data["items"], "Library/pnpm/store")
@@ -975,12 +986,12 @@ def phase_selection(s: Scour):
         bad = os.path.join(s.fixture, f"bad-sel-{name}.json")
         with open(bad, "w") as fh:
             fh.write(text)
-        r, _ = s.run("clean", "--json", "--apply", "--selection-file", bad)
+        r, _ = s.run("clean", "--json", "--apply", "--permanent", "--selection-file", bad)
         check(r.returncode == 2, f"malformed selection ({name}) exits 2", f"rc={r.returncode}")
         check("selection" in r.stderr, f"malformed selection ({name}): stderr names selection",
               r.stderr[:120])
         check(os.path.lexists(canary), f"malformed selection ({name}) deleted nothing")
-    r, _ = s.run("clean", "--json", "--apply", "--selection-file",
+    r, _ = s.run("clean", "--json", "--apply", "--permanent", "--selection-file",
                  os.path.join(s.fixture, "does-not-exist.json"))
     check(r.returncode == 2, "missing selection file exits 2", f"rc={r.returncode}")
     check(os.path.lexists(canary), "missing selection file deleted nothing")
@@ -994,7 +1005,7 @@ def phase_selection(s: Scour):
             it = s.by_suffix(data["items"], suffix)
             check(it is not None and it.get("selected") is True, f"--path selects {suffix}", str(it))
     check(os.path.lexists(canary), "--path dry-run deleted nothing")
-    r, data = s.run("clean", "--json", "--apply", "--path", canary)
+    r, data = s.run("clean", "--json", "--apply", "--permanent", "--path", canary)
     check(r.returncode == 0 and not os.path.lexists(canary),
           "--path apply deletes exactly the named item", f"rc={r.returncode}")
     check(os.path.lexists(s.p("Developer/results/Task.xcresult")),
@@ -1002,7 +1013,7 @@ def phase_selection(s: Scour):
     sel_empty = os.path.join(s.fixture, "selection-empty.json")
     with open(sel_empty, "w") as fh:
         json.dump({"schema_version": 1, "paths": []}, fh)
-    r, data = s.run("clean", "--json", "--apply", "--selection-file", sel_empty)
+    r, data = s.run("clean", "--json", "--apply", "--permanent", "--selection-file", sel_empty)
     check(r.returncode == 0 and data is not None and data["summary"]["freed_bytes"] == 0,
           "empty selection apply is a no-op success", f"rc={r.returncode}")
     check(os.path.lexists(s.p("Developer/results/Task.xcresult")),
@@ -1038,7 +1049,7 @@ def phase_nested(s: Scour):
         check(any(s.rel(e["path"]).endswith(recent_build) for e in data.get("errors", [])),
               "nested-unsafe dry-run: refusal in errors[]")
     check(os.path.lexists(s.p(recent_build)), "nested-unsafe dry-run deleted nothing")
-    r, data = s.run("clean", "--json", "--progress", "--apply", "--selection-file", sel)
+    r, data = s.run("clean", "--json", "--progress", "--apply", "--permanent", "--selection-file", sel)
     check(r.returncode == 1, "nested-unsafe apply exits 1 (refused)", f"rc={r.returncode}")
     events = parse_ndjson(s, r, "nested-unsafe apply")
     check(has_event_path(s, events, "item_skipped_unsafe", recent_build),
@@ -1056,7 +1067,7 @@ def phase_nested(s: Scour):
                     "Developer/t3-runs/scratch-family-blocked/InnerZero.xcresult"]
     for i, target in enumerate(family_paths):
         sel_f = write_selection(s, f"sel-family-{i}.json", {"paths": [s.p(target)]})
-        r, data = s.run("clean", "--json", "--apply", "--selection-file", sel_f)
+        r, data = s.run("clean", "--json", "--apply", "--permanent", "--selection-file", sel_f)
         check(r.returncode == 1, f"family apply refused for {target}", f"rc={r.returncode}")
         for member in family_paths:
             check(os.path.lexists(s.p(member)), f"family member survives selection of {target}: {member}")
@@ -1075,7 +1086,7 @@ def phase_nested(s: Scour):
         child_bytes = child_item["bytes"] if child_item else None
         check(child_bytes is not None and child_bytes >= 262144,
               "nested-child fixture bytes are real (>= 256 KiB)", str(child_bytes))
-    r, data = s.run("clean", "--json", "--progress", "--apply", "--selection-file", sel_child)
+    r, data = s.run("clean", "--json", "--progress", "--apply", "--permanent", "--selection-file", sel_child)
     check(r.returncode == 0, "nested-child apply exits 0", f"rc={r.returncode} err={r.stderr[:160]!r}")
     events = parse_ndjson(s, r, "nested-child apply")
     check(not os.path.lexists(s.p(child_suffix)), "nested-child apply: child deleted")
@@ -1105,7 +1116,7 @@ def phase_nested(s: Scour):
     if preview:
         wt_item = s.by_suffix(preview["items"], wt_suffix)
         wt_bytes = wt_item["bytes"] if wt_item else None
-    r, data = s.run("clean", "--json", "--progress", "--apply", "--selection-file", sel_wt)
+    r, data = s.run("clean", "--json", "--progress", "--apply", "--permanent", "--selection-file", sel_wt)
     check(r.returncode == 0, "nested-ancestor apply exits 0", f"rc={r.returncode} err={r.stderr[:160]!r}")
     events = parse_ndjson(s, r, "nested-ancestor apply")
     check(not os.path.lexists(s.p(wt_suffix)) and not os.path.lexists(s.p(wt_child)),
@@ -1126,7 +1137,7 @@ def phase_nested(s: Scour):
 
     print("== #14 nested selection: category expansion never carves out an unsafe family ==")
     sel_cat = write_selection(s, "sel-nested-cat.json", {"categories": ["swift-build"]})
-    r, data = s.run("clean", "--json", "--progress", "--apply", "--selection-file", sel_cat)
+    r, data = s.run("clean", "--json", "--progress", "--apply", "--permanent", "--selection-file", sel_cat)
     check(r.returncode == 0, "nested category apply exits 0", f"rc={r.returncode} err={r.stderr[:160]!r}")
     events = parse_ndjson(s, r, "nested category apply")
     check(not os.path.lexists(s.p("Developer/clean-swift/.build")),
@@ -1576,7 +1587,7 @@ def phase_v11_apply(s: Scour):
     sel = os.path.join(s.fixture, "selection-v11-sim.json")
     with open(sel, "w") as fh:
         json.dump({"schema_version": 1, "paths": [s.p(U_OLD)]}, fh)
-    r, data = s.run("clean", "--json", "--progress", "--apply", "--include-global-caches",
+    r, data = s.run("clean", "--json", "--progress", "--apply", "--permanent", "--include-global-caches",
                     "--category", "simulator", "--selection-file", sel)
     check(r.returncode == 1, "booted-flip selection apply exits 1", f"rc={r.returncode}")
     check(os.path.lexists(s.p(U_OLD)), "booted-flip device SURVIVES apply (re-check refused)")
@@ -1595,7 +1606,7 @@ def phase_v11_apply(s: Scour):
     sel2 = os.path.join(s.fixture, "selection-v11-cache.json")
     with open(sel2, "w") as fh:
         json.dump({"schema_version": 1, "paths": [s.p("Library/Caches/OldApp")]}, fh)
-    r, data = s.run("clean", "--json", "--apply", "--include-global-caches",
+    r, data = s.run("clean", "--json", "--apply", "--permanent", "--include-global-caches",
                     "--category", "library-caches", "--selection-file", sel2)
     check(r.returncode == 1, "running-flip selection apply exits 1", f"rc={r.returncode}")
     check(os.path.lexists(s.p("Library/Caches/OldApp")), "running-flip cache SURVIVES apply")
@@ -1603,7 +1614,7 @@ def phase_v11_apply(s: Scour):
         fh.write("Safari\n")
 
     print("== v1.1 APPLY: only safe items deleted; devices via simctl (#4) ==")
-    r, data = s.run("clean", "--json", "--apply", "--include-global-caches", "--category", V11_CATEGORIES)
+    r, data = s.run("clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", V11_CATEGORIES)
     check(r.returncode == 0, "v11 apply exits 0", f"rc={r.returncode} err={r.stderr!r} errors={data.get('errors') if data else None}")
     if not data:
         return
@@ -1645,6 +1656,111 @@ def phase_v11_apply(s: Scour):
           "v11 freed_bytes == sum(counted deleted bytes)", f"freed={freed}")
 
 
+def phase_trash(s: Scour):
+    print("== TRASH (recoverable deletion): --apply trashes by default, --permanent hard-deletes ==")
+    trash_dir = os.path.join(s.fixture, "fixture-trash")
+    env = {"SCOUR_TRASH_DIR": trash_dir}
+    build_suffix = "Developer/clean-swift/.build"
+    wt_suffix = "Developer/worktrees/wt-clean"
+    nm_suffix = "Developer/node-app/node_modules"
+    dirty_suffix = "Developer/dirty-swift/.build"
+
+    # --help documents the new behaviour; --permanent is clean-only.
+    r, _ = s.run("--help", expect_json=False)
+    check("--permanent" in r.stdout and "Trash" in r.stdout,
+          "help documents --permanent/Trash", r.stdout[:200])
+    r, _ = s.run("scan", "--permanent", expect_json=False)
+    check(r.returncode == 2, "scan --permanent exits 2 (clean only)", f"rc={r.returncode}")
+
+    # Dry run still touches nothing: no origin removal, nothing trashed.
+    r, data = s.run("clean", "--json", extra_env=env)
+    check(r.returncode == 0 and data is not None and data.get("mode") == "dry-run",
+          "trash phase: clean without --apply is dry-run")
+    if data:
+        check(data["summary"]["trashed_bytes"] == 0 and data["summary"]["freed_bytes"] == 0,
+              "dry-run trashed_bytes and freed_bytes are 0")
+        check(all("disposition" not in i for i in data["items"]), "dry-run items have no disposition")
+        check(data.get("filters", {}).get("permanent") is False, "filters.permanent false by default")
+    check(os.path.lexists(s.p(build_suffix)), "dry-run left .build at origin")
+    check(not os.path.exists(trash_dir) or os.listdir(trash_dir) == [],
+          "dry-run put nothing in fixture Trash")
+
+    # Default apply: .build is trashed (recoverable, not freed); the
+    # worktree still goes through git worktree remove (never trashed).
+    r, data = s.run("clean", "--json", "--progress", "--apply",
+                    "--path", s.p(build_suffix), "--path", s.p(wt_suffix), extra_env=env)
+    check(r.returncode == 0, "trash apply exits 0", f"rc={r.returncode} err={r.stderr[:300]!r}")
+    if not data:
+        return
+    events = parse_ndjson(s, r, "trash apply")
+    check_event_envelope(s, events, "clean", "apply", "trash apply")
+    term = check_terminal(s, events, data, "clean_completed", "trash apply")
+    build = s.by_suffix(data["items"], build_suffix)
+    check(build is not None and build.get("deleted") is True and build.get("disposition") == "trashed",
+          ".build disposition == trashed", str(build))
+    check(not os.path.lexists(s.p(build_suffix)), ".build gone from origin after trash apply")
+    trash_path = (build or {}).get("trash_path") or ""
+    check(trash_path.startswith(trash_dir) and os.path.lexists(trash_path),
+          ".build present at reported trash_path inside fixture Trash", trash_path)
+    check(any(True for _ in os.walk(trash_path)) if trash_path else False,
+          "trashed .build contents recoverable in fixture Trash")
+    check(data["summary"]["trashed_bytes"] == counted_trashed_sum(data["items"]) == (build or {}).get("bytes"),
+          "trashed_bytes == counted trashed bytes (.build only)",
+          f"trashed={data['summary'].get('trashed_bytes')} build={(build or {}).get('bytes')}")
+    check(data["summary"]["freed_bytes"] == counted_deleted_sum(data["items"]),
+          "freed_bytes excludes trashed bytes", f"freed={data['summary'].get('freed_bytes')}")
+    wt = s.by_suffix(data["items"], wt_suffix)
+    check(wt is not None and wt.get("deleted") is True and wt.get("disposition") == "worktree-removed",
+          "worktree disposition == worktree-removed (not trashed)", str(wt))
+    check(not os.path.lexists(s.p(wt_suffix)), "worktree gone after trash apply")
+    check(not any("wt-clean" in n for n in os.listdir(trash_dir)),
+          "worktree was not moved to fixture Trash")
+    rgit = subprocess.run(["git", "-C", s.p("Developer/main-repo"), "worktree", "list", "--porcelain"],
+                          capture_output=True, text=True)
+    check("wt-clean" not in rgit.stdout, "wt-clean pruned from parent worktree list (git path unchanged)")
+    trashed_evs = [e for e in events if e.get("event") == "item_trashed"]
+    check(has_event_path(s, events, "item_trashed", build_suffix), "item_trashed event for .build")
+    check(all(e.get("verdict") == "trashed" and e.get("bytes_freed") == 0 for e in trashed_evs),
+          "item_trashed events claim 0 bytes_freed", str(trashed_evs))
+    check(sum(e.get("bytes_trashed", 0) for e in trashed_evs) == data["summary"]["trashed_bytes"],
+          "sum(item_trashed.bytes_trashed) == summary.trashed_bytes")
+    check(sum(e.get("bytes_freed", 0) for e in events if e.get("event") == "item_deleted") == data["summary"]["freed_bytes"],
+          "sum(item_deleted.bytes_freed) == summary.freed_bytes (trash run)")
+    if term:
+        check(term.get("trashed_count", 0) >= 1, "terminal trashed_count >= 1", str(term.get("trashed_count")))
+
+    # Refusal parity: an unsafe item is refused by trashing exactly where
+    # permanent deletion refused it.
+    trash_before = sorted(os.listdir(trash_dir))
+    r, data = s.run("clean", "--json", "--apply", "--path", s.p(dirty_suffix), extra_env=env)
+    check(r.returncode == 1, "trash apply of dirty item exits 1 (refused)", f"rc={r.returncode}")
+    dirty = s.by_suffix(data["items"], dirty_suffix) if data else None
+    check(dirty is not None and dirty.get("deleted") is False and "disposition" not in dirty,
+          "dirty item not trashed", str(dirty))
+    check(os.path.lexists(s.p(dirty_suffix)), "dirty .build still at origin after refused trash")
+    check(sorted(os.listdir(trash_dir)) == trash_before, "refused trash added nothing to fixture Trash")
+
+    # --permanent restores hard deletion and honest freed accounting.
+    r, data = s.run("clean", "--json", "--progress", "--apply", "--permanent",
+                    "--path", s.p(nm_suffix), extra_env=env)
+    check(r.returncode == 0, "permanent apply exits 0", f"rc={r.returncode}")
+    if data:
+        nm = s.by_suffix(data["items"], nm_suffix)
+        check(nm is not None and nm.get("deleted") is True and nm.get("disposition") == "deleted",
+              "node_modules disposition == deleted under --permanent", str(nm))
+        check(data.get("filters", {}).get("permanent") is True, "filters.permanent true under --permanent")
+        check(data["summary"]["freed_bytes"] == counted_deleted_sum(data["items"]) == (nm or {}).get("bytes"),
+              "permanent freed_bytes == node_modules bytes")
+        check(data["summary"]["trashed_bytes"] == 0, "permanent trashed_bytes == 0")
+        evs = parse_ndjson(s, r, "permanent apply")
+        check(has_event_path(s, evs, "item_deleted", nm_suffix), "item_deleted event under --permanent")
+        check(not has_event_path(s, evs, "item_trashed", nm_suffix), "no item_trashed under --permanent")
+    check(not os.path.lexists(s.p(nm_suffix)), "node_modules gone after --permanent")
+    check(not any("node_modules" in n for n in os.listdir(trash_dir)),
+          "--permanent did not move node_modules to fixture Trash")
+
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", default=os.environ.get("SCOUR_BIN"))
@@ -1681,6 +1797,9 @@ def main():
         fx6 = gen_fixture("small")
         fixtures.append(fx6)
         phase_v11_apply(Scour(binary, fx6))
+        fx7 = gen_fixture("small")
+        fixtures.append(fx7)
+        phase_trash(Scour(binary, fx7))
     finally:
         if args.keep_fixtures:
             print(f"fixtures kept: {fixtures}")

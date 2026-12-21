@@ -8,7 +8,7 @@ scour — fast, safe cleanup of macOS developer disk junk
 
 USAGE:
     scour scan [--json] [--progress] [--category <list>] [--older-than <days>] [--root <dir>]... [<root>...] [--include-global-caches] [--config <path>]
-  scour clean [--json] [--apply] [--progress] [--selection-file <path>] [--path <path>]... [--category <list>] [--older-than <days>] [--root <dir>]... [<root>...] [--include-global-caches] [--config <path>]
+  scour clean [--json] [--apply] [--permanent] [--progress] [--selection-file <path>] [--path <path>]... [--category <list>] [--older-than <days>] [--root <dir>]... [<root>...] [--include-global-caches] [--config <path>]
   scour analyze [--json] [--top <n>] [--depth <n>] [--config <path>] [<path>]
   scour doctor [--json] [--config <path>]
   scour optimize <task> [--json] [--apply] [--config <path>]
@@ -16,7 +16,8 @@ USAGE:
 
 COMMANDS:
   scan     Find reclaimable items and report sizes. Never modifies anything.
-  clean    Like scan, then delete safe items only if --apply is given (dry run by default).
+  clean    Like scan, then move safe items to Trash only if --apply is given
+           (dry run by default; --permanent hard-deletes instead).
   analyze  Read-only largest-paths tree over a target path (never modifies anything).
   doctor   Check config, git, Full Disk Access, disk space, and known locations.
   optimize Named, one-at-a-time maintenance tasks (dry run by default; see `scour optimize`).
@@ -37,7 +38,15 @@ FLAGS:
                           by default (default from config, else 1).
   --top <n>               analyze only: max children per level, largest first (1-100, default 10).
   --depth <n>             analyze only: max tree depth (0-10, default 3).
-  --apply                 clean only: actually delete. Without it, clean is a dry run.
+  --apply                 clean only: actually remove items. Without it, clean is a dry run.
+  --permanent             clean only: hard-delete instead of moving items to Trash.
+                          Without it, --apply moves items to Trash (recoverable; bytes
+                          are NOT freed until Trash is emptied, reported as trashed).
+                          git-worktree items always use `git worktree remove` and
+                          simulator items `simctl delete`: Trash cannot represent
+                          their tool-managed registration, so they are never trashed.
+                          Items already in Trash (category trash) are always
+                          permanently removed, since trashing them again frees nothing.
   --progress              scan/clean: NDJSON progress events on stderr (stdout unchanged).
   --selection-file <path> clean only: JSON selection {"schema_version":1,"paths":[...],"categories":[...]}.
   --path <path>           clean only: one explicitly selected path (repeatable).
@@ -45,7 +54,8 @@ FLAGS:
   --version               Print version.
   --help                  Print this help.
 
-SAFETY: dry-run by default; discovery is confined to the named roots unless
+SAFETY: dry-run by default; --apply trashes by default (recoverable, not
+freed) unless --permanent is given; discovery is confined to the named roots unless
 --include-global-caches is given; protected paths, dirty/unpushed git state,
 git-tracked paths, symlinks, and unknown-age items are never deleted. Analyze is read-only and
 confined to its target path: it never follows symlinks or crosses mounts.
@@ -60,6 +70,7 @@ struct Options {
     var command: String = ""
     var json = false
     var apply = false
+    var permanent = false
     var progress = false
     var selectionFile: String? = nil
     var selectionPaths: [String] = []
@@ -102,6 +113,8 @@ func parseArgs(_ args: [String]) -> Options {
             opts.json = true
         case "--apply":
             opts.apply = true
+        case "--permanent":
+            opts.permanent = true
         case "--progress":
             opts.progress = true
         case "--selection-file":
@@ -199,6 +212,9 @@ func parseArgs(_ args: [String]) -> Options {
     }
     if opts.apply && opts.command != "clean" && opts.command != "optimize" {
         failUsage("--apply is only valid for clean/optimize")
+    }
+    if opts.permanent && opts.command != "clean" {
+        failUsage("--permanent is only valid for clean")
     }
     let hasSelection = opts.selectionFile != nil || !opts.selectionPaths.isEmpty
     if opts.command == "doctor", opts.includeGlobalCaches || opts.freshBuildDays != nil {
@@ -678,12 +694,39 @@ func applyContainmentSafety(_ items: inout [Item]) {
 
 struct DeleteOutcome {
     var deleted: Bool
-    /// `"deleted"`, `"failed"`, or `"skipped_unsafe"` (re-check flip).
+    /// `"deleted"`, `"trashed"`, `"failed"`, or `"skipped_unsafe"`.
     var verdict: String
     var reason: String
+    var disposition: String? = nil
+    var trashPath: String? = nil
 }
 
-func deleteItem(_ item: Item, family: [Item] = [], config: ScourConfig, roots: [String], includeGlobal: Bool, freshBuildDays: Int, explicitOlderThan: Int?, git: String?, errors: inout [ScourErrorEntry]) -> DeleteOutcome {
+/// Move an item to Trash, returning its Trash destination when known.
+/// Seam builds move into `SCOUR_TRASH_DIR` (else `$HOME/.Trash`) so
+/// fixture runs never touch the real Trash, which `trashItem` would
+/// (it ignores `$HOME`). Production builds use `trashItem`.
+func trashItem(at path: String) throws -> String? {
+    #if SCOUR_TEST_SEAMS
+    let dir = TestSeams.env("SCOUR_TRASH_DIR").map { ScourPaths.absolutize($0) }
+        ?? (ScourPaths.home() + "/.Trash")
+    try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    let base = ScourPaths.basename(of: path)
+    var dest = dir + "/" + base
+    var n = 2
+    while FileManager.default.fileExists(atPath: dest) {
+        dest = dir + "/" + base + " \(n)"
+        n += 1
+    }
+    try FileManager.default.moveItem(atPath: path, toPath: dest)
+    return dest
+    #else
+    var resulting: NSURL?
+    try FileManager.default.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: &resulting)
+    return resulting?.path
+    #endif
+}
+
+func deleteItem(_ item: Item, family: [Item] = [], config: ScourConfig, roots: [String], includeGlobal: Bool, freshBuildDays: Int, explicitOlderThan: Int?, git: String?, permanent: Bool = false, errors: inout [ScourErrorEntry]) -> DeleteOutcome {
     // Report-only categories (issue #8) are never deleted, even with --apply and even if re-check passed.
     // Hard boundary: no deletion path exists for backups/snapshots.
     if item.category.isReportOnly || item.reportOnly {
@@ -737,7 +780,7 @@ func deleteItem(_ item: Item, family: [Item] = [], config: ScourConfig, roots: [
         if let main = mainWorktreePath(for: item.path, git: git) {
             let result = GitRunner.run(executable: git, args: ["-C", main, "worktree", "remove", item.path])
             if result.exitCode == 0, !ScourPaths.exists(item.path) {
-                return DeleteOutcome(deleted: true, verdict: "deleted", reason: "")
+                return DeleteOutcome(deleted: true, verdict: "deleted", reason: "", disposition: "worktree-removed")
             }
             errors.append(ScourErrorEntry(path: item.path, message: "git worktree remove failed"))
             return DeleteOutcome(deleted: false, verdict: "failed", reason: "git worktree remove failed")
@@ -749,15 +792,25 @@ func deleteItem(_ item: Item, family: [Item] = [], config: ScourConfig, roots: [
         let udid = ScourPaths.basename(of: item.path)
         let result = SimctlRunner.run(["delete", udid], timeoutSeconds: 120)
         if result.exitCode == 0, !result.timedOut, !ScourPaths.exists(item.path) {
-            return DeleteOutcome(deleted: true, verdict: "deleted", reason: "")
+            return DeleteOutcome(deleted: true, verdict: "deleted", reason: "", disposition: "simulator-deleted")
         }
         errors.append(ScourErrorEntry(path: item.path, message: "simctl delete \(udid) failed"))
         return DeleteOutcome(deleted: false, verdict: "failed", reason: "simctl delete \(udid) failed")
     }
+    // Items already in Trash cannot be trashed again; removing them is
+    // the permanent step that actually frees their bytes.
+    let hardDelete = permanent || item.category == .trash
     do {
-        try FileManager.default.removeItem(atPath: item.path)
-        if !ScourPaths.exists(item.path) {
-            return DeleteOutcome(deleted: true, verdict: "deleted", reason: "")
+        if hardDelete {
+            try FileManager.default.removeItem(atPath: item.path)
+            if !ScourPaths.exists(item.path) {
+                return DeleteOutcome(deleted: true, verdict: "deleted", reason: "", disposition: "deleted")
+            }
+        } else {
+            let dest = try trashItem(at: item.path)
+            if !ScourPaths.exists(item.path) {
+                return DeleteOutcome(deleted: true, verdict: "trashed", reason: "", disposition: "trashed", trashPath: dest)
+            }
         }
         errors.append(ScourErrorEntry(path: item.path, message: "delete failed: item still exists after removal attempt"))
         return DeleteOutcome(deleted: false, verdict: "failed", reason: "item still exists after removal attempt")
@@ -787,7 +840,9 @@ func humanScan(command: String, mode: String, items: [Item], errors: [ScourError
         for item in scoped {
             let mark = item.safe ? "safe  " : "unsafe"
             var suffix = ""
-            if let deleted = item.deleted { suffix = deleted ? " deleted" : " not-deleted" }
+            if let deleted = item.deleted {
+                suffix = !deleted ? " not-deleted" : (item.disposition == "trashed" ? " trashed (recoverable; not freed until Trash is emptied)" : " deleted")
+            }
             if let containedBy = item.containedBy {
                 suffix += " (contained in \(containedBy); not counted separately)"
             }
@@ -819,8 +874,10 @@ func humanScan(command: String, mode: String, items: [Item], errors: [ScourError
     let counted = items.filter { $0.containedBy == nil }
     let total = counted.reduce(UInt64(0)) { $0 + $1.bytes }
     let reclaimable = counted.filter(\.safe).reduce(UInt64(0)) { $0 + $1.bytes }
-    let freed = JSONOut.summaryCounts(items).freed
-    print("\(items.count) items (\(counted.count) counted, \(items.count - counted.count) contained), \(total) bytes total, \(reclaimable) reclaimable, \(freed) freed")
+    let counts = JSONOut.summaryCounts(items)
+    var totalsLine = "\(items.count) items (\(counted.count) counted, \(items.count - counted.count) contained), \(total) bytes total, \(reclaimable) reclaimable, \(counts.freed) freed"
+    if counts.trashed > 0 { totalsLine += ", \(counts.trashed) trashed (recoverable; not freed until Trash is emptied)" }
+    print(totalsLine)
     for item in items where item.pruneOnly {
         print("pnpm store: \(item.bytes) bytes at \(item.path) — prune-only via `pnpm store prune`; reclaimable is prune-bounded/unknown and is not counted as reclaimable")
     }
@@ -1111,6 +1168,8 @@ if opts.command == "clean", opts.apply {
     // ancestor was deleted is already gone with it (its bytes were freed
     // as part of the ancestor and are excluded from freed_bytes).
     var deletedByPath: [String: Bool] = [:]
+    var dispositionByPath: [String: String] = [:]
+    var trashPathByPath: [String: String] = [:]
     // Containment families for the deletion-time recheck (#14): deleting
     // any member re-evaluates every other member of its family.
     let itemsByPath = Dictionary(items.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
@@ -1125,9 +1184,18 @@ if opts.command == "clean", opts.apply {
         let isContained = item.containedBy != nil
         if isContained, deletedByPath[item.containedBy!] == true {
             items[idx].deleted = true
+            let disp = dispositionByPath[item.containedBy!]
+            items[idx].disposition = disp
+            items[idx].trashPath = trashPathByPath[item.containedBy!]
             reporter.itemDeleteStarted(item)
-            reporter.itemDeleted(item, bytesFreed: 0)
+            if disp == "trashed" {
+                reporter.itemTrashed(item, bytesTrashed: 0, trashPath: items[idx].trashPath)
+            } else {
+                reporter.itemDeleted(item, bytesFreed: 0)
+            }
             deletedByPath[item.path] = true
+            if let disp { dispositionByPath[item.path] = disp }
+            if let tp = items[idx].trashPath { trashPathByPath[item.path] = tp }
             continue
         }
         if selection != nil {
@@ -1150,10 +1218,16 @@ if opts.command == "clean", opts.apply {
         }
         reporter.itemDeleteStarted(item)
         let family = familyByRoot[containmentRoot(of: item, byPath: itemsByPath)] ?? [item]
-        let outcome = deleteItem(item, family: family, config: config, roots: roots, includeGlobal: effectiveIncludeGlobal, freshBuildDays: effectiveFreshBuildDays, explicitOlderThan: opts.olderThan, git: git, errors: &errors)
+        let outcome = deleteItem(item, family: family, config: config, roots: roots, includeGlobal: effectiveIncludeGlobal, freshBuildDays: effectiveFreshBuildDays, explicitOlderThan: opts.olderThan, git: git, permanent: opts.permanent, errors: &errors)
         items[idx].deleted = outcome.deleted
+        items[idx].disposition = outcome.disposition
+        items[idx].trashPath = outcome.trashPath
         deletedByPath[item.path] = outcome.deleted
+        if let disp = outcome.disposition { dispositionByPath[item.path] = disp }
+        if let tp = outcome.trashPath { trashPathByPath[item.path] = tp }
         switch outcome.verdict {
+        case "trashed":
+            reporter.itemTrashed(item, bytesTrashed: item.bytes, trashPath: outcome.trashPath)
         case "deleted":
             // This item was deleted on its own merits (the with-ancestor
             // case returned earlier with 0), so its bytes are freed
@@ -1197,7 +1271,7 @@ if opts.json {
     print(JSONOut.scanJSON(
         command: opts.command, mode: mode, roots: roots, categories: enabled,
         olderThanDays: opts.olderThan ?? 0, includeGlobalCaches: effectiveIncludeGlobal,
-        items: items, errors: errors, selection: selection, excludedPaths: excludedPaths
+        items: items, errors: errors, selection: selection, excludedPaths: excludedPaths, permanent: opts.permanent
     ))
 } else {
     humanScan(command: opts.command, mode: mode, items: items, errors: errors, excluded: excludedPaths)

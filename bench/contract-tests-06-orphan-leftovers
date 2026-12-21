@@ -335,7 +335,7 @@ def main():
         if data:
             orphan_items = [i for i in data["items"] if i["category"] == "orphan-leftover"]
             check(orphan_items == [], "confined scan lists no orphan-leftover items", str(orphan_items[:2]))
-        r, data = s.run("clean", "--json", "--apply", "--category", "orphan-leftover")
+        r, data = s.run("clean", "--json", "--apply", "--permanent", "--category", "orphan-leftover")
         check(r.returncode == 0, "confined apply exits 0", f"rc={r.returncode}")
         if data:
             check(data["summary"]["freed_bytes"] == 0, "confined apply frees 0 bytes")
@@ -357,7 +357,7 @@ def main():
 
         print("== selection path refusal: installed / nested / unknown ==")
         live = s.p("Library/Caches/com.acme.LiveApp")
-        r, data = s.run("clean", "--json", "--apply", "--include-global-caches",
+        r, data = s.run("clean", "--json", "--apply", "--permanent", "--include-global-caches",
                         "--category", "orphan-leftover", "--path", live)
         check(r.returncode == 1, "path-selected installed app data refused exits 1", f"rc={r.returncode}")
         check(os.path.lexists(live), "installed app data survives refused path apply")
@@ -368,7 +368,7 @@ def main():
             check(it is not None and it["selected"] is True and it["safe"] is False and it.get("deleted") is False,
                   "refused path item selected/safe=false/deleted=false", str(it))
         nested = s.p("Library/Application Support/com.acme.DeadApp/data.bin")
-        r, data = s.run("clean", "--json", "--apply", "--include-global-caches",
+        r, data = s.run("clean", "--json", "--apply", "--permanent", "--include-global-caches",
                         "--path", nested)
         check(r.returncode == 1, "nested non-candidate path refused exits 1", f"rc={r.returncode}")
         check(os.path.lexists(nested), "nested path (and its parent) untouched")
@@ -376,7 +376,7 @@ def main():
             check(os.path.lexists(p), "selection refusal deleted no other orphan")
 
         print("== fixture-only --apply deletes only safe orphan leftovers ==")
-        r, data = s.run("clean", "--json", "--apply", "--include-global-caches",
+        r, data = s.run("clean", "--json", "--apply", "--permanent", "--include-global-caches",
                         "--category", "orphan-leftover")
         check(r.returncode == 0, "orphan category apply exits 0", f"rc={r.returncode} stderr={r.stderr[:200]}")
         if data:
@@ -405,7 +405,7 @@ def main():
             it = fx2.by_suffix(data["items"], recheck)
             check(it is not None and it["safe"] is True, "pre-install scan sees RecheckApp as safe orphan", str(it))
         make_app(fx2.app_dir, "RecheckApp", "com.acme.RecheckApp", "RecheckApp")
-        r, data = fx2.run("clean", "--json", "--apply", "--include-global-caches",
+        r, data = fx2.run("clean", "--json", "--apply", "--permanent", "--include-global-caches",
                           "--category", "orphan-leftover",
                           env_overrides={"SCOUR_FAKE_RUNNING_APPS": ""})
         check(r.returncode == 0, "post-install apply exits 0", f"rc={r.returncode}")
@@ -414,7 +414,7 @@ def main():
             check(it is not None and it["safe"] is False, "fresh inventory re-check marks now-installed app unsafe", str(it))
             check(data["summary"]["freed_bytes"] == 0, "now-installed app freed 0 bytes")
         check(os.path.lexists(recheck), "now-installed app data survives apply")
-        r, data = fx2.run("clean", "--json", "--apply", "--include-global-caches",
+        r, data = fx2.run("clean", "--json", "--apply", "--permanent", "--include-global-caches",
                           "--category", "orphan-leftover", "--path", recheck,
                           env_overrides={"SCOUR_FAKE_RUNNING_APPS": ""})
         check(r.returncode == 1, "path-selected now-installed data refused exits 1", f"rc={r.returncode}")
@@ -436,7 +436,7 @@ def main():
             it = fx3.by_suffix(data["items"], orphan3)
             check(it is not None and it["safe"] is False, "incomplete inventory fails closed", str(it))
             check("inventory incomplete" in it.get("reason", "").lower(), "reason names incomplete inventory", it.get("reason", ""))
-        r, data = fx3.run("clean", "--json", "--apply", "--include-global-caches",
+        r, data = fx3.run("clean", "--json", "--apply", "--permanent", "--include-global-caches",
                           "--category", "orphan-leftover")
         check(r.returncode == 0, "incomplete-inventory apply exits 0", f"rc={r.returncode}")
         check(os.path.lexists(orphan3), "orphan survives incomplete-inventory apply")
@@ -452,7 +452,7 @@ def main():
         if data:
             it = fx4.by_suffix(data["items"], orphan4)
             check(it is not None and it["safe"] is False, "missing app directory fails closed", str(it))
-        r, data = fx4.run("clean", "--json", "--apply", "--include-global-caches",
+        r, data = fx4.run("clean", "--json", "--apply", "--permanent", "--include-global-caches",
                           "--category", "orphan-leftover",
                           env_overrides={"SCOUR_TEST_APP_DIRS": os.path.join(fx4.dir, "NoSuchApps")})
         check(os.path.lexists(orphan4), "orphan survives missing-app-dir apply")
@@ -463,7 +463,7 @@ def main():
         orphan5 = fx5.p("Library/Caches/com.acme.DeadApp")
         write(os.path.join(orphan5, "data.bin"), b"orphan-data" * 20, OLD)
         touch_tree(orphan5, OLD)
-        r, data = fx5.run("clean", "--json", "--apply", "--include-global-caches",
+        r, data = fx5.run("clean", "--json", "--apply", "--permanent", "--include-global-caches",
                           "--category", "orphan-leftover",
                           env_overrides={"SCOUR_FAKE_RUNNING_APPS": ""})
         check(r.returncode == 0, "empty-app-dir apply exits 0", f"rc={r.returncode}")
