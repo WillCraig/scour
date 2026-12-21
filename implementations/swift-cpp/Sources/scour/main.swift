@@ -810,7 +810,7 @@ func humanScan(command: String, mode: String, items: [Item], errors: [ScourError
                 let basis = item.matchBasis ?? "unknown"
                 suffix += " (owner=\(owner), bundle_id=\(bid), match_basis=\(basis))"
             }
-            print("\(mark) \(item.category.rawValue)\t\(item.bytes) bytes\t\(item.fileCount) files\t\(ageText)\t\(item.path)\t— \(item.reason)\(extra)\(suffix)")
+            print("\(mark) \(item.category.rawValue)\t\(HumanFormat.bytes(item.bytes))\t\(item.fileCount) files\t\(ageText)\t\(item.path)\t— \(item.reason)\(extra)\(suffix)")
         }
     }
     // Totals count non-contained items only (no ancestor/descendant
@@ -820,9 +820,9 @@ func humanScan(command: String, mode: String, items: [Item], errors: [ScourError
     let total = counted.reduce(UInt64(0)) { $0 + $1.bytes }
     let reclaimable = counted.filter(\.safe).reduce(UInt64(0)) { $0 + $1.bytes }
     let freed = JSONOut.summaryCounts(items).freed
-    print("\(items.count) items (\(counted.count) counted, \(items.count - counted.count) contained), \(total) bytes total, \(reclaimable) reclaimable, \(freed) freed")
+    print("\(items.count) items (\(counted.count) counted, \(items.count - counted.count) contained), \(HumanFormat.bytes(total)) total, \(HumanFormat.bytes(reclaimable)) reclaimable, \(HumanFormat.bytes(freed)) freed")
     for item in items where item.pruneOnly {
-        print("pnpm store: \(item.bytes) bytes at \(item.path) — prune-only via `pnpm store prune`; reclaimable is prune-bounded/unknown and is not counted as reclaimable")
+        print("pnpm store: \(HumanFormat.bytes(item.bytes)) at \(item.path) — prune-only via `pnpm store prune`; reclaimable is prune-bounded/unknown and is not counted as reclaimable")
     }
     // Report-only totals (issue #8): iOS backups per-device and overall, plus snapshot totals.
     let iosItems = counted.filter { $0.category == .iosBackup }
@@ -835,10 +835,10 @@ func humanScan(command: String, mode: String, items: [Item], errors: [ScourError
             byDevice[dev] = e
         }
         let overallBytes = iosItems.reduce(UInt64(0)) { $0 + $1.bytes }
-        print("iOS backups: \(iosItems.count) backups, \(overallBytes) bytes total (report-only; never auto-deleted)")
+        print("iOS backups: \(iosItems.count) backups, \(HumanFormat.bytes(overallBytes)) total (report-only; never auto-deleted)")
         for dev in byDevice.keys.sorted() {
             let e = byDevice[dev]!
-            print("  device \"\(dev)\": \(e.count) backups, \(e.bytes) bytes")
+            print("  device \"\(dev)\": \(e.count) backups, \(HumanFormat.bytes(e.bytes))")
         }
         print("  To remove, delete in Finder or run `rm -rf \"~/Library/Application Support/MobileSync/Backup/<UDID>\"` (not executed by scour)")
     }
@@ -847,8 +847,8 @@ func humanScan(command: String, mode: String, items: [Item], errors: [ScourError
         let totalBytes: UInt64 = tmItems.reduce(0) { $0 + $1.bytes }
         let knownBytes: UInt64 = tmItems.filter(\.snapshotSizeKnown).reduce(0) { $0 + $1.bytes }
         let unknownCount = tmItems.filter { !$0.snapshotSizeKnown }.count
-        print("Time Machine snapshots: \(tmItems.count) snapshots, \(totalBytes) bytes counted (size \(unknownCount) unknown — tmutil does not attribute size per snapshot; report `unknown` rather than estimating)")
-        print("  total footprint where determinable: \(knownBytes) bytes known, \(unknownCount) snapshots size unknown")
+        print("Time Machine snapshots: \(tmItems.count) snapshots, \(HumanFormat.bytes(totalBytes)) counted (size \(unknownCount) unknown — tmutil does not attribute size per snapshot; report `unknown` rather than estimating)")
+        print("  total footprint where determinable: \(HumanFormat.bytes(knownBytes)) known, \(unknownCount) snapshots size unknown")
         print("  To thin (requires privilege, not executed by scour): `sudo tmutil thinlocalsnapshots / 1000000000 4` or `sudo tmutil deletelocalsnapshots <date>`")
     }
     for item in items where item.reportOnly {

@@ -386,14 +386,14 @@ func statusPlain(_ report: StatusReport) -> String {
         lines.append("    (none found)")
     }
     for s in report.topSources.largest {
-        lines.append("    \(s.bytes) bytes  \(s.category)  \(s.path)  \(s.ageDays)d old  \(s.safe ? "safe" : "unsafe")")
+        lines.append("    \(HumanFormat.bytes(s.bytes))  \(s.category)  \(s.path)  \(s.ageDays)d old  \(s.safe ? "safe" : "unsafe")")
     }
     lines.append("  oldest:")
     if report.topSources.oldest.isEmpty {
         lines.append("    (none found)")
     }
     for s in report.topSources.oldest {
-        lines.append("    \(s.bytes) bytes  \(s.category)  \(s.path)  \(s.ageDays)d old  \(s.safe ? "safe" : "unsafe")")
+        lines.append("    \(HumanFormat.bytes(s.bytes))  \(s.category)  \(s.path)  \(s.ageDays)d old  \(s.safe ? "safe" : "unsafe")")
     }
     for e in report.errors {
         lines.append("error: \(e.path): \(e.message)")
