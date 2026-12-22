@@ -1,26 +1,176 @@
 namespace scour
 
-/// Plist reading via `/usr/bin/plutil -convert json` + `std.json` DOM.
-/// Swift used PropertyListSerialization in-process; plutil handles both
-/// XML (fixtures, MobileSync backups) and binary (real .app Info.plist)
-/// uniformly. Returns None on any failure (callers fail soft/closed
-/// exactly where Swift's `try?` returned nil).
+/// Plist reading: convert with `/usr/bin/plutil -convert xml1 -o -`,
+/// then scan the XML dict. (JSON conversion refuses plists containing
+/// `<date>` values, which iOS backup Info.plists have.) Handles XML and
+/// binary source plists uniformly. Returns None on any failure (callers
+/// fail soft/closed exactly where Swift's `try?` returned nil).
 pub fn plist_dict(path: str) -> Option<Map<str, std.json.Value>> needs { std.sys.Process, std.os.Libc } {
     if ScourPaths.lstat(path).is_none() { return .None }
-    let r = run_command("/usr/bin/plutil", ["-convert", "json", "-o", "-", path.clone()], 10.0)
+    let r = run_command("/usr/bin/plutil", ["-convert", "xml1", "-o", "-", path.clone()], 10.0)
     if r.timed_out || r.exit_code != 0 { return .None }
-    let dom = try { std.json.decode_value_bytes(r.stdout, 128u64)? } catch { std.json.Bad { .. } => return .None }
-    match dom {
-        .Object { keys, values } => {
-            let m: Map<str, std.json.Value> = Map.new()
-            let ks: [str] = keys.view_of()
-            let vs: [std.json.Value] = values.view_of()
-            for i in 0..ks.len() {
-                m.insert(ks[i].clone(), vs[i].clone())
+    plist_parse_xml_dict(r.stdout)
+}
+
+priv fn find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    try { .Some(s.find_from(needle, from)?) } catch { std.NotFound {} => .None }
+}
+
+pub fn xml_unescape(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = s
+    let i: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= bytes.len() { break i }
+        let b = bytes[i]
+        if b == 38u8 {
+            // find ';'
+            let semi: u64 = u64.MAX
+            loop (k: u64 = i + 1) {
+                if k >= bytes.len() { break k }
+                if bytes[k] == 59u8 { semi = k; break k }
+                if k - i > 12u64 { break k }
+                continue(k + 1)
             }
-            .Some(m)
+            if semi != u64.MAX {
+                let ent = s[i + 1..semi].clone()
+                if ent == "amp" { out.push_byte(38u8); i = semi + 1; continue(i) }
+                if ent == "lt" { out.push_byte(60u8); i = semi + 1; continue(i) }
+                if ent == "gt" { out.push_byte(62u8); i = semi + 1; continue(i) }
+                if ent == "quot" { out.push_byte(34u8); i = semi + 1; continue(i) }
+                if ent == "apos" { out.push_byte(39u8); i = semi + 1; continue(i) }
+                if ent.starts_with("#x") || ent.starts_with("#X") {
+                    let hex = ent[2u64..ent.len()].clone()
+                    let v: u64 = 0
+                    let hb: [u8] = hex
+                    let ok = true
+                    for c in hb {
+                        let d: u64 = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
+                        else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u64() }
+                        else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u64() }
+                        else { ok = false; 0u64 }
+                        v = v * 16u64 + d
+                    }
+                    if ok && v < 128u64 { out.push_byte(v.to_u8()); i = semi + 1; continue(i) }
+                } else if ent.starts_with("#") {
+                    let dec = ent[1u64..ent.len()].clone()
+                    let v = try { std.num.parse_u64(dec)? } catch { std.Malformed { .. } | std.Overflow { .. } => u64.MAX }
+                    if v < 128u64 { out.push_byte(v.to_u8()); i = semi + 1; continue(i) }
+                }
+            }
+            out.push_byte(b)
+            i = i + 1
+            continue(i)
         }
-        _ => .None,
+        out.push_byte(b)
+        i = i + 1
+        continue(i)
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Skip a nested <dict>/<array> container starting just after its open
+/// tag; returns the position after the matching close tag.
+priv fn plist_skip_container(xml: str, pos: u64) -> u64 {
+    let depth: u64 = 1
+    let p = pos
+    loop (round: u64 = 0) {
+        if depth == 0u64 { break p }
+        let lt = match find_from(xml, "<", p) {
+            .Some(v) => v,
+            .None => break xml.len(),
+        }
+        let gt = match find_from(xml, ">", lt) {
+            .Some(v) => v,
+            .None => break xml.len(),
+        }
+        let tag = xml[lt + 1..gt].trim().clone()
+        if tag == "dict" || tag == "array" {
+            depth = depth + 1
+        } else if tag == "/dict" || tag == "/array" {
+            depth = depth - 1
+        }
+        p = gt + 1
+        continue(round + 1)
+    }
+}
+
+pub fn plist_parse_xml_dict(xml: str) -> Option<Map<str, std.json.Value>> {
+    let start = match find_from(xml, "<dict>", 0u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let m: Map<str, std.json.Value> = Map.new()
+    let pos = start + 6u64
+    loop (round: u64 = 0) {
+        let lt = match find_from(xml, "<", pos) {
+            .Some(v) => v,
+            .None => break .Some(m),
+        }
+        let gt = match find_from(xml, ">", lt) {
+            .Some(v) => v,
+            .None => break .Some(m),
+        }
+        let tag = xml[lt + 1..gt].trim().clone()
+        if tag == "/dict" {
+            break .Some(m)
+        }
+        if tag != "key" {
+            pos = gt + 1
+            continue(round + 1)
+        }
+        let key_end = match find_from(xml, "</key>", gt + 1) {
+            .Some(v) => v,
+            .None => break .Some(m),
+        }
+        let key = xml_unescape(xml[gt + 1..key_end].clone())
+        pos = key_end + 6u64
+        // Value tag next.
+        let vlt = match find_from(xml, "<", pos) {
+            .Some(v) => v,
+            .None => break .Some(m),
+        }
+        let vgt = match find_from(xml, ">", vlt) {
+            .Some(v) => v,
+            .None => break .Some(m),
+        }
+        let vtag = xml[vlt + 1..vgt].trim().clone()
+        pos = vgt + 1
+        let value: std.json.Value = .Null
+        if vtag == "string" || vtag == "date" || vtag == "data" {
+            let close = "</${vtag}>"
+            match find_from(xml, close, pos) {
+                .Some(c) => {
+                    let text = xml[pos..c].clone()
+                    value = .Str { value: xml_unescape(text) }
+                    pos = c + close.len()
+                }
+                .None => break .Some(m),
+            }
+        } else if vtag == "integer" || vtag == "real" {
+            let close = "</${vtag}>"
+            match find_from(xml, close, pos) {
+                .Some(c) => {
+                    let text = xml[pos..c].trim().clone()
+                    value = .Number { value: std.json.Number { text } }
+                    pos = c + close.len()
+                }
+                .None => break .Some(m),
+            }
+        } else if vtag == "true/" {
+            value = .Bool { value: true }
+        } else if vtag == "false/" {
+            value = .Bool { value: false }
+        } else if vtag == "dict" || vtag == "array" {
+            pos = plist_skip_container(xml, pos)
+            value = .Null
+        } else {
+            // Unknown/self-closing tag: skip to its '>' already consumed.
+            value = .Null
+        }
+        m.insert(key, value)
+        continue(round + 1)
     }
 }
 
@@ -43,7 +193,6 @@ pub fn parse_plist_date(s: str) -> Option<i64> {
 }
 
 priv fn parse_plist_date_fallback(s: str) -> Option<i64> {
-    // "yyyy-MM-dd" bare date.
     let parts = s.split("-")
     if parts.len() == 3 && !s.contains(" ") && !s.contains("T") {
         let y = parse_digits(parts[0])
@@ -53,15 +202,15 @@ priv fn parse_plist_date_fallback(s: str) -> Option<i64> {
             (.Some(yy), .Some(mm), .Some(dd)) => {
                 if mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31 {
                     let days = days_from_civil(yy, mm, dd)
-                    return .Some(days * 86400i64)
+                    .Some(days * 86400i64)
+                } else {
+                    .None
                 }
-                .None
             }
             _ => .None,
         }
-        result
+        return result
     }
-    // "yyyy-MM-dd HH:mm:ss ±HHMM" / with T separator and Z/offset tail.
     parse_datetime_parts(s)
 }
 
@@ -74,7 +223,7 @@ priv fn parse_digits(s: str) -> Option<i64> {
     try { .Some(std.num.parse_i64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
 }
 
-priv fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+pub fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
     // Howard Hinnant's days_from_civil (proleptic Gregorian, epoch 1970-01-01).
     let y = if m <= 2 { y_in - 1 } else { y_in }
     let era = if y >= 0 { y } else { y - 399 } / 400
@@ -85,7 +234,6 @@ priv fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
 }
 
 priv fn parse_datetime_parts(s: str) -> Option<i64> {
-    // Split date and time at ' ' or 'T'.
     let sep: u64 = u64.MAX
     let bytes: [u8] = s
     for i in 0..bytes.len() {
@@ -94,12 +242,10 @@ priv fn parse_datetime_parts(s: str) -> Option<i64> {
     if sep == u64.MAX { return .None }
     let date_part = s[0u64..sep].clone()
     let rest = s[sep + 1..s.len()].clone()
-    // Strip trailing Z or ±HHMM / ±HH:MM offset.
     let offset_sec: i64 = 0
     if rest.ends_with("Z") {
         rest = rest[0u64..rest.len() - 1].clone()
     } else {
-        // Find '+'/'-' after the time's last ':'.
         let rb: [u8] = rest
         let sign_at: u64 = u64.MAX
         for i in 0..rb.len() {
@@ -124,7 +270,6 @@ priv fn parse_datetime_parts(s: str) -> Option<i64> {
     if dparts.len() != 3 { return .None }
     let tparts = rest.split(":")
     if tparts.len() != 3 { return .None }
-    // Seconds may carry a fraction.
     let sec_str = tparts[2].split(".")[0].clone()
     let parsed_all = (
         parse_digits(dparts[0]), parse_digits(dparts[1]), parse_digits(dparts[2]),
@@ -152,3 +297,14 @@ test "plist date fallback" {
     assert parse_plist_date("garbage") == .None
 }
 
+test "plist xml dict" {
+    let xml = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Device Name</key><string>Will's iPhone</string><key>Last Backup Date</key><date>2023-10-12T10:00:00Z</date><key>Nested</key><dict><key>Inner</key><string>x</string></dict></dict></plist>"
+    match plist_parse_xml_dict(xml) {
+        .Some(m) => {
+            assert plist_str(m, "Device Name") == .Some("Will's iPhone")
+            assert plist_date_epoch(m, "Last Backup Date") == .Some(1697104800i64)
+            assert plist_str(m, "Inner") == .None
+        }
+        .None => assert false,
+    }
+}

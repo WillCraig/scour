@@ -1,16 +1,5 @@
 namespace scour
 
-/// `getppid(3)` — needed for the running-apps ancestor-chain exclusion
-/// (Swift uses Darwin `getppid()` as a fallback when the process table
-/// lacks our own row).
-extern service ScourProc {
-    fn getppid() -> i32 = "getppid";
-}
-
-pub fn parent_pid() -> i32 needs { scour.ScourProc } {
-    scour.ScourProc.getppid()
-}
-
 pub struct CommandResult {
     pub exit_code: i64,
     pub stdout: str,

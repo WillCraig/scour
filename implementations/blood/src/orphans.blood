@@ -173,7 +173,7 @@ pub struct OrphanInventory {
     pub saw_app_directory: bool,
 }
 
-pub fn orphan_build_inventory(home: str, mut running: RunningAppsProvider) -> OrphanInventory needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Process, scour.ScourProc } {
+pub fn orphan_build_inventory(home: str, mut running: RunningAppsProvider) -> OrphanInventory needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Process } {
     let inv = OrphanInventory {
         apps: [],
         running_ids: Set.new(),

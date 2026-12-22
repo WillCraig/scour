@@ -1,0 +1,9 @@
+Package {
+    name: "scour-fixture"
+    version: "0.1.0"
+    entry: "scourfixture.main"
+    deps: [
+        Dep { name: "scour" }
+    ]
+    ffi: Ffi {}
+}

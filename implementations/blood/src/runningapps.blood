@@ -28,7 +28,7 @@ pub fn RunningAppsProvider.new() -> RunningAppsProvider {
     RunningAppsProvider { loaded: false, known: false, processes: [] }
 }
 
-pub fn RunningAppsProvider.load(mut p: RunningAppsProvider) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.Process, scour.ScourProc } {
+pub fn RunningAppsProvider.load(mut p: RunningAppsProvider) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.Process } {
     if p.loaded { return }
     p.loaded = true
     let seam_ps = seam_env("SCOUR_PS") ?? ""
@@ -60,7 +60,10 @@ pub fn RunningAppsProvider.load(mut p: RunningAppsProvider) needs { scour.Seams,
         let parent: Option<i64> = match parent_by_pid.lookup(cur) {
             .Some(pp) => .Some(pp),
             .None => {
-                if cur == my_pid { .Some(parent_pid().to_i64()) } else { .None }
+                // No getppid in Blood 0.0.19 std: the ps table itself
+                // carries the ancestor chain in production. (Swift fell
+                // back to getppid() only when our row was missing.)
+                .None
             }
         }
         let next = match parent {
@@ -86,7 +89,7 @@ pub fn RunningAppsProvider.load(mut p: RunningAppsProvider) needs { scour.Seams,
 /// mapped names use enumerated tokens over the command line; unknown
 /// names match only process identity (executable basename, `.app`
 /// bundle name, interpreter script name).
-pub fn RunningAppsProvider.check(mut p: RunningAppsProvider, app_name: str) -> AppCheck needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.Process, scour.ScourProc } {
+pub fn RunningAppsProvider.check(mut p: RunningAppsProvider, app_name: str) -> AppCheck needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.Process } {
     RunningAppsProvider.load(mut p)
     if !p.known { return AppCheck { known: false, running: false } }
     let lower = std.text.lower(app_name)
@@ -123,7 +126,7 @@ pub fn RunningAppsProvider.check(mut p: RunningAppsProvider, app_name: str) -> A
 
 /// Mapping-only variant (browser caches): exact bundle id or mapped
 /// tokens, no broad fallback.
-pub fn RunningAppsProvider.check_mapped(mut p: RunningAppsProvider, name: str) -> AppCheck needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.Process, scour.ScourProc } {
+pub fn RunningAppsProvider.check_mapped(mut p: RunningAppsProvider, name: str) -> AppCheck needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.Process } {
     RunningAppsProvider.load(mut p)
     if !p.known { return AppCheck { known: false, running: false } }
     let lower = std.text.lower(name)

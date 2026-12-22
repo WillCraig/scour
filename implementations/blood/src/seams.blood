@@ -10,7 +10,7 @@ namespace scour
 /// tests) provides `scour.Seams.Fixture` (reads the real environment).
 /// An inherited variable can therefore never disable a safety check in
 /// the production binary.
-pub service Seams {
+pub service Seams default Seams.Empty {
     fn env(name: str) -> Option<str>;
 }
 

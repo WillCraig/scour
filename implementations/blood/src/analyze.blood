@@ -1,0 +1,290 @@
+namespace scour
+
+/// Read-only largest-paths tree (issue #10). Walker accounting only;
+/// symlinks never followed; foreign devices never crossed.
+pub struct AnalyzeNode {
+    pub name: str,
+    pub path: str,
+    pub bytes: u64,
+    pub file_count: u64,
+    pub depth: i64,
+    pub kind: str,
+    pub children: Vec<AnalyzeNode>,
+    pub children_truncated: bool,
+    pub omitted_children: i64,
+    pub omitted_bytes: u64,
+}
+
+pub fn AnalyzeNode.new(name: str, path: str, bytes: u64, file_count: u64, depth: i64, kind: str) -> AnalyzeNode {
+    AnalyzeNode {
+        name: name.clone(),
+        path: path.clone(),
+        bytes,
+        file_count,
+        depth,
+        kind: kind.clone(),
+        children: [],
+        children_truncated: false,
+        omitted_children: 0,
+        omitted_bytes: 0,
+    }
+}
+
+pub struct AnalyzeBuilder {
+    pub top: i64,
+    pub max_depth: i64,
+    pub home: str,
+    pub root_dev: u64,
+    pub errors: Vec<ScourErrorEntry>,
+    pub excluded_collector: ExcludedCollector,
+}
+
+pub fn AnalyzeBuilder.new(top: i64, max_depth: i64, home: str) -> AnalyzeBuilder {
+    AnalyzeBuilder {
+        top,
+        max_depth,
+        home: home.clone(),
+        root_dev: 0u64,
+        errors: [],
+        excluded_collector: ExcludedCollector.new(),
+    }
+}
+
+priv fn analyze_node_name(path: str) -> str {
+    if path == "/" { "/" } else { ScourPaths.basename(path) }
+}
+
+priv fn analyze_kind_for(mode: u16) -> str {
+    if mode == S_IFDIR { "directory" }
+    else if mode == S_IFLNK { "symlink" }
+    else if mode == S_IFREG { "file" }
+    else { "other" }
+}
+
+pub fn AnalyzeBuilder.build(mut b: AnalyzeBuilder, target: str) -> AnalyzeNode needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let name = analyze_node_name(target)
+    match analyze_target_refusal_reason(target, b.home.clone()) {
+        .Some(refusal) => {
+            b.errors.push(ScourErrorEntry { path: target.clone(), message: refusal })
+            return AnalyzeNode.new(name, target, 0u64, 0u64, 0i64, "directory")
+        }
+        .None => (),
+    }
+    if ScourPaths.lstat(target).is_some() {
+        match device_probe(target, false).dev {
+            .Some(dev) => b.root_dev = dev,
+            .None => (),
+        }
+    }
+    AnalyzeBuilder.build_node(mut b, target.clone(), 0i64)
+}
+
+priv fn AnalyzeBuilder.build_node(mut b: AnalyzeBuilder, path: str, depth: i64) -> AnalyzeNode needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let name = analyze_node_name(path)
+    if is_core_device_path(path, b.home) {
+        ExcludedCollector.add(mut b.excluded_collector, path.clone(), CORE_DEVICE_REASON)
+        return AnalyzeNode.new(name, path, 0u64, 0u64, depth, "directory")
+    }
+    let st = match ScourPaths.lstat(path) {
+        .Some(s) => s,
+        .None => {
+            b.errors.push(ScourErrorEntry { path: path.clone(), message: "cannot stat path" })
+            return AnalyzeNode.new(name, path, 0u64, 0u64, depth, "other")
+        }
+    }
+    let mode = std.sys.stat_mode(st) & S_IFMT
+    let dev = match device_probe(path, false).dev {
+        .Some(dv) => dv,
+        .None => {
+            ExcludedCollector.add(mut b.excluded_collector, path.clone(), unknown_device_exclusion_reason(path, b.home.clone()))
+            return AnalyzeNode.new(name, path, 0u64, 0u64, depth, analyze_kind_for(mode))
+        }
+    }
+    if dev != b.root_dev {
+        ExcludedCollector.add(mut b.excluded_collector, path.clone(), exclusion_reason(path, b.home.clone()))
+        return AnalyzeNode.new(name, path, 0u64, 0u64, depth, analyze_kind_for(mode))
+    }
+    if mode == S_IFLNK {
+        return AnalyzeNode.new(name, path, walker_allocated(st), 0u64, depth, "symlink")
+    }
+    if mode == S_IFREG {
+        return AnalyzeNode.new(name, path, walker_allocated(st), 1u64, depth, "file")
+    }
+    if mode != S_IFDIR {
+        return AnalyzeNode.new(name, path, 0u64, 0u64, depth, "other")
+    }
+    if depth >= b.max_depth {
+        let reporter = ProgressReporter.new(false, "analyze", "report")
+        let stats = walk_path(path.clone(), mut reporter, ScourPaths.parent(path))
+        for e in stats.errors.clone() {
+            b.errors.push(ScourErrorEntry { path: e.clone(), message: "unreadable during walk" })
+        }
+        for ex in stats.excluded.clone() {
+            ExcludedCollector.add(mut b.excluded_collector, ex.path.clone(), ex.reason.clone())
+        }
+        return AnalyzeNode.new(name, path, stats.bytes, stats.file_count, depth, "directory")
+    }
+    let entries = match list_names(path) {
+        .Some(es) => es,
+        .None => {
+            b.errors.push(ScourErrorEntry { path: path.clone(), message: "cannot read directory: unreadable" })
+            return AnalyzeNode.new(name, path, 0u64, 0u64, depth, "directory")
+        }
+    }
+    let child_nodes: Vec<AnalyzeNode> = []
+    for entry in entries {
+        let child = if path == "/" { "/${entry}" } else { "${path}/${entry}" }
+        child_nodes.push(AnalyzeBuilder.build_node(mut b, child, depth + 1))
+    }
+    let total_bytes: u64 = 0
+    let total_files: u64 = 0
+    for n in child_nodes {
+        total_bytes = total_bytes + n.bytes
+        total_files = total_files + n.file_count
+    }
+    child_nodes.sort_by({ (x: AnalyzeNode, y: AnalyzeNode) -> std.Ordering =>
+        if x.bytes != y.bytes {
+            if x.bytes > y.bytes { .Less } else { .Greater }
+        } else if byte_order_less(x.path, y.path) { .Less } else if x.path == y.path { .Equal } else { .Greater }
+    })
+    let total_children = child_nodes.len()
+    let truncated = total_children > b.top.to_u64()
+    let kept_count = if truncated { b.top.to_u64() } else { total_children }
+    let omitted_children: i64 = if truncated { (total_children - kept_count).to_i64() } else { 0i64 }
+    let kept: Vec<AnalyzeNode> = []
+    let omitted_bytes: u64 = 0
+    let idx: u64 = 0
+    for n in move child_nodes {
+        if idx < kept_count {
+            kept.push(n)
+        } else {
+            omitted_bytes = omitted_bytes + n.bytes
+        }
+        idx = idx + 1
+    }
+    let node = AnalyzeNode.new(name, path, total_bytes, total_files, depth, "directory")
+    node.children = kept
+    node.children_truncated = truncated
+    node.omitted_children = omitted_children
+    node.omitted_bytes = omitted_bytes
+    node
+}
+
+priv fn walker_allocated(st: std.sys.CStat) -> u64 {
+    let bl = std.sys.stat_blocks(st)
+    if bl > 0 { bl.to_u64() * 512u64 } else { 0u64 }
+}
+
+pub fn analyze_node_count(node: AnalyzeNode) -> i64 {
+    let total: i64 = 1
+    for c in node.children {
+        total = total + analyze_node_count(c)
+    }
+    total
+}
+
+pub fn analyze_node_json(node: AnalyzeNode) -> str {
+    let children_parts: Vec<str> = []
+    for c in node.children {
+        children_parts.push(analyze_node_json(c))
+    }
+    let children_json = join_strs(children_parts, ", ")
+    "{ \"name\": ${json_escape(node.name)}, \"path\": ${json_escape(node.path)}, \"bytes\": ${node.bytes}, \"file_count\": ${node.file_count}, \"depth\": ${node.depth}, \"kind\": ${json_escape(node.kind)}, \"is_symlink\": ${bool_str2(node.kind == "symlink")}, \"children\": [${children_json}], \"children_truncated\": ${bool_str2(node.children_truncated)}, \"omitted_children\": ${node.omitted_children}, \"omitted_bytes\": ${node.omitted_bytes} }"
+}
+
+priv fn bool_str2(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+pub fn analyze_json(target: str, top: i64, max_depth: i64, root: AnalyzeNode, errors: Vec<ScourErrorEntry>, excluded: Vec<ExcludedPath>) -> str needs { std.sys.Clock } {
+    let node_json = analyze_node_json(root)
+    let lines: Vec<str> = []
+    lines.push("{")
+    lines.push("  \"schema_version\": 1,")
+    lines.push("  \"tool\": { \"name\": \"scour\", \"version\": \"0.1.0\", \"implementation\": \"${TOOL_IMPLEMENTATION}\" },")
+    lines.push("  \"command\": \"analyze\",")
+    lines.push("  \"mode\": \"report\",")
+    lines.push("  \"generated_at\": ${json_escape(now_rfc3339())},")
+    lines.push("  \"target\": ${json_escape(target)},")
+    lines.push("  \"top\": ${top},")
+    lines.push("  \"depth\": ${max_depth},")
+    lines.push("  \"filters\": { \"top\": ${top}, \"depth\": ${max_depth} },")
+    lines.push("  \"summary\": { \"total_bytes\": ${root.bytes}, \"file_count\": ${root.file_count}, \"node_count\": ${analyze_node_count(root)}, \"error_count\": ${errors.len()} },")
+    let excl_parts: Vec<str> = []
+    for e in excluded {
+        excl_parts.push("{\"path\": ${json_escape(e.path)}, \"reason\": ${json_escape(e.reason)}}")
+    }
+    lines.push("  \"excluded_paths\": [${join_strs(excl_parts, ", ")}],")
+    lines.push("  \"tree\": ${node_json},")
+    lines.push("  \"root\": ${node_json},")
+    let err_parts: Vec<str> = []
+    for e in errors {
+        err_parts.push("{\"path\": ${json_escape(e.path)}, \"message\": ${json_escape(e.message)}}")
+    }
+    lines.push("  \"errors\": [${join_strs(err_parts, ", ")}]")
+    lines.push("}")
+    join_strs(lines, "\n")
+}
+
+priv fn human_analyze_node(node: AnalyzeNode, indent: str, is_last: bool, mut lines: Vec<str>) {
+    let branch = if indent.is_empty() { "" } else if is_last { "└── " } else { "├── " }
+    let link_mark = if node.kind == "symlink" { " [symlink]" } else { "" }
+    lines.push("${indent}${branch}${node.name}\t${human_bytes(node.bytes)}\t${node.file_count} files\tdepth ${node.depth}\t${node.path}${link_mark}")
+    let child_indent = if is_last { "${indent}    " } else { "${indent}│   " }
+    let idx: u64 = 0
+    let count = node.children.len()
+    for c in node.children {
+        human_analyze_node(c, child_indent.clone(), idx + 1 == count, mut lines)
+        idx = idx + 1
+    }
+    if node.children_truncated {
+        lines.push("${child_indent}└── ... (${node.omitted_children} more, ${human_bytes(node.omitted_bytes)} omitted)")
+    }
+}
+
+pub fn human_analyze(target: str, top: i64, max_depth: i64, root: AnalyzeNode, errors: Vec<ScourErrorEntry>, excluded: Vec<ExcludedPath>) -> str {
+    let lines: Vec<str> = []
+    lines.push("scour analyze (report)")
+    lines.push("target: ${target}  top: ${top}  depth: ${max_depth}")
+    human_analyze_node(root, "", true, mut lines)
+    lines.push("${analyze_node_count(root)} nodes, ${human_bytes(root.bytes)} total, ${root.file_count} files")
+    for ex in excluded {
+        lines.push("excluded: ${ex.path} — ${ex.reason}")
+    }
+    for e in errors {
+        lines.push("error: ${e.path}: ${e.message}")
+    }
+    join_strs(lines, "\n")
+}
+
+/// Entry point for `scour analyze`. Partial failures exit 1 with tree emitted.
+pub fn run_analyze(json: bool, target_raw: Option<str>, top: i64, max_depth: i64, config_path: str) -> u8 needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let cfg_ok = try { ScourConfig.load(config_path.clone())?; true } catch {
+        ConfigError { message } => {
+            std.sys.Stdio.eprintln("scour: ${message}")
+            false
+        }
+    }
+    if !cfg_ok { return 2u8 }
+    let target = ScourPaths.absolutize(target_raw ?? ".")
+    let home = ScourPaths.home()
+    let builder = AnalyzeBuilder.new(top, max_depth, home)
+    let root = AnalyzeBuilder.build(mut builder, target.clone())
+    let errors = builder.errors.clone()
+    let excluded = ExcludedCollector.all(builder.excluded_collector.clone())
+    if json {
+        let text = analyze_json(target.clone(), top, max_depth, root, errors.clone(), excluded.clone())
+        print_stdout(text)
+    } else {
+        let text = human_analyze(target.clone(), top, max_depth, root, errors.clone(), excluded.clone())
+        print_stdout(text)
+    }
+    if errors.is_empty() { 0u8 } else { 1u8 }
+}
+
+/// Write text + newline to stdout, ignoring write failures (main paths
+/// surface real errors via exit codes; broken pipe is not a verdict).
+pub fn print_stdout(text: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => () }
+    try { std.sys.Stdio.write_out("\n")? } catch { std.sys.IoError { .. } => () }
+}
