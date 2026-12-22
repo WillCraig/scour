@@ -1,0 +1,98 @@
+namespace scourtest
+
+// Contract-test runner: dispatch by suite name.
+//   scourtest <suite> [--binary PATH] [--keep-fixtures]
+// Suites (Blood ports of bench/contract-tests*):
+//   09/status — implemented
+// Binary resolution: --binary > SCOUR_BIN > default Swift build path
+// (relative to cwd) — updated when the Swift engine is retired.
+
+pub fn resolve_binary(cli_binary: Option<str>) -> Option<str> needs { std.sys.Env, std.os.Libc, std.sys.FsSys } {
+    let candidate: str = match cli_binary {
+        .Some(b) => b,
+        .None => {
+            match std.sys.Env.var("SCOUR_BIN") {
+                .Some(e) if !e.is_empty() => e.clone(),
+                _ => "implementations/swift-cpp/.build/release/scour",
+            }
+        }
+    }
+    let abs = absolutize_h(candidate)
+    if is_executable_lp(abs.clone()) { .Some(abs) } else { .None }
+}
+
+pub fn is_executable_lp(path: str) -> bool needs { std.os.Libc } {
+    let m = mode_of(path)
+    m != 0u16 && (m & 0o111u16) != 0u16
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let args = std.os.args()
+        let suite = ""
+        let cli_binary: Option<str> = .None
+        let keep = false
+        let i: u64 = 0
+        loop (i: u64 = 0) {
+            if i >= args.len() { break i }
+            let a = args[i].clone()
+            if a == "--binary" {
+                if i + 1 >= args.len() {
+                    print_err_line("error: --binary requires a value")
+                    return 2u8
+                }
+                cli_binary = .Some(args[i + 1].clone())
+                i = i + 2
+                continue(i)
+            }
+            if a.starts_with("--binary=") {
+                cli_binary = .Some(a["--binary=".len()..a.len()].clone())
+                i = i + 1
+                continue(i)
+            }
+            if a == "--keep-fixtures" {
+                keep = true
+                i = i + 1
+                continue(i)
+            }
+            if a.starts_with("-") {
+                print_err_line("error: unrecognized argument: ${a}")
+                return 2u8
+            }
+            if suite.is_empty() {
+                suite = a.clone()
+            } else {
+                print_err_line("error: unrecognized argument: ${a}")
+                return 2u8
+            }
+            i = i + 1
+            continue(i)
+        }
+        if suite.is_empty() {
+            print_err_line("usage: scourtest <suite> [--binary PATH] [--keep-fixtures]")
+            print_err_line("suites: 09")
+            return 2u8
+        }
+        let binary = match resolve_binary(cli_binary.clone()) {
+            .Some(b) => b,
+            .None => {
+                let shown = match cli_binary.clone() {
+                    .Some(b) => b.clone(),
+                    .None => match std.sys.Env.var("SCOUR_BIN") {
+                        .Some(e) if !e.is_empty() => e.clone(),
+                        _ => "implementations/swift-cpp/.build/release/scour",
+                    },
+                }
+                print_err_line("FATAL: scour binary not found/executable: ${shown}")
+                return 2u8
+            }
+        }
+        match suite.clone() {
+            "09" | "status" | "contract-tests-09-status" => run_suite09(binary.clone(), keep),
+            _ => {
+                print_err_line("error: unknown suite '${suite}'")
+                2u8
+            }
+        }
+    }
+}

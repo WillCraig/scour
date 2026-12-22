@@ -1,0 +1,507 @@
+namespace scourtest
+
+// Shared contract-test harness: check() accounting, binary invocation
+// with fixture env, temp dirs, file/git fixture helpers, tree snapshots,
+// and std.json DOM accessors. Suites port the Python assertions from
+// bench/contract-tests* faithfully (same labels, same exit codes).
+
+pub struct CheckState {
+    pub passes: i64,
+    pub failures: Vec<str>,
+}
+
+pub fn CheckState.new() -> CheckState {
+    CheckState { passes: 0, failures: [] }
+}
+
+pub fn check(mut s: CheckState, cond: bool, label: str, detail: str) needs { std.sys.Stdio } {
+    if cond {
+        s.passes = s.passes + 1
+        print_line("  ok: ${label}")
+    } else {
+        s.failures.push(if detail.is_empty() { label.clone() } else { "${label} ${detail}" })
+        print_line("  FAIL: ${label} ${detail}")
+    }
+}
+
+pub fn print_line(text: str) needs { std.sys.Stdio } {
+    let _w = try { std.sys.Stdio.write_out(text)?; true } catch { std.sys.IoError { .. } => false }
+    let _w2 = try { std.sys.Stdio.write_out("\n")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn print_err_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text.clone())
+}
+
+pub fn finish(mut s: CheckState, passed_banner: str) -> u8 needs { std.sys.Stdio } {
+    print_line("")
+    print_line("${s.passes} passed, ${s.failures.len()} failed")
+    if !s.failures.is_empty() {
+        print_err_line("CONTRACT TESTS FAILED:")
+        for f in s.failures.clone() {
+            print_err_line("  - ${f}")
+        }
+        return 1u8
+    }
+    print_line(passed_banner)
+    print_line("CONTRACT TESTS PASSED")
+    0u8
+}
+
+pub fn env_pairs_with(overrides: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        entries.push("${k}=${v}")
+    }
+    for (key, val) in overrides {
+        let out: Vec<str> = []
+        let replaced = false
+        for e in entries.clone() {
+            let ek = e.split("=")[0].clone()
+            if ek == key {
+                out.push("${key}=${val}")
+                replaced = true
+            } else {
+                out.push(e.clone())
+            }
+        }
+        entries = out.clone()
+        if !replaced { entries.push("${key}=${val}") }
+    }
+    entries
+}
+
+pub struct RunResult {
+    pub exit_code: i64,
+    pub stdout: str,
+    pub stderr: str,
+    pub elapsed_ms: i64,
+    pub timed_out: bool,
+}
+
+pub fn run_binary(binary: str, args: Vec<str>, env_overrides: Vec<(str, str)>, cwd: str, timeout_seconds: f64) -> RunResult needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let start_ns = std.time.wall_ns()
+    let cmd = std.sys.Command {
+        program: binary.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        env: .Some(env_pairs_with(env_overrides)),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: (timeout_seconds * 1000000000.0).to_u64(),
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return RunResult { exit_code: -1, stdout: "", stderr: "", elapsed_ms: (std.time.wall_ns() - start_ns) / 1000000i64, timed_out: true },
+        std.sys.IoError { .. } => return RunResult { exit_code: -1, stdout: "", stderr: "", elapsed_ms: (std.time.wall_ns() - start_ns) / 1000000i64, timed_out: false },
+    }
+    let code: i64 = match out.status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { number } => 128i64 + number.to_i64(),
+        std.sys.Exit.Unknown => -1i64,
+    }
+    RunResult {
+        exit_code: if out.timed_out { -1 } else { code },
+        stdout: out.stdout.clone(),
+        stderr: out.stderr.clone(),
+        elapsed_ms: (std.time.wall_ns() - start_ns) / 1000000i64,
+        timed_out: out.timed_out,
+    }
+}
+
+pub fn normalize_path(path: str) -> str {
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if !parts.is_empty() { parts.truncate(parts.len() - 1) }
+            continue
+        }
+        parts.push(part.clone())
+    }
+    if parts.len() > 1 && parts[0] == "private" && (parts[1] == "tmp" || parts[1] == "var") {
+        let rest = parts.slice(1u64, parts.len())
+        parts.clear()
+        for p in rest { parts.push(p.clone()) }
+    }
+    let out = ""
+    for p in parts {
+        out.push("/")
+        out.push(p)
+    }
+    if out.is_empty() { "/" } else { out }
+}
+
+pub fn absolutize_h(path: str) -> str needs { std.sys.Env, std.sys.FsSys } {
+    let p = path.clone()
+    if !p.starts_with("/") {
+        let cwd = try { std.sys.cwd()? } catch { std.sys.IoError { .. } => "/" }
+        p = "${cwd}/${p}"
+    }
+    normalize_path(p)
+}
+
+pub fn parent_of(path: str) -> str {
+    let n = normalize_path(path)
+    if n == "/" { return "/" }
+    let bytes: [u8] = n
+    let last: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == 47u8 { last = i }
+    }
+    if last == 0u64 { "/" } else { n[0u64..last].clone() }
+}
+
+pub fn basename_of(path: str) -> str {
+    let n = normalize_path(path)
+    if n == "/" { return "/" }
+    let parts = n.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+pub fn mode_of(path: str) -> u16 needs { std.os.Libc } {
+    let r: Option<std.sys.CStat> = try { .Some(std.os.lstat(path)?) } catch { std.os.Errno { .. } => .None }
+    match r {
+        .Some(st) => std.sys.stat_mode(st),
+        .None => 0u16,
+    }
+}
+
+pub fn exists_lp(path: str) -> bool needs { std.os.Libc } {
+    mode_of(path) != 0u16
+}
+
+pub fn is_symlink_lp(path: str) -> bool needs { std.os.Libc } {
+    (mode_of(path) & 0o170000u16) == 0o120000u16
+}
+
+pub fn is_directory_lp(path: str) -> bool needs { std.os.Libc } {
+    (mode_of(path) & 0o170000u16) == 0o040000u16
+}
+
+pub fn mkdir_all_h(path: str) -> bool needs { std.os.Libc } {
+    try { std.os.mkdir_all(path)?; true } catch { std.os.Errno { .. } => false }
+}
+
+pub fn list_names_h(path: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => return .None }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    .Some(names)
+}
+
+pub fn remove_entry_h(path: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let mode = mode_of(path) & 0o170000u16
+    if mode == 0o040000u16 {
+        match list_names_h(path) {
+            .Some(names) => {
+                for name in names {
+                    let child = if path == "/" { "/${name}" } else { "${path}/${name}" }
+                    if !remove_entry_h(child) { return false }
+                }
+            }
+            .None => return false,
+        }
+        try { std.os.rmdir(path.clone())?; true } catch { std.os.Errno { .. } => false }
+    } else {
+        try { std.os.unlink(path.clone())?; true } catch { std.os.Errno { .. } => false }
+    }
+}
+
+pub fn write_text_h(path: str, text: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    if !mkdir_all_h(parent_of(path)) { return false }
+    try { std.sys.write_text(path, text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn write_bytes_h(path: str, content: str, mtime: Option<i64>) -> str needs { std.os.Libc, std.sys.Fs } {
+    write_text_h(path.clone(), content.clone())
+    match mtime {
+        .Some(when) => utime_h(path.clone(), when),
+        .None => (),
+    }
+    path.clone()
+}
+
+pub fn utime_h(path: str, when: i64) needs { std.os.Libc } {
+    let times = std.os.FileTimes {
+        access: std.os.Timespec { sec: when, nsec: 0 },
+        modified: std.os.Timespec { sec: when, nsec: 0 },
+    }
+    let _r = try { std.os.utimens(path.clone(), times, 0)?; true } catch { std.os.Errno { .. } => false }
+}
+
+pub fn touch_tree_h(path: str, when: i64) needs { std.os.Libc, std.sys.Fs } {
+    if is_symlink_lp(path.clone()) { return }
+    if is_directory_lp(path.clone()) {
+        match list_names_h(path.clone()) {
+            .Some(names) => {
+                for name in names {
+                    let child = if path == "/" { "/${name}" } else { "${path}/${name}" }
+                    touch_tree_h(child.clone(), when)
+                }
+            }
+            .None => (),
+        }
+        utime_h(path.clone(), when)
+    } else {
+        utime_h(path.clone(), when)
+    }
+}
+
+pub fn temp_dir_h(prefix: str) -> str needs { std.sys.Env, std.os.Libc, std.sys.Clock } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let base_clean = if base.is_empty() { "/tmp" } else { base.clone() }
+    let t = std.time.wall_ns().to_u64()
+    let pid = std.os.current_pid().to_u64()
+    let x = t ^ (pid * 2654435761u64)
+    x = x.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+    let suffix = std.text.fmt_hex_u64(x & 0xffffffffffffu64, 12u64)
+    let base_trim = if base_clean.ends_with("/") { base_clean[0u64..base_clean.len() - 1].clone() } else { base_clean.clone() }
+    let dir = normalize_path("${base_trim}/${prefix}${suffix}")
+    mkdir_all_h(dir.clone())
+    dir
+}
+
+pub fn git_env_h() -> Vec<str> needs { std.sys.Env } {
+    env_pairs_with([
+        ("GIT_AUTHOR_NAME", "Scour Fixture"),
+        ("GIT_AUTHOR_EMAIL", "fixture@example.invalid"),
+        ("GIT_COMMITTER_NAME", "Scour Fixture"),
+        ("GIT_COMMITTER_EMAIL", "fixture@example.invalid"),
+        ("GIT_AUTHOR_DATE", "2024-01-01T00:00:00Z"),
+        ("GIT_COMMITTER_DATE", "2024-01-01T00:00:00Z"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+    ])
+}
+
+pub fn run_git_h(args: Vec<str>, cwd: str) -> bool needs { std.sys.Process, std.sys.Env, std.os.Libc } {
+    let git = if exists_lp("/usr/bin/git") { "/usr/bin/git" } else { "git" }
+    let cmd = std.sys.Command {
+        program: git.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        env: .Some(git_env_h()),
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return false }
+    if out.timed_out { return false }
+    match out.status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+pub fn git_init_h(path: str) -> bool needs { std.sys.Process, std.sys.Env, std.os.Libc } {
+    mkdir_all_h(path.clone())
+    run_git_h(["init", "-b", "main", path.clone()], "")
+}
+
+pub fn git_commit_all_h(path: str, message: str) -> bool needs { std.sys.Process, std.sys.Env, std.os.Libc } {
+    if !run_git_h(["add", "-A"], path.clone()) { return false }
+    run_git_h(["commit", "-q", "-m", message.clone()], path.clone())
+}
+
+pub fn make_pushed_repo_h(path: str, remote_bare: str, files: Vec<(str, str)>) -> bool needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs } {
+    if !git_init_h(path.clone()) { return false }
+    for (rel, text) in files {
+        write_text_h("${path}/${rel}", text.clone())
+    }
+    if !git_commit_all_h(path.clone(), "fixture commit") { return false }
+    if !run_git_h(["init", "--bare", "-b", "main", remote_bare.clone()], "") { return false }
+    if !run_git_h(["remote", "add", "origin", remote_bare.clone()], path.clone()) { return false }
+    run_git_h(["push", "-q", "origin", "main"], path.clone())
+}
+
+pub struct SnapEntry {
+    pub kind: str,
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub hash: str,
+}
+
+pub fn hex_digest(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes {
+        let hi = (b >> 4u8).to_u64()
+        let lo = (b & 15u8).to_u64()
+        let hd = if hi < 10u64 { (48u8 + hi.to_u8()) } else { (87u8 + hi.to_u8()) }
+        let ld = if lo < 10u64 { (48u8 + lo.to_u8()) } else { (87u8 + lo.to_u8()) }
+        let bb = std.bytes.Bytes.new()
+        bb.push_byte(hd)
+        bb.push_byte(ld)
+        let part = try { bb.to_str()? } catch { std.Malformed { .. } => "" }
+        out.push(part)
+    }
+    out
+}
+
+pub fn file_hash_hex(path: str) -> str needs { std.sys.Fs } {
+    let r: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+    match r {
+        .Some(bytes) => {
+            let digest = std.hash.blake3(bytes)
+            let arr: Vec<u8> = []
+            for b in digest { arr.push(b) }
+            hex_digest(arr)
+        }
+        .None => "",
+    }
+}
+
+pub fn snapshot_tree(root: str) -> Map<str, SnapEntry> needs { std.os.Libc, std.sys.Fs } {
+    let snap: Map<str, SnapEntry> = Map.new()
+    snapshot_into(root.clone(), root.clone(), mut snap)
+    snap
+}
+
+priv fn snapshot_into(root: str, dir: str, mut snap: Map<str, SnapEntry>) needs { std.os.Libc, std.sys.Fs } {
+    match list_names_h(dir.clone()) {
+        .Some(names) => {
+            let sorted = names.clone()
+            sorted.sort()
+            for name in sorted {
+                let child = if dir == "/" { "/${name}" } else { "${dir}/${name}" }
+                let rel = relative_to(child.clone(), root.clone())
+                let st_opt: Option<std.sys.CStat> = try { .Some(std.os.lstat(child.clone())?) } catch { std.os.Errno { .. } => .None }
+                match st_opt {
+                    .Some(st) => {
+                        let mode = std.sys.stat_mode(st) & 0o170000u16
+                        let size = std.sys.stat_size(st)
+                        let mtime_ns = std.sys.stat_mtime(st).sec * 1000000000i64 + std.sys.stat_mtime(st).nsec
+                        if mode == 0o040000u16 {
+                            snap.insert(rel.clone(), SnapEntry { kind: "dir", size: size.to_u64(), mtime_ns, hash: "" })
+                            snapshot_into(root.clone(), child.clone(), mut snap)
+                        } else {
+                            snap.insert(rel.clone(), SnapEntry { kind: "file", size: size.to_u64(), mtime_ns, hash: file_hash_hex(child.clone()) })
+                        }
+                    }
+                    .None => (),
+                }
+            }
+        }
+        .None => (),
+    }
+}
+
+pub fn relative_to(path: str, root: str) -> str {
+    let p = normalize_path(path)
+    let r = normalize_path(root)
+    if p == r { return "." }
+    if r == "/" { return p[1u64..p.len()].clone() }
+    if p.starts_with("${r}/") { return p[r.len() + 1..p.len()].clone() }
+    p
+}
+
+pub fn snapshot_equal(a: Map<str, SnapEntry>, b: Map<str, SnapEntry>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in a.keys_view() {
+        let av = match a.lookup(k.clone()) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        let bv = match b.lookup(k.clone()) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        if av.kind != bv.kind || av.size != bv.size || av.mtime_ns != bv.mtime_ns || av.hash != bv.hash { return false }
+    }
+    true
+}
+
+pub fn starts_with_private_tmp_fix(path: str) -> str {
+    if path.starts_with("/private/tmp/") {
+        return "/${path["/private/".len()..path.len()]}"
+    }
+    path.clone()
+}
+
+// DOM helpers (std.json.Value)
+pub fn dom_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            let ks: [str] = keys.view_of()
+            let vs: [std.json.Value] = values.view_of()
+            let found: Option<std.json.Value> = .None
+            for i in 0..ks.len() {
+                if ks[i] == key {
+                    found = .Some(vs[i].clone())
+                }
+            }
+            found
+        }
+        _ => .None,
+    }
+}
+
+pub fn dom_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+pub fn dom_u64(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => try { .Some(std.num.parse_u64(value.text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None },
+        _ => .None,
+    }
+}
+
+pub fn dom_i64(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => try { .Some(std.num.parse_i64(value.text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None },
+        _ => .None,
+    }
+}
+
+pub fn dom_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => try { .Some(std.num.parse_f64(value.text)?) } catch { std.Malformed { .. } => .None },
+        _ => .None,
+    }
+}
+
+pub fn dom_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn dom_is_str(v: std.json.Value) -> bool {
+    match v { .Str { value: _ } => true, _ => false }
+}
+
+pub fn dom_is_int(v: std.json.Value) -> bool {
+    match v {
+        .Number { value } => {
+            let t = value.text.clone()
+            !t.contains(".") && !t.contains("e") && !t.contains("E")
+        }
+        _ => false,
+    }
+}
+
+pub fn dom_is_num(v: std.json.Value) -> bool {
+    match v { .Number { value: _ } => true, _ => false }
+}
+
+pub fn dom_list(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for it in items.view_of() { out.push(it.clone()) }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+pub fn parse_dom(text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.decode_value_bytes(text, 256u64)?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn dom_get_or_null(obj: std.json.Value, key: str) -> std.json.Value {
+    dom_get(obj, key) ?? .Null
+}
