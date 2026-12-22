@@ -8,6 +8,16 @@ reference implementation until parity is proven, then it is deleted).
 
 - Plan date: 2026-12-22
 - Branch: `scour/blood-conversion`
+- **Status: executed 2026-12-22.** Engine ported with full contract parity
+  (all 12 suites cross-validated against the retired Swift engine before
+  deletion), bench generator + runner converted to Blood, menu bar app
+  replaced with a Blood `pkg/ui` window app (no status-item API in Blood
+  0.0.19; progress is not streamed live, no launch-at-login/notifications
+  in v1), mo-parity harness retired (scorecard preserved), Swift/C++
+  deleted, CI is Blood-only. Remaining known gaps vs the retired Swift
+  stack: sequential walker (~1.4x slower scans, see BENCHMARKS.md),
+  window-app v1 gaps above, fake-simctl/fake-ps fixture doubles are still
+  generated Python scripts (fixture content, not product code).
 - Toolchain: blood 0.0.19 (`#54f5e63e`)
 
 ## Inventory (what exists today)

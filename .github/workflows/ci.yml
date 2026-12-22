@@ -1,10 +1,9 @@
 name: CI
 
 # CI policy (updated Dec 20, 2026): CI runs on pull requests, pushes to
-# main, nightly, and manual dispatch, so the black-box contract suite and
-# the menu bar tests gate every change instead of running only when
-# someone remembers locally. Any future XCUI/UI job must still be
-# schedule/workflow_dispatch only.
+# main, nightly, and manual dispatch, so the black-box contract suite,
+# engine check/test/lint, and the Blood window-app tests gate every
+# change instead of running only when someone remembers locally.
 on:
   pull_request:
   push:
@@ -24,84 +23,8 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  macos-build-and-contract-tests:
-    name: Build + fixture contract tests (macOS)
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Show Swift toolchain
-        run: swift --version
-
-      # Cache the SwiftPM build directories so repeat runs only rebuild
-      # what changed. Keyed on both package manifests; the restore-keys
-      # fallback still gives an incremental warm start after manifest edits.
-      - name: Cache SwiftPM builds
-        uses: actions/cache@v4
-        with:
-          path: |
-            implementations/swift-cpp/.build
-            apps/scour-menubar/.build
-          key: swiftpm-${{ runner.os }}-${{ hashFiles('implementations/swift-cpp/Package.swift', 'apps/scour-menubar/Package.swift') }}-${{ hashFiles('implementations/swift-cpp/Sources/**', 'apps/scour-menubar/Sources/**', 'apps/scour-menubar/Tests/**') }}
-          restore-keys: |
-            swiftpm-${{ runner.os }}-${{ hashFiles('implementations/swift-cpp/Package.swift', 'apps/scour-menubar/Package.swift') }}-
-            swiftpm-${{ runner.os }}-
-
-      # Contract-test seams (SCOUR_PS, SCOUR_SIMCTL, ...) are compile-gated
-      # behind SCOUR_TEST_SEAMS and are ignored by production release builds.
-      - name: Build scour engine (release, contract-test seams)
-        run: swift build -c release -Xswiftc -DSCOUR_TEST_SEAMS --package-path implementations/swift-cpp
-
-      - name: Locate built scour engine
-        id: engine
-        run: |
-          set -euo pipefail
-          bin="$(swift build -c release -Xswiftc -DSCOUR_TEST_SEAMS --package-path implementations/swift-cpp --show-bin-path)/scour"
-          test -x "$bin"
-          echo "bin=$bin" >> "$GITHUB_OUTPUT"
-
-      - name: Install Blood (for the contract-test runner)
-        run: |
-          set -euo pipefail
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh
-          export PATH="$HOME/.blood/bin:$PATH"
-          blood toolchain install 0.0.19
-          blood toolchain default 0.0.19
-
-      - name: Build contract-test runner (Blood)
-        run: |
-          set -euo pipefail
-          export PATH="$HOME/.blood/bin:$PATH"
-          (cd bench/runner && blood build --release -o "$RUNNER_TEMP/scourtest")
-
-      - name: Build Swift production engine (seam-ignore probe)
-        run: |
-          set -euo pipefail
-          swift build -c release --package-path implementations/swift-cpp
-          cp "$(swift build -c release --package-path implementations/swift-cpp --show-bin-path)/scour" "$RUNNER_TEMP/scour-swift-prod"
-
-      - name: Contract tests (fixtures only, Blood runner vs Swift engine)
-        env:
-          SCOUR_BIN: ${{ steps.engine.outputs.bin }}
-        run: |
-          set -euo pipefail
-          for suite in main 05 06 07 08 09 10; do
-            "$RUNNER_TEMP/scourtest" "$suite"
-          done
-          "$RUNNER_TEMP/scourtest" 11 --production-binary "$RUNNER_TEMP/scour-swift-prod"
-          "$RUNNER_TEMP/scourtest" 12 --production-binary "$RUNNER_TEMP/scour-swift-prod"
-
-      - name: Build menu bar app
-        run: swift build --package-path apps/scour-menubar
-
-      - name: Menu bar app tests
-        run: swift test --package-path apps/scour-menubar
-
   blood-engine:
-    name: Blood engine (check/test/lint + contract tests)
+    name: Build + fixture contract tests (Blood)
     runs-on: macos-15
     timeout-minutes: 45
     steps:

@@ -1,6 +1,6 @@
 # scour Specification
 
-This document defines the **contract** every implementation of scour must satisfy. v1 (Swift + C++) and v2 (Blood) are both tested against it as black boxes, so the same command line must produce the same JSON and the same safety behavior.
+This document defines the **contract** the scour implementation must satisfy. The current implementation is pure Blood (`tool.implementation: "blood"`); the retired Swift + C++ v1 engine (`"swift-cpp"`) satisfied the same contract and was tested against it as a black box, so the same command line produces the same JSON and safety behavior.
 
 - Binary name: `scour`
 - Platform: macOS (Apple Silicon first)
@@ -100,7 +100,7 @@ All sizes are **allocated bytes on disk** (not apparent size). All paths are abs
 ```json
 {
   "schema_version": 1,
-  "tool": { "name": "scour", "version": "0.1.0", "implementation": "swift-cpp" },
+  "tool": { "name": "scour", "version": "0.1.0", "implementation": "blood" },
   "command": "scan",
   "mode": "report",
   "generated_at": "2026-12-11T16:00:00Z",
@@ -149,7 +149,7 @@ Field definitions:
 | `schema_version` | integer | `1` for this contract. |
 | `tool.name` | string | Always `"scour"`. |
 | `tool.version` | string | Implementation version. Ignored by contract comparison. |
-| `tool.implementation` | string | `"swift-cpp"` or `"blood"`. Ignored by contract comparison. |
+| `tool.implementation` | string | `"blood"` (the retired v1 engine reported `"swift-cpp"`). Ignored by contract comparison. |
 | `command` | string | `"scan"` or `"clean"`. |
 | `mode` | string | `"report"` for `scan`; `"dry-run"` for `clean` without `--apply`; `"apply"` for `clean --apply`. |
 | `generated_at` | string | Run timestamp. Ignored by contract comparison. |
@@ -194,7 +194,7 @@ Field definitions:
 ```json
 {
   "schema_version": 1,
-  "tool": { "name": "scour", "version": "0.1.0", "implementation": "swift-cpp" },
+  "tool": { "name": "scour", "version": "0.1.0", "implementation": "blood" },
   "command": "doctor",
   "generated_at": "2026-12-11T16:00:00Z",
   "checks": [
@@ -218,7 +218,7 @@ Doctor honesty rules: an **empty protected list** (including a missing config fi
 ```json
 {
   "schema_version": 1,
-  "tool": { "name": "scour", "version": "0.1.0", "implementation": "swift-cpp" },
+  "tool": { "name": "scour", "version": "0.1.0", "implementation": "blood" },
   "command": "analyze",
   "mode": "report",
   "generated_at": "2026-12-11T16:00:00Z",
@@ -258,7 +258,7 @@ Read-only (`command: "status"`, `schema_version: 1`, no mutation of any kind; `-
 ```json
 {
   "schema_version": 1,
-  "tool": { "name": "scour", "version": "0.1.0", "implementation": "swift-cpp" },
+  "tool": { "name": "scour", "version": "0.1.0", "implementation": "blood" },
   "command": "status",
   "generated_at": "2026-12-17T16:00:00Z",
   "volumes": [
@@ -349,7 +349,7 @@ Semantics (all existing guards apply unchanged — protected paths, git guards p
 - `clean --apply` **without** a selection keeps the original CLI behavior exactly (all safe items).
 - Exit codes: `2` malformed selection; `1` if any path-selected item was refused/failed/skipped (details in `errors[]` and events); otherwise as before (`0`, or `1` for unrelated walk/delete errors). Dry-run previews with refused selections still emit the full JSON document (with `errors[]`), so a UI can render the locked/refused rows.
 
-## Target categories for v1
+## Target categories
 
 ### 1. Build artifacts
 
@@ -385,7 +385,7 @@ If any git command fails or times out, the item is `safe: false`. Removal of sta
 
 Where the tool offers its own cleanup command (`brew cleanup`, `pnpm store prune`, `uv cache prune`), scour may call it instead of deleting files directly, and reports the freed bytes.
 
-**pnpm store exception (normative):** the store is *prune-only*. It is never `safe` and never wholesale-deleted (`rm` of the store breaks integrity for every pnpm project). Scans report the store's size with `prune_only: true` and a reason prescribing `pnpm store prune`; its reclaimable bytes are whatever prune frees — prune-bounded and not knowable from the store size alone — so they are never counted in `reclaimable_bytes`. v1 reports and prescribes; it does not invoke `pnpm store prune` itself (freed bytes would require parsing tool output).
+**pnpm store exception (normative):** the store is *prune-only*. It is never `safe` and never wholesale-deleted (`rm` of the store breaks integrity for every pnpm project). Scans report the store's size with `prune_only: true` and a reason prescribing `pnpm store prune`; its reclaimable bytes are whatever prune frees — prune-bounded and not knowable from the store size alone — so they are never counted in `reclaimable_bytes`. scour reports and prescribes; it does not invoke `pnpm store prune` itself (freed bytes would require parsing tool output).
 
 ### 4. v1.1: simulators, DeviceSupport, package and Library caches/logs
 

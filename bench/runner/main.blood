@@ -13,12 +13,23 @@ pub fn resolve_binary(cli_binary: Option<str>) -> Option<str> needs { std.sys.En
         .None => {
             match std.sys.Env.var("SCOUR_BIN") {
                 .Some(e) if !e.is_empty() => e.clone(),
-                _ => "implementations/swift-cpp/.build/release/scour",
+                _ => "scour",
             }
         }
     }
-    let abs = absolutize_h(candidate)
-    if is_executable_lp(abs.clone()) { .Some(abs) } else { .None }
+    if candidate.contains("/") {
+        let abs = absolutize_h(candidate)
+        if is_executable_lp(abs.clone()) { return .Some(abs) }
+        return .None
+    }
+    // Bare name: search PATH.
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let p = "${dir}/${candidate}"
+        if is_executable_lp(p.clone()) { return .Some(p) }
+    }
+    .None
 }
 
 pub fn is_executable_lp(path: str) -> bool needs { std.os.Libc } {
@@ -95,7 +106,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys,
                     .Some(b) => b.clone(),
                     .None => match std.sys.Env.var("SCOUR_BIN") {
                         .Some(e) if !e.is_empty() => e.clone(),
-                        _ => "implementations/swift-cpp/.build/release/scour",
+                        _ => "scour",
                     },
                 }
                 print_err_line("FATAL: scour binary not found/executable: ${shown}")
