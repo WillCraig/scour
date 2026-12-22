@@ -600,3 +600,21 @@ pub fn rel_to_home(home: str, path: str) -> str {
     if p.starts_with("${h}/") { return p[h.len() + 1..p.len()].clone() }
     p
 }
+
+pub fn chmod755_h(path: str) -> bool needs { std.os.Libc } {
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.os.open(path.clone(), std.os.O_RDONLY, 0u32)?) } catch { std.os.Errno { .. } => .None }
+    match fd_opt {
+        .Some(fd) => {
+            let raw = std.os.into_raw(move fd)
+            let ok = try { std.os.fchmod(raw, 493u32)?; true } catch { std.os.Errno { .. } => false }
+            std.os.close_quiet(std.os.from_raw(raw))
+            ok
+        }
+        .None => false,
+    }
+}
+
+
+pub fn read_text_h(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+}

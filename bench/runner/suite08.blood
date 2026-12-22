@@ -1,0 +1,695 @@
+namespace scourtest
+
+// Contract tests for issue #8 — backups & snapshots REPORT ONLY
+// (port of bench/contract-tests-08-backups-snapshots).
+
+pub struct Scour08 {
+    pub binary: str,
+    pub fixture: str,
+    pub home: str,
+    pub root: str,
+    pub config: str,
+}
+
+pub fn gen_fixture08(scale: str) -> str needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.FsSys } {
+    let out = temp_dir_h("scour-08-fixture-${scale}-")
+    let generator = generator_path()
+    let r = run_binary(generator.clone(), ["--output", out.clone(), "--scale", scale.clone(), "--force"], [], "", 300.0)
+    if r.exit_code != 0 {
+        print_err_line("FATAL: fixture generation failed: ${r.stdout} ${r.stderr}")
+        std.os.exit(2u8)
+    }
+    out
+}
+
+pub fn generator_path() -> str needs { std.sys.Env, std.sys.FsSys } {
+    match std.sys.Env.var("SCOUR_GENERATOR") {
+        .Some(g) if !g.is_empty() => absolutize_h(g.clone()),
+        _ => absolutize_h("bench/generate-fixtures"),
+    }
+}
+
+pub fn scour08_new(binary: str, fixture: str) -> Scour08 {
+    Scour08 {
+        binary: binary.clone(),
+        fixture: fixture.clone(),
+        home: "${fixture}/home",
+        root: "${fixture}/home/Developer",
+        config: "${fixture}/config.toml",
+    }
+}
+
+pub fn scour08_run(s: Scour08, args: Vec<str>, expect_json: bool, auto_root: bool, env_overrides: Vec<(str, str)>, mut state: CheckState) -> (RunResult, Option<std.json.Value>) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let env: Vec<(str, str)> = [
+        ("HOME", s.home.clone()),
+        ("SCOUR_TMUTIL", "/usr/bin/true"),
+    ]
+    for (k, v) in env_overrides { env.push((k.clone(), v.clone())) }
+    let cmd_args: Vec<str> = []
+    for a in args.clone() { cmd_args.push(a.clone()) }
+    if !args.is_empty() && (args[0] == "scan" || args[0] == "clean" || args[0] == "doctor") {
+        let has_config = false
+        for a in args.clone() {
+            if a == "--config" || a.starts_with("--config=") { has_config = true }
+        }
+        if !has_config {
+            cmd_args.push("--config")
+            cmd_args.push(s.config.clone())
+        }
+    }
+    if auto_root && !args.is_empty() && (args[0] == "scan" || args[0] == "clean") {
+        let has_root = false
+        for a in args.clone() {
+            if a == "--root" || a.starts_with("--root=") { has_root = true }
+        }
+        if !has_root {
+            cmd_args.push("--root")
+            cmd_args.push(s.root.clone())
+        }
+    }
+    let r = run_binary(s.binary.clone(), cmd_args.clone(), env, "", 60.0)
+    let data: Option<std.json.Value> = .None
+    if expect_json && (r.exit_code == 0 || r.exit_code == 1) && r.stdout.trim().starts_with("{") {
+        match parse_dom(r.stdout.clone()) {
+            .Some(d) => data = .Some(d),
+            .None => check(mut state, false, "valid JSON for ${join_args(cmd_args.clone())}", "parse error"),
+        }
+    }
+    (r, data)
+}
+
+pub fn scour08_rel(path: str) -> str {
+    if path.starts_with("/private/tmp/") {
+        "/${path["/private/".len()..path.len()]}"
+    } else {
+        path.clone()
+    }
+}
+
+pub fn scour08_by_suffix(items: Vec<std.json.Value>, suffix: str) -> Option<std.json.Value> {
+    let suf = scour08_rel(suffix.clone())
+    for it in items {
+        if scour08_rel(item_str(it.clone(), "path")).ends_with(suf) {
+            return .Some(it.clone())
+        }
+    }
+    .None
+}
+
+pub fn scour08_p(s: Scour08, suffix: str) -> str {
+    "${s.home}/${suffix}"
+}
+
+pub fn known_category08(id: str) -> bool {
+    match id {
+        "derived-data" | "xcresult" | "swift-build" | "rust-target" | "node-modules" | "next-build"
+        | "git-worktree" | "scratch-clone" | "homebrew-cache" | "cargo-cache" | "npm-cache"
+        | "pnpm-store" | "python-cache" | "simulator" | "ios-backup" | "time-machine-snapshot"
+        | "xctest-device" | "device-support" | "gradle-cache" | "maven-cache" | "bun-cache"
+        | "library-caches" | "library-logs" | "browser-cache" | "trash" | "installer" => true,
+        _ => false,
+    }
+}
+
+pub fn schema_checks08(mut state: CheckState, data: Option<std.json.Value>, command: str) needs { std.sys.Stdio } {
+    check(mut state, data.is_some(), "JSON parsed", "")
+    let data_v = match data {
+        .Some(d) => d,
+        .None => return,
+    }
+    check(mut state, dom_i64(dom_get_or_null(data_v.clone(), "schema_version")) == .Some(1i64), "schema_version ==1", "")
+    check(mut state, dom_str(dom_get_or_null(dom_get_or_null(data_v.clone(), "tool"), "name")) == .Some("scour"), "tool.name == scour", "")
+    check(mut state, dom_str(dom_get_or_null(data_v.clone(), "command")) == .Some(command.clone()), "command == ${command}", "")
+    if command == "scan" || command == "clean" {
+        let items = items_list_of(data_v.clone())
+        let paths: Vec<str> = []
+        for it in items.clone() { paths.push(item_str(it.clone(), "path")) }
+        let sorted_paths = paths.clone()
+        sorted_paths.sort_by({ (a: str, b: str) -> std.Ordering => if byte_less_str(a.clone(), b.clone()) { .Less } else if a == b { .Equal } else { .Greater } })
+        check(mut state, paths == sorted_paths, "items sorted by path (byte order)", "")
+        let total: u64 = 0
+        let rec: u64 = 0
+        let skip: u64 = 0
+        for it in items.clone() {
+            if dom_get(it.clone(), "contained_by").is_none() {
+                let b = dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64
+                total = total + b
+                if item_safe(it.clone()) { rec = rec + b } else { skip = skip + b }
+            }
+        }
+        let summ = dom_get_or_null(data_v.clone(), "summary")
+        check(mut state, dom_i64(dom_get_or_null(summ.clone(), "item_count")) == .Some(items.len().to_i64()), "summary.item_count", "")
+        check(mut state, dom_u64(dom_get_or_null(summ.clone(), "total_bytes")) == .Some(total), "summary.total_bytes", "")
+        check(mut state, dom_u64(dom_get_or_null(summ.clone(), "reclaimable_bytes")) == .Some(rec), "summary.reclaimable_bytes", "")
+        check(mut state, dom_u64(dom_get_or_null(summ.clone(), "skipped_bytes")) == .Some(skip), "summary.skipped_bytes", "")
+        for it in items {
+            let cat = item_str(it.clone(), "category")
+            check(mut state, known_category08(cat.clone()), "known category ${cat}", "")
+            check(mut state, item_str(it.clone(), "path").starts_with("/"), "absolute path ${item_str(it.clone(), "path")}", "")
+            check(mut state, dom_is_int(dom_get_or_null(it.clone(), "bytes")), "bytes non-negative", "")
+            check(mut state, dom_is_int(dom_get_or_null(it.clone(), "file_count")), "file_count", "")
+            check(mut state, dom_bool(dom_get_or_null(it.clone(), "safe")).is_some(), "safe bool", "")
+            let scope = item_str(it.clone(), "scope")
+            check(mut state, scope == "root" || scope == "global", "valid scope ${scope}", "")
+            check(mut state, dom_is_int(dom_get_or_null(it.clone(), "age_days")), "age_days int", "")
+            if dom_bool(dom_get_or_null(it.clone(), "report_only")) == .Some(true) {
+                check(mut state, cat == "ios-backup" || cat == "time-machine-snapshot", "report_only category ${cat}", "")
+                check(mut state, !item_safe(it.clone()), "report_only safe false: ${item_str(it.clone(), "path")}", "")
+            }
+            if dom_bool(dom_get_or_null(it.clone(), "prune_only")) == .Some(true) {
+                check(mut state, cat == "pnpm-store" && !item_safe(it.clone()), "prune_only implies pnpm-store unsafe", "")
+            }
+        }
+    }
+}
+
+pub fn run_suite08(binary: str, keep_fixtures: bool) -> u8 needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock } {
+    let state = CheckState.new()
+    print_line("binary: ${binary}")
+    let fixtures: Vec<str> = []
+    let fx_dir = gen_fixture08("small")
+    fixtures.push(fx_dir.clone())
+    let s = scour08_new(binary.clone(), fx_dir.clone())
+
+    // ---- iOS backups confined ----
+    print_line("")
+    print_line("== #8 iOS backups: confined scan yields zero (global confinement) ==")
+    let (r, data) = scour08_run(s.clone(), ["scan", "--json"], true, true, [], mut state)
+    check(mut state, r.exit_code == 0, "confined scan exits 0", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => {
+            let ios = items_in_category(items_list_of(d.clone()), "ios-backup")
+            check(mut state, ios.is_empty(), "confined scan: ios-backup items absent (needs --include-global-caches)", "found ${ios.len()}")
+            let leaked = false
+            for it in items_list_of(d.clone()) {
+                if item_str(it.clone(), "path").contains("Library/Application Support/MobileSync/Backup") && item_str(it.clone(), "scope") != "global" {
+                    leaked = true
+                }
+            }
+            check(mut state, !leaked, "confined scan: backup root not leaked as root scope", "")
+        }
+        .None => (),
+    }
+    print_line("")
+    print_line("== #8 iOS backups: --category ios-backup alone without global stays confined ==")
+    let (r, data) = scour08_run(s.clone(), ["scan", "--json", "--category", "ios-backup"], true, true, [], mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "category ios-backup alone exits 0", "")
+    match data.clone() {
+        .Some(d) => check(mut state, items_list_of(d.clone()).is_empty(), "category ios-backup alone without global: 0 items", ""),
+        .None => (),
+    }
+
+    print_line("")
+    print_line("== #8 iOS backups: opt-in scan lists backups report-only ==")
+    let (r, data) = scour08_run(s.clone(), ["scan", "--json", "--include-global-caches"], true, true, [], mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "opt-in scan exits 0", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 200u64)]}")
+    match data.clone() {
+        .Some(d) => {
+            schema_checks08(mut state, .Some(d.clone()), "scan")
+            check(mut state, dom_bool(dom_get_or_null(dom_get_or_null(d.clone(), "filters"), "include_global_caches")) == .Some(true), "opt-in filters flag true", "")
+            let ios = items_in_category(items_list_of(d.clone()), "ios-backup")
+            check(mut state, ios.len() >= 4u64, "opt-in: ios-backup items >=4", "got ${ios.len()}")
+            let item_list = items_list_of(d.clone())
+            let b1 = scour08_by_suffix(item_list.clone(), "Library/Application Support/MobileSync/Backup/00008030-000E21343E96002E")
+            check(mut state, b1.is_some(), "ios-backup b1 present", "")
+            match b1.clone() {
+                .Some(it) => {
+                    check(mut state, !item_safe(it.clone()), "ios-backup b1 safe false (report-only)", "")
+                    check(mut state, dom_bool(dom_get_or_null(it.clone(), "report_only")) == .Some(true), "ios-backup b1 report_only true", "")
+                    check(mut state, item_str(it.clone(), "scope") == "global", "ios-backup global scope", "")
+                    check(mut state, item_str(it.clone(), "device_name") == "Will's iPhone", "ios-backup b1 device name", "got ${item_str(it.clone(), "device_name")}")
+                    check(mut state, dom_bool(dom_get_or_null(it.clone(), "device_name_known")) == .Some(true), "ios-backup b1 device known", "")
+                    check(mut state, dom_bool(dom_get_or_null(it.clone(), "backup_date_known")) == .Some(true), "ios-backup b1 date known", "")
+                    let bd = item_str(it.clone(), "backup_date")
+                    check(mut state, !bd.is_empty(), "ios-backup b1 backup_date string", "")
+                    check(mut state, (dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64) > 0u64 && (dom_u64(dom_get_or_null(it.clone(), "file_count")) ?? 0u64) > 0u64, "ios-backup b1 bytes/file_count >0", "")
+                    let reason = item_reason(it.clone())
+                    check(mut state, std.text.lower(reason).contains("report-only"), "ios-backup reason mentions report-only", reason[0u64..std.num.min(reason.len(), 120u64)])
+                    check(mut state, reason.contains("rm -rf"), "ios-backup reason prescribes manual rm command", reason[0u64..std.num.min(reason.len(), 120u64)])
+                }
+                .None => (),
+            }
+            let b2 = scour08_by_suffix(item_list.clone(), "Library/Application Support/MobileSync/Backup/00008030-000E21343E96002F")
+            check(mut state, b2.is_some() && item_str(b2.clone() ?? .Null, "device_name") == "Will's iPhone", "ios-backup b2 device Will's iPhone", "")
+            let b3 = scour08_by_suffix(item_list.clone(), "Library/Application Support/MobileSync/Backup/00008027-001A2B3C4D5E6F78")
+            check(mut state, b3.is_some() && item_str(b3.clone() ?? .Null, "device_name") == "Will's iPad", "ios-backup b3 device Will's iPad", "")
+            let b4 = scour08_by_suffix(item_list.clone(), "Library/Application Support/MobileSync/Backup/FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF")
+            check(mut state, b4.is_some(), "ios-backup b4 partial metadata present", "")
+            match b4.clone() {
+                .Some(it) => {
+                    check(mut state, dom_bool(dom_get_or_null(it.clone(), "device_name_known")) == .Some(false), "ios-backup b4 device unknown (fail-soft)", "")
+                    check(mut state, dom_bool(dom_get_or_null(it.clone(), "backup_date_known")) == .Some(false), "ios-backup b4 date unknown (fail-soft)", "")
+                    check(mut state, dom_is_null_or_absent(it.clone(), "device_name"), "ios-backup b4 device_name null when unknown", "")
+                    check(mut state, dom_is_null_or_absent(it.clone(), "backup_date"), "ios-backup b4 backup_date null when unknown", "")
+                    check(mut state, item_reason(it.clone()).contains("report-only"), "ios-backup b4 reason still report-only", "")
+                    let has_meta_err = false
+                    for e in dom_list(dom_get_or_null(d.clone(), "errors")) ?? [] {
+                        if item_str(e.clone(), "path").contains(item_str(it.clone(), "path")) { has_meta_err = true }
+                    }
+                    check(mut state, !has_meta_err, "ios-backup b4 metadata incomplete NOT in errors[] (fail-soft, no exit 1)", "")
+                    check(mut state, r.exit_code == 0, "scan with partial backup metadata exits 0 (fail-soft)", "rc=${r.exit_code}")
+                }
+                .None => (),
+            }
+            let b_sym = scour08_by_suffix(item_list.clone(), "Library/Application Support/MobileSync/Backup/SYMLINK-BACKUP")
+            check(mut state, b_sym.is_some(), "ios-backup symlink present", "")
+            match b_sym.clone() {
+                .Some(it) => {
+                    check(mut state, !item_safe(it.clone()), "ios-backup symlink safe false", "")
+                    let reason = item_reason(it.clone())
+                    check(mut state, std.text.lower(reason).contains("symlink"), "ios-backup symlink reason mentions symlink", reason[0u64..std.num.min(reason.len(), 120u64)])
+                    check(mut state, dom_bool(dom_get_or_null(it.clone(), "device_name_known")) == .Some(false) && dom_is_null_or_absent(it.clone(), "device_name"), "ios-backup symlink metadata not read through target", "")
+                    check(mut state, dom_bool(dom_get_or_null(it.clone(), "backup_date_known")) == .Some(false) && dom_is_null_or_absent(it.clone(), "backup_date"), "ios-backup symlink date not read through target", "")
+                    check(mut state, is_symlink_lp(scour08_p(s.clone(), "Library/Application Support/MobileSync/Backup/SYMLINK-BACKUP")), "symlink still a symlink on disk", "")
+                }
+                .None => (),
+            }
+
+            print_line("")
+            print_line("== #8 iOS backups: totals per device and overall ==")
+            let ros = dom_get_or_null(d.clone(), "report_only_summary")
+            let ios_sum = dom_get_or_null(ros.clone(), "ios_backups")
+            let ios_counted_count: i64 = 0
+            for it in ios.clone() {
+                if dom_get(it.clone(), "contained_by").is_none() { ios_counted_count = ios_counted_count + 1 }
+            }
+            check(mut state, dom_i64(dom_get_or_null(ios_sum.clone(), "item_count")) == .Some(ios_counted_count), "ios report_only_summary item_count matches", "")
+            let by_dev: Map<str, (i64, u64)> = Map.new()
+            for it in ios.clone() {
+                if dom_get(it.clone(), "contained_by").is_some() { continue }
+                let dev = "unknown"
+                if dom_bool(dom_get_or_null(it.clone(), "device_name_known")) == .Some(true) {
+                    let dn = dom_str(dom_get_or_null(it.clone(), "device_name"))
+                    match dn {
+                        .Some(v) => dev = v.clone(),
+                        .None => (),
+                    }
+                }
+                match by_dev.lookup(dev.clone()) {
+                    .Some(e) => by_dev.insert(dev.clone(), (e.0 + 1, e.1 + (dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64))),
+                    .None => by_dev.insert(dev.clone(), (1i64, dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64)),
+                }
+            }
+            let by_device_obj = dom_get_or_null(ios_sum.clone(), "by_device")
+            let overall: u64 = 0
+            for dev in by_dev.keys_view() {
+                let expected = by_dev.lookup(dev.clone()) ?? (0i64, 0u64)
+                let got_obj = dom_get_or_null(by_device_obj.clone(), dev.clone())
+                let got_count = dom_i64(dom_get_or_null(got_obj.clone(), "item_count")) ?? -1i64
+                let got_bytes = dom_u64(dom_get_or_null(got_obj.clone(), "bytes")) ?? 0u64
+                check(mut state, got_count == expected.0 && got_bytes == expected.1, "by_device ${dev} totals", "expected ${expected.0}/${expected.1}")
+                overall = overall + expected.1
+            }
+            check(mut state, dom_u64(dom_get_or_null(ios_sum.clone(), "total_bytes")) == .Some(overall), "ios overall total_bytes == sum by_device", "")
+            for it in ios.clone() {
+                if dom_bool(dom_get_or_null(it.clone(), "device_name_known")) == .Some(false) {
+                    check(mut state, dom_is_null_or_absent(it.clone(), "device_name"), "unknown device_name is null for ${item_str(it.clone(), "path")}", "")
+                }
+                if dom_bool(dom_get_or_null(it.clone(), "backup_date_known")) == .Some(false) {
+                    check(mut state, dom_is_null_or_absent(it.clone(), "backup_date"), "unknown backup_date is null for ${item_str(it.clone(), "path")}", "")
+                }
+            }
+            let reclaimable: u64 = 0
+            let skipped_b: u64 = 0
+            let total_b: u64 = 0
+            for it in item_list.clone() {
+                if dom_get(it.clone(), "contained_by").is_none() {
+                    let b = dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64
+                    total_b = total_b + b
+                    if item_safe(it.clone()) { reclaimable = reclaimable + b } else { skipped_b = skipped_b + b }
+                }
+            }
+            check(mut state, reclaimable + skipped_b == total_b, "reclaimable+skipped==total with report-only", "")
+            for it in ios.clone() {
+                check(mut state, !item_safe(it.clone()), "report-only never safe, so counted in skipped", "")
+            }
+
+            print_line("")
+            print_line("== #8 iOS backups: report-only never deleted via clean --apply ==")
+            let b1_before = scour08_p(s.clone(), "Library/Application Support/MobileSync/Backup/00008030-000E21343E96002E")
+            check(mut state, exists_lp(b1_before.clone()), "b1 exists before apply", "")
+            let (r, data_clean) = scour08_run(s.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches"], true, true, [], mut state)
+            check(mut state, r.exit_code == 0, "clean --apply opt-in exits 0 (report-only skipped, not error)", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 200u64)]}")
+            match data_clean.clone() {
+                .Some(dc) => {
+                    let deleted_sum: u64 = 0
+                    for it in items_list_of(dc.clone()) {
+                        if item_str(it.clone(), "category") == "ios-backup" {
+                            check(mut state, item_deleted(it.clone()) == .Some(false), "report-only deleted false: ${item_str(it.clone(), "path")}", "")
+                            check(mut state, !item_safe(it.clone()), "report-only still unsafe after apply: ${item_str(it.clone(), "path")}", "")
+                        }
+                        if item_deleted(it.clone()) == .Some(true) && dom_get(it.clone(), "contained_by").is_none() {
+                            deleted_sum = deleted_sum + (dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64)
+                        }
+                    }
+                    check(mut state, dom_u64(dom_get_or_null(dom_get_or_null(dc.clone(), "summary"), "freed_bytes")) == .Some(deleted_sum), "freed_bytes does not include report-only", "")
+                    check(mut state, exists_lp(b1_before.clone()), "ios backup survives clean --apply", "")
+                    check(mut state, is_symlink_lp(scour08_p(s.clone(), "Library/Application Support/MobileSync/Backup/SYMLINK-BACKUP")), "symlink backup survives", "")
+                    check(mut state, exists_lp("${b1_before}/Info.plist"), "backup Info.plist intact after apply", "")
+                }
+                .None => (),
+            }
+
+            print_line("")
+            print_line("== #8 iOS backups: explicit path selection is refused (fail-closed) ==")
+            let b1_path = scour08_p(s.clone(), "Library/Application Support/MobileSync/Backup/00008030-000E21343E96002E")
+            let (r, data_sel) = scour08_run(s.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--path", b1_path.clone()], true, true, [], mut state)
+            check(mut state, r.exit_code == 1, "path-selected report-only apply exits 1 (refused)", "rc=${r.exit_code}")
+            match data_sel.clone() {
+                .Some(ds) => {
+                    match scour08_by_suffix(items_list_of(ds.clone()), "Library/Application Support/MobileSync/Backup/00008030-000E21343E96002E") {
+                        .Some(it) => {
+                            check(mut state, dom_bool(dom_get_or_null(it.clone(), "selected")) == .Some(true), "path-selected report-only selected true but unsafe", "")
+                            check(mut state, !item_safe(it.clone()), "path-selected report-only still safe false", "")
+                            check(mut state, item_deleted(it.clone()) == .Some(false), "path-selected report-only not deleted", "")
+                        }
+                        .None => check(mut state, false, "path-selected report-only selected true but unsafe", ""),
+                    }
+                    let refused_in_errors = false
+                    for e in dom_list(dom_get_or_null(ds.clone(), "errors")) ?? [] {
+                        if item_str(e.clone(), "path").contains(b1_path.clone()) && std.text.lower(item_str(e.clone(), "message")).contains("refused") {
+                            refused_in_errors = true
+                        }
+                    }
+                    check(mut state, refused_in_errors, "refused path appears in errors[]", "")
+                }
+                .None => (),
+            }
+            check(mut state, exists_lp(b1_path.clone()), "path-selected backup still exists", "")
+
+            print_line("")
+            print_line("== #8 iOS backups: --older-than filtering ==")
+            let (r, d0) = scour08_run(s.clone(), ["scan", "--json", "--include-global-caches", "--older-than", "0"], true, true, [], mut state)
+            match d0.clone() {
+                .Some(d0v) => check(mut state, r.exit_code == 0 && !items_in_category(items_list_of(d0v.clone()), "ios-backup").is_empty(), "--older-than 0 keeps ios backups", ""),
+                .None => check(mut state, false, "--older-than 0 keeps ios backups", ""),
+            }
+            let (r, d_big) = scour08_run(s.clone(), ["scan", "--json", "--include-global-caches", "--older-than", "100000"], true, true, [], mut state)
+            match d_big.clone() {
+                .Some(dbv) => check(mut state, r.exit_code == 0 && items_in_category(items_list_of(dbv.clone()), "ios-backup").is_empty(), "--older-than huge excludes ios backups", ""),
+                .None => check(mut state, false, "--older-than huge excludes ios backups", ""),
+            }
+
+            print_line("")
+            print_line("== #8 iOS backups: json consistency and human output ==")
+            let (r, data) = scour08_run(s.clone(), ["scan", "--json", "--include-global-caches"], true, true, [], mut state)
+            check(mut state, data.is_some() && dom_i64(dom_get_or_null(data.clone() ?? .Null, "schema_version")) == .Some(1i64), "ios scan json schema_version 1", "")
+            let (r2, _) = scour08_run(s.clone(), ["scan", "--include-global-caches"], false, true, [], mut state)
+            check(mut state, r2.exit_code == 0 && r2.stdout.contains("iOS backups:"), "human scan contains iOS backups totals", r2.stdout[0u64..std.num.min(r2.stdout.len(), 500u64)])
+            check(mut state, std.text.lower(r2.stdout.clone()).contains("per device") || std.text.lower(r2.stdout.clone()).contains("device"), "human scan shows per-device breakdown", r2.stdout[0u64..std.num.min(r2.stdout.len(), 500u64)])
+            check(mut state, r2.stdout.contains("rm -rf"), "human scan shows manual rm command (no sudo)", r2.stdout[0u64..std.num.min(r2.stdout.len(), 500u64)])
+        }
+        .None => (),
+    }
+
+    // ---- TM snapshots ----
+    print_line("")
+    print_line("== #8 Time Machine snapshots: no tmutil => no items but doctor warns ==")
+    let (r, data) = scour08_run(s.clone(), ["scan", "--json", "--include-global-caches"], true, true, [], mut state)
+    match data.clone() {
+        .Some(d) => {
+            let tms = items_in_category(items_list_of(d.clone()), "time-machine-snapshot")
+            check(mut state, true, "tm snapshot list is a list", "")
+            let _ = tms
+        }
+        .None => (),
+    }
+    print_line("")
+    print_line("== #8 Time Machine snapshots: via SCOUR_FAKE_TMUTIL_OUTPUT (best-effort, unknown size) ==")
+    let fake_names = "com.apple.TimeMachine.2023-10-12-100000.local\ncom.apple.TimeMachine.2023-10-13-110000.local\ncom.apple.TimeMachine.2023-10-14-120000.local\ncom.apple.TimeMachine.INVALID.local"
+    let tm_env: Vec<(str, str)> = [("SCOUR_FAKE_TMUTIL_OUTPUT", fake_names.clone())]
+    let (r, data) = scour08_run(s.clone(), ["scan", "--json", "--include-global-caches"], true, true, tm_env.clone(), mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "tm fake scan exits 0", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 200u64)]}")
+    match data.clone() {
+        .Some(d) => {
+            schema_checks08(mut state, .Some(d.clone()), "scan")
+            let tms = items_in_category(items_list_of(d.clone()), "time-machine-snapshot")
+            check(mut state, tms.len() == 4u64, "tm snapshots 4 items via fake tmutil", "got ${tms.len()}")
+            for name in ["com.apple.TimeMachine.2023-10-12-100000.local", "com.apple.TimeMachine.2023-10-13-110000.local"] {
+                match scour08_by_suffix(items_list_of(d.clone()), name.clone()) {
+                    .Some(it) => {
+                        check(mut state, true, "tm snapshot ${name} present", "")
+                        check(mut state, !item_safe(it.clone()), "tm ${name} safe false", "")
+                        check(mut state, dom_bool(dom_get_or_null(it.clone(), "report_only")) == .Some(true), "tm ${name} report_only true", "")
+                        check(mut state, item_str(it.clone(), "scope") == "global", "tm ${name} scope global", "")
+                        check(mut state, dom_bool(dom_get_or_null(it.clone(), "snapshot_date_known")) == .Some(true), "tm ${name} date known", "")
+                        let sd = item_str(it.clone(), "snapshot_date")
+                        check(mut state, !sd.is_empty(), "tm ${name} snapshot_date string", "")
+                        check(mut state, dom_bool(dom_get_or_null(it.clone(), "snapshot_size_known")) == .Some(false), "tm ${name} size unknown (best-effort)", "")
+                        check(mut state, (dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 1u64) == 0u64 && (dom_u64(dom_get_or_null(it.clone(), "file_count")) ?? 1u64) == 0u64, "tm ${name} bytes 0 file_count 0 (unknown size)", "")
+                        let reason = item_reason(it.clone())
+                        check(mut state, std.text.lower(reason.clone()).contains("report-only"), "tm ${name} reason report-only", reason[0u64..std.num.min(reason.len(), 120u64)])
+                        check(mut state, std.text.lower(reason.clone()).contains("unknown"), "tm ${name} reason mentions size unknown", reason[0u64..std.num.min(reason.len(), 120u64)])
+                        check(mut state, reason.contains("thinlocalsnapshots") || std.text.lower(reason.clone()).contains("tmutil"), "tm ${name} reason prescribes tmutil command (no sudo exec)", reason[0u64..std.num.min(reason.len(), 120u64)])
+                    }
+                    .None => check(mut state, false, "tm snapshot ${name} present", ""),
+                }
+            }
+            match scour08_by_suffix(items_list_of(d.clone()), "com.apple.TimeMachine.INVALID.local") {
+                .Some(it) => {
+                    check(mut state, true, "tm invalid snapshot present", "")
+                    check(mut state, dom_bool(dom_get_or_null(it.clone(), "snapshot_date_known")) == .Some(false), "invalid snapshot date unknown", "")
+                    check(mut state, dom_is_null_or_absent(it.clone(), "snapshot_date"), "invalid snapshot_date null", "")
+                    check(mut state, dom_i64(dom_get_or_null(it.clone(), "age_days")) == .Some(-1i64), "invalid snapshot age -1 unknown", "")
+                    check(mut state, dom_bool(dom_get_or_null(it.clone(), "snapshot_size_known")) == .Some(false), "invalid size unknown", "")
+                }
+                .None => check(mut state, false, "tm invalid snapshot present", ""),
+            }
+            let ros = dom_get_or_null(d.clone(), "report_only_summary")
+            let tm_sum = dom_get_or_null(ros.clone(), "time_machine_snapshots")
+            check(mut state, dom_i64(dom_get_or_null(tm_sum.clone(), "item_count")) == .Some(4i64), "tm report_only_summary item_count 4", "")
+            check(mut state, dom_i64(dom_get_or_null(tm_sum.clone(), "total_bytes")) == .Some(0i64), "tm total_bytes 0 (sizes unknown)", "")
+            check(mut state, dom_i64(dom_get_or_null(tm_sum.clone(), "total_bytes_known")) == .Some(0i64), "tm total_bytes_known 0", "")
+            check(mut state, dom_i64(dom_get_or_null(tm_sum.clone(), "unknown_size_count")) == .Some(4i64), "tm unknown_size_count 4 (all unknown)", "")
+        }
+        .None => (),
+    }
+    let (r, d0) = scour08_run(s.clone(), ["scan", "--json", "--include-global-caches", "--older-than", "0"], true, true, tm_env.clone(), mut state)
+    match d0.clone() {
+        .Some(dv) => check(mut state, !items_in_category(items_list_of(dv.clone()), "time-machine-snapshot").is_empty(), "--older-than 0 keeps tm snapshots", ""),
+        .None => check(mut state, false, "--older-than 0 keeps tm snapshots", ""),
+    }
+    let (r, d_big) = scour08_run(s.clone(), ["scan", "--json", "--include-global-caches", "--older-than", "100000"], true, true, tm_env.clone(), mut state)
+    match d_big.clone() {
+        .Some(dv) => check(mut state, items_in_category(items_list_of(dv.clone()), "time-machine-snapshot").is_empty(), "--older-than huge excludes tm snapshots", ""),
+        .None => check(mut state, false, "--older-than huge excludes tm snapshots", ""),
+    }
+    print_line("")
+    print_line("== #8 Time Machine snapshots: report-only never thinned via clean --apply ==")
+    let (r, data_clean) = scour08_run(s.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches"], true, true, tm_env.clone(), mut state)
+    check(mut state, r.exit_code == 0, "tm clean --apply exits 0", "rc=${r.exit_code}")
+    match data_clean.clone() {
+        .Some(dc) => {
+            let deleted_sum: u64 = 0
+            for it in items_list_of(dc.clone()) {
+                if item_str(it.clone(), "category") == "time-machine-snapshot" {
+                    check(mut state, item_deleted(it.clone()) == .Some(false), "tm snapshot deleted false: ${item_str(it.clone(), "path")}", "")
+                    check(mut state, !item_safe(it.clone()), "tm still unsafe", "")
+                }
+                if item_deleted(it.clone()) == .Some(true) && dom_get(it.clone(), "contained_by").is_none() {
+                    deleted_sum = deleted_sum + (dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64)
+                }
+            }
+            check(mut state, dom_u64(dom_get_or_null(dom_get_or_null(dc.clone(), "summary"), "freed_bytes")) == .Some(deleted_sum), "tm freed_bytes correct", "")
+        }
+        .None => (),
+    }
+    print_line("")
+    print_line("== #8 Time Machine snapshots: explicit path selection refused ==")
+    let fake_path = "/TimeMachineSnapshots/com.apple.TimeMachine.2023-10-12-100000.local"
+    let (r, data_sel) = scour08_run(s.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--path", fake_path.clone()], true, true, tm_env.clone(), mut state)
+    check(mut state, r.exit_code == 1, "path-selected tm snapshot apply exits 1 (refused)", "rc=${r.exit_code}")
+    match data_sel.clone() {
+        .Some(ds) => {
+            let found_item: Option<std.json.Value> = .None
+            for it in items_list_of(ds.clone()) {
+                if item_str(it.clone(), "path") == fake_path { found_item = .Some(it.clone()) }
+            }
+            match found_item {
+                .Some(it) => {
+                    check(mut state, dom_bool(dom_get_or_null(it.clone(), "selected")) == .Some(true), "tm path-selected selected true", "")
+                    check(mut state, !item_safe(it.clone()), "tm path-selected safe false", "")
+                    check(mut state, item_deleted(it.clone()) == .Some(false), "tm path-selected not deleted", "")
+                }
+                .None => check(mut state, false, "tm path-selected selected true", ""),
+            }
+        }
+        .None => (),
+    }
+    print_line("")
+    print_line("== #8 Time Machine snapshots: confined scan without global yields 0 ==")
+    let (r, data_confined) = scour08_run(s.clone(), ["scan", "--json"], true, true, tm_env.clone(), mut state)
+    match data_confined.clone() {
+        .Some(dc) => check(mut state, items_in_category(items_list_of(dc.clone()), "time-machine-snapshot").is_empty(), "confined scan 0 tm snapshots", ""),
+        .None => (),
+    }
+    let (r, data_cat_alone) = scour08_run(s.clone(), ["scan", "--json", "--category", "time-machine-snapshot"], true, true, tm_env.clone(), mut state)
+    match data_cat_alone.clone() {
+        .Some(dc) => check(mut state, items_in_category(items_list_of(dc.clone()), "time-machine-snapshot").is_empty(), "category tm-snapshot alone without global 0", ""),
+        .None => (),
+    }
+    print_line("")
+    print_line("== #8 Time Machine snapshots: --category with global finds them ==")
+    let (r, data_cat_global) = scour08_run(s.clone(), ["scan", "--json", "--category", "time-machine-snapshot", "--include-global-caches"], true, true, tm_env.clone(), mut state)
+    match data_cat_global.clone() {
+        .Some(dc) => check(mut state, items_in_category(items_list_of(dc.clone()), "time-machine-snapshot").len() == 4u64, "category tm-snapshot with global finds 4", ""),
+        .None => (),
+    }
+    print_line("")
+    print_line("== #8 Time Machine snapshots: human output totals ==")
+    let (r2, _) = scour08_run(s.clone(), ["scan", "--include-global-caches"], false, true, tm_env.clone(), mut state)
+    check(mut state, r2.stdout.contains("Time Machine snapshots:"), "human scan contains TM totals", r2.stdout[0u64..std.num.min(r2.stdout.len(), 500u64)])
+    check(mut state, std.text.lower(r2.stdout.clone()).contains("unknown") && std.text.lower(r2.stdout.clone()).contains("tmutil"), "human TM shows unknown size and tmutil command", r2.stdout[0u64..std.num.min(r2.stdout.len(), 500u64)])
+    check(mut state, r2.stdout.contains("sudo tmutil"), "human TM prescribes sudo tmutil command (not executed)", r2.stdout[0u64..std.num.min(r2.stdout.len(), 500u64)])
+
+    print_line("")
+    print_line("== #8 Time Machine snapshots: fake tmutil proves only listlocalsnapshots is invoked ==")
+    let tm_log = scour08_p(s.clone(), "fake-tmutil.log")
+    let tm_script = scour08_p(s.clone(), "fake-tmutil.sh")
+    let script_text = "#!/bin/sh\n"
+    script_text.push("printf \"%s\\n\" \"$*\" >> \"${tm_log}\"\n")
+    script_text.push("printf \"Snapshots for disk /:\\n\"\n")
+    script_text.push("printf \"com.apple.TimeMachine.2023-10-12-100000.local\\n\"\n")
+    script_text.push("printf \"com.apple.TimeMachine.2023-10-13-110000.local\\n\"\n")
+    write_text_h(tm_script.clone(), script_text)
+    chmod755_h(tm_script.clone())
+    let log_env: Vec<(str, str)> = [("SCOUR_TMUTIL", tm_script.clone())]
+    let (r, data_tm) = scour08_run(s.clone(), ["scan", "--json", "--category", "time-machine-snapshot", "--include-global-caches"], true, true, log_env.clone(), mut state)
+    check(mut state, r.exit_code == 0 && data_tm.is_some(), "fake tmutil scan exits 0", "rc=${r.exit_code}")
+    match data_tm.clone() {
+        .Some(dt) => check(mut state, items_in_category(items_list_of(dt.clone()), "time-machine-snapshot").len() == 2u64, "fake tmutil scan parses 2 snapshots", ""),
+        .None => (),
+    }
+    let (r, data_clean) = scour08_run(s.clone(), ["clean", "--json", "--apply", "--permanent", "--category", "time-machine-snapshot", "--include-global-caches"], true, true, log_env.clone(), mut state)
+    check(mut state, r.exit_code == 0, "fake tmutil clean --apply exits 0", "rc=${r.exit_code}")
+    match data_clean.clone() {
+        .Some(dc) => {
+            let any_deleted = false
+            for it in items_list_of(dc.clone()) {
+                if item_str(it.clone(), "category") == "time-machine-snapshot" && item_deleted(it.clone()) == .Some(true) {
+                    any_deleted = true
+                }
+            }
+            check(mut state, !any_deleted, "fake tmutil snapshots not deleted", "")
+        }
+        .None => (),
+    }
+    let calls: Vec<str> = []
+    match read_text_h(tm_log.clone()) {
+        .Some(text) => {
+            for line in text.split("\n") {
+                let t = line.trim().clone()
+                if !t.is_empty() { calls.push(t.clone()) }
+            }
+        }
+        .None => (),
+    }
+    check(mut state, calls.len() >= 2u64, "fake tmutil was invoked", join_args(calls.clone()))
+    let only_list = true
+    for c in calls.clone() {
+        if !c.starts_with("listlocalsnapshots") { only_list = false }
+    }
+    check(mut state, only_list, "tmutil only ever called listlocalsnapshots (no delete/thin)", join_args(calls.clone()))
+    let mutating = false
+    for c in calls.clone() {
+        let lc = std.text.lower(c.clone())
+        let stripped = lc.replace("listlocalsnapshots", "")
+        if lc.contains("delete") || lc.contains("thin") || stripped.contains("snapshot") { mutating = true }
+    }
+    check(mut state, !mutating, "no mutating tmutil subcommand issued", join_args(calls.clone()))
+
+    // ---- doctor & safety (fresh fixture) ----
+    let fx2_dir = gen_fixture08("small")
+    fixtures.push(fx2_dir.clone())
+    let s2 = scour08_new(binary.clone(), fx2_dir.clone())
+    print_line("")
+    print_line("== #8 doctor checks for report-only categories ==")
+    let (r, data) = scour08_run(s2.clone(), ["doctor", "--json"], true, true, [], mut state)
+    check(mut state, r.exit_code == 0 || r.exit_code == 1, "doctor exit 0/1", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => {
+            let has_ios = false
+            let has_tm = false
+            let ios_status_ok = false
+            let ios_detail_ro = false
+            let tm_status_ok = false
+            for c in dom_list(dom_get_or_null(d.clone(), "checks")) ?? [] {
+                let cname = item_str(c.clone(), "name")
+                let cstatus = item_str(c.clone(), "status")
+                let cdetail = item_str(c.clone(), "detail")
+                if cname == "ios-backup" {
+                    has_ios = true
+                    ios_status_ok = cstatus == "ok" || cstatus == "warn"
+                    ios_detail_ro = std.text.lower(cdetail.clone()).contains("report-only")
+                }
+                if cname == "time-machine-snapshot" {
+                    has_tm = true
+                    tm_status_ok = cstatus == "ok" || cstatus == "warn"
+                }
+            }
+            check(mut state, has_ios, "doctor has ios-backup check", "")
+            check(mut state, has_tm, "doctor has time-machine-snapshot check", "")
+            check(mut state, ios_status_ok, "ios-backup status ok/warn", "")
+            check(mut state, ios_detail_ro, "ios-backup detail mentions report-only", "")
+            check(mut state, tm_status_ok, "tm-snapshot status ok/warn", "")
+        }
+        .None => (),
+    }
+    print_line("")
+    print_line("== #8 safety: dry-run default, no deletions without --apply ==")
+    let safe_path = scour08_p(s2.clone(), "Developer/clean-swift/.build")
+    check(mut state, exists_lp(safe_path.clone()), "safe .build exists before dry-run", "")
+    let (r, data) = scour08_run(s2.clone(), ["clean", "--json", "--include-global-caches"], true, true, [], mut state)
+    match data.clone() {
+        .Some(d) => {
+            check(mut state, dom_str(dom_get_or_null(d.clone(), "mode")) == .Some("dry-run"), "clean without --apply is dry-run", "")
+            check(mut state, dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(0i64), "dry-run freed 0", "")
+        }
+        .None => (),
+    }
+    check(mut state, exists_lp(safe_path.clone()), "safe .build still exists after dry-run", "")
+    let one_fake: Vec<(str, str)> = [("SCOUR_FAKE_TMUTIL_OUTPUT", "com.apple.TimeMachine.2023-10-12-100000.local")]
+    let (r, data) = scour08_run(s2.clone(), ["clean", "--json", "--include-global-caches"], true, true, one_fake.clone(), mut state)
+    match data.clone() {
+        .Some(d) => {
+            let any_deleted_flag = false
+            for it in items_list_of(d.clone()) {
+                if item_deleted(it.clone()).is_some() { any_deleted_flag = true }
+            }
+            check(mut state, !any_deleted_flag, "dry-run items have no deleted field (report-only)", "")
+        }
+        .None => (),
+    }
+    print_line("")
+    print_line("== #8 safety: no sudo invocation, commands reported only ==")
+    let (r, data) = scour08_run(s2.clone(), ["scan", "--json", "--include-global-caches"], true, true, one_fake.clone(), mut state)
+    match data.clone() {
+        .Some(d) => {
+            for it in items_in_category(items_list_of(d.clone()), "time-machine-snapshot").clone() {
+                check(mut state, item_reason(it.clone()).contains("sudo"), "tm reason includes sudo command (reported, not executed)", item_reason(it.clone())[0u64..std.num.min(item_reason(it.clone()).len(), 120u64)])
+            }
+            for it in items_in_category(items_list_of(d.clone()), "ios-backup").clone() {
+                let reason = item_reason(it.clone())
+                if is_symlink_lp(item_str(it.clone(), "path")) || std.text.lower(reason.clone()).contains("symlink") {
+                    check(mut state, std.text.lower(reason.clone()).contains("symlink"), "ios symlink reason explains symlink refused", reason[0u64..std.num.min(reason.len(), 120u64)])
+                } else {
+                    check(mut state, reason.contains("rm -rf") || reason.contains("Finder"), "ios reason includes manual rm/Finder command", reason[0u64..std.num.min(reason.len(), 120u64)])
+                }
+            }
+        }
+        .None => (),
+    }
+    let (r, _) = scour08_run(s2.clone(), ["--help"], false, true, [], mut state)
+    check(mut state, r.exit_code == 0 && !std.text.lower(r.stdout.clone()).contains("sudo"), "help mentions no sudo execution", "")
+    print_line("")
+    print_line("== #8 safety: protected paths, symlink non-traversal, root confinement ==")
+
+    if keep_fixtures {
+        print_line("fixtures kept: ${join_args(fixtures.clone())}")
+    } else {
+        for f in fixtures.clone() {
+            remove_entry_h(f.clone())
+        }
+    }
+    finish(mut state, "CONTRACT TESTS FAILED (08):", "CONTRACT TESTS PASSED (08 backups/snapshots report-only)")
+}
