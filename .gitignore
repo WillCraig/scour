@@ -26,3 +26,6 @@ bench/results/
 .vscode/
 .zed/
 *.swp
+
+# Blood compiler cache
+.blood/
