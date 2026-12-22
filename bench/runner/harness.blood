@@ -618,3 +618,34 @@ pub fn chmod755_h(path: str) -> bool needs { std.os.Libc } {
 pub fn read_text_h(path: str) -> Option<str> needs { std.sys.Fs } {
     try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
 }
+
+pub fn utime_nofollow_h(path: str, when: i64) needs { std.os.Libc } {
+    let times = std.os.FileTimes {
+        access: std.os.Timespec { sec: when, nsec: 0 },
+        modified: std.os.Timespec { sec: when, nsec: 0 },
+    }
+    let _r = try { std.os.utimens(path.clone(), times, std.os.AT_SYMLINK_NOFOLLOW)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Age every entry (files, dirs, symlinks themselves) without following.
+pub fn age_tree_old_h(root: str, when: i64) needs { std.os.Libc, std.sys.Fs } {
+    let stack: Vec<str> = [root.clone()]
+    loop (round: u64 = 0) {
+        if stack.is_empty() { break round }
+        let dir = stack.pop() ?? ""
+        match list_names_h(dir.clone()) {
+            .Some(names) => {
+                for name in names {
+                    let child = if dir == "/" { "/${name}" } else { "${dir}/${name}" }
+                    utime_nofollow_h(child.clone(), when)
+                    if is_directory_lp(child.clone()) && !is_symlink_lp(child.clone()) {
+                        stack.push(child.clone())
+                    }
+                }
+            }
+            .None => (),
+        }
+        continue(round + 1)
+    }
+    utime_nofollow_h(root.clone(), when)
+}
