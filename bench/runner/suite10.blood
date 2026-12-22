@@ -471,7 +471,6 @@ pub fn run_suite10(binary: str, keep_fixtures: bool) -> u8 needs { std.sys.Proce
     mkdir_all_h(outside_dir.clone())
     let outside_file = "${outside_dir}/deno"
     let outside_content = ""
-    let oi: i64 = 0
     loop (oi: i64 = 0) {
         if oi >= 8192i64 { break oi }
         outside_content.push("OUTSIDE-VDM-DENO-SENTINEL-")

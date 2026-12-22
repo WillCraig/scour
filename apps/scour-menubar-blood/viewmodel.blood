@@ -40,8 +40,8 @@ pub fn clean_state_apply(mut s: CleanRunState, e: ProgressEvent) {
                 _ => (),
             }
         }
-        .Done => s.terminal_freed = e.freed_bytes.clone(),
-        .CleanCompleted => s.terminal_freed = e.freed_bytes.clone(),
+        .Done => s.terminal_freed = e.freed_bytes,
+        .CleanCompleted => s.terminal_freed = e.freed_bytes,
         .ItemDeleteStarted => s.started_count = s.started_count + 1,
         .ItemDeleted => s.deleted.push(AuditItem { path: e.path.clone() ?? "", category: e.category.clone(), bytes: e.bytes ?? 0u64, bytes_freed: e.bytes_freed ?? 0u64, verdict: "deleted", reason: .None }),
         .ItemDeleteFailed => s.failed.push(AuditItem { path: e.path.clone() ?? "", category: e.category.clone(), bytes: e.bytes ?? 0u64, bytes_freed: 0u64, verdict: "failed", reason: e.reason.clone() }),

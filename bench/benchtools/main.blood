@@ -159,7 +159,6 @@ pub fn Lcg.next_size(mut rng: Lcg) -> u64 {
 
 pub fn make_files(root: str, count: i64, mut rng: Lcg, mut total: i64) -> i64 needs { std.os.Libc } {
     mkdir_all(root)
-    let i: i64 = 0
     loop (i: i64 = 0) {
         if i >= count { break i }
         let shard = i / 1000
@@ -537,7 +536,6 @@ pub fn symlink_to(target: str, link: str) -> bool needs { std.os.Libc } {
 pub fn generate(out: str, scale_name: str, counts: ScaleCounts) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let now = now_epoch()
     let old = now - 40i64 * 86400i64
-    let recent = now - 86400i64
     let day: i64 = 86400i64
     let g = Gen { rng: Lcg { state: SEED }, total: 0, sim_state: [] }
     let home = "${out}/home"
@@ -652,7 +650,6 @@ pub fn generate(out: str, scale_name: str, counts: ScaleCounts) -> u8 needs { st
     gen_files(mut g, "${sc_old}/work", counts.misc)
     gen_files(mut g, "${sc_old}/.build", counts.misc * 2)
     let big = ""
-    let bi: i64 = 0
     loop (bi: i64 = 0) {
         if bi >= 262144i64 { break bi }
         big.push("x")
@@ -805,7 +802,6 @@ pub fn generate(out: str, scale_name: str, counts: ScaleCounts) -> u8 needs { st
     gen_files(mut g, "${ll_base}/FreshTool", counts.misc)
     set_mtime_tree("${ll_base}/FreshTool", now)
     let log_line = ""
-    let li2: i64 = 0
     loop (li2: i64 = 0) {
         if li2 >= 64i64 { break li2 }
         log_line.push("old top-level log line\n")
@@ -814,7 +810,6 @@ pub fn generate(out: str, scale_name: str, counts: ScaleCounts) -> u8 needs { st
     write_file("${ll_base}/OldTool.log", log_line.clone())
     utime_path("${ll_base}/OldTool.log", old)
     let fresh_log = ""
-    let li3: i64 = 0
     loop (li3: i64 = 0) {
         if li3 >= 64i64 { break li3 }
         fresh_log.push("fresh top-level log line\n")
@@ -892,7 +887,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys,
         let output: Option<str> = .None
         let scale = "medium"
         let force = false
-        let i: u64 = 0
         loop (i: u64 = 0) {
             if i >= args.len() { break i }
             let arg = args[i].clone()
@@ -957,4 +951,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys,
         }
         generate(out_abs, scale, counts)
     }
+}
+
+test "normalize and plist" {
+    assert normalize("/a//b/./c/../d") == "/a/b/d"
+    let xml = plist_xml([("Device Name", .Str { value: "Will's iPhone" }), ("Last Backup Date", .Date { epoch: 1697104800i64 })])
+    assert xml.contains("<key>Device Name</key>")
+    assert xml.contains("<date>2023-10-12T10:00:00Z</date>")
 }

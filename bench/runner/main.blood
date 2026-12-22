@@ -44,7 +44,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys,
         let cli_binary: Option<str> = .None
         let cli_production: Option<str> = .None
         let keep = false
-        let i: u64 = 0
         loop (i: u64 = 0) {
             if i >= args.len() { break i }
             let a = args[i].clone()

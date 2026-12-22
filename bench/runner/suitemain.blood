@@ -904,7 +904,6 @@ pub fn check_event_envelope_main(mut state: CheckState, events: Vec<std.json.Val
     }
     let mono_i = true
     let mono_b = true
-    let i: u64 = 0
     loop (i: u64 = 0) {
         if i + 1 >= events.len() { break i }
         let a = events[i].clone()
@@ -1047,7 +1046,6 @@ pub fn phase_progress_main(s: ScourMain, mut state: CheckState) needs { std.sys.
 pub fn bytes_has_suffix_at(bytes: [u8], pos: u64, suffix: str) -> bool {
     let sb: [u8] = suffix
     if pos + sb.len() > bytes.len() { return false }
-    let i: u64 = 0
     loop (i: u64 = 0) {
         if i >= sb.len() { break true }
         if bytes[pos + i] != sb[i] { break false }
@@ -1058,7 +1056,6 @@ pub fn bytes_has_suffix_at(bytes: [u8], pos: u64, suffix: str) -> bool {
 pub fn stdout_has_human_total(stdout: str) -> bool {
     let bytes: [u8] = stdout
     let found = false
-    let i: u64 = 0
     loop (i: u64 = 0) {
         if i >= bytes.len() { break found }
         if bytes[i] >= 48u8 && bytes[i] <= 57u8 {
@@ -1082,7 +1079,6 @@ pub fn stdout_has_human_total(stdout: str) -> bool {
 
 pub fn stdout_has_raw_bytes_total(stdout: str) -> bool {
     let bytes: [u8] = stdout
-    let i: u64 = 0
     loop (i: u64 = 0) {
         if i >= bytes.len() { break false }
         if bytes[i] >= 48u8 && bytes[i] <= 57u8 {
@@ -1103,7 +1099,6 @@ pub fn stdout_has_raw_bytes_total(stdout: str) -> bool {
 
 pub fn stdout_has_raw_bytes_count(stdout: str) -> bool {
     let bytes: [u8] = stdout
-    let i: u64 = 0
     loop (i: u64 = 0) {
         if i >= bytes.len() { break false }
         if bytes[i] >= 48u8 && bytes[i] <= 57u8 {
@@ -1505,7 +1500,7 @@ pub fn phase_nested_main(s: ScourMain, mut state: CheckState) needs { std.sys.Pr
                 }
                 .None => check(mut state, false, "nested-child dry-run: selected+safe within safe family", ""),
             }
-            match child_bytes.clone() {
+            match child_bytes {
                 .Some(cb) => check(mut state, cb >= 262144u64, "nested-child fixture bytes are real (>= 256 KiB)", "${cb}"),
                 .None => check(mut state, false, "nested-child fixture bytes are real (>= 256 KiB)", ""),
             }
@@ -1517,7 +1512,7 @@ pub fn phase_nested_main(s: ScourMain, mut state: CheckState) needs { std.sys.Pr
     let events = parse_ndjson_main(r.clone(), "nested-child apply", mut state)
     check(mut state, !exists_lp(scour_main_p(s.clone(), child_suffix.clone())), "nested-child apply: child deleted", "")
     check(mut state, exists_lp(scour_main_p(s.clone(), ancestor_suffix.clone())) && exists_lp(scour_main_p(s.clone(), "${ancestor_suffix}/work")), "nested-child apply: ancestor (and rest of clone) survives", "")
-    match (data.clone(), child_bytes.clone()) {
+    match (data.clone(), child_bytes) {
         (.Some(d), .Some(cb)) => {
             check(mut state, dom_u64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(cb), "nested-child apply: freed_bytes credits child exactly once", "")
             check(mut state, dom_u64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(counted_deleted_sum_main(items_list_of(d.clone()))), "nested-child apply: freed == counted deleted sum", "")
@@ -1555,7 +1550,7 @@ pub fn phase_nested_main(s: ScourMain, mut state: CheckState) needs { std.sys.Pr
     check(mut state, r.exit_code == 0, "nested-ancestor apply exits 0", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 160u64)]}")
     let events = parse_ndjson_main(r.clone(), "nested-ancestor apply", mut state)
     check(mut state, !exists_lp(scour_main_p(s.clone(), wt_suffix.clone())) && !exists_lp(scour_main_p(s.clone(), wt_child.clone())), "nested-ancestor apply: ancestor and contained child gone", "")
-    match (data.clone(), wt_bytes.clone()) {
+    match (data.clone(), wt_bytes) {
         (.Some(d), .Some(wb)) => {
             check(mut state, dom_u64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(wb), "nested-ancestor apply: freed == ancestor bytes (no double count)", "")
             check(mut state, dom_u64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(counted_deleted_sum_main(items_list_of(d.clone()))), "nested-ancestor apply: freed == counted deleted sum", "")
@@ -1601,7 +1596,6 @@ pub fn phase_nested_main(s: ScourMain, mut state: CheckState) needs { std.sys.Pr
 pub fn write_sized_h(path: str, size: i64) -> bool needs { std.os.Libc, std.sys.Fs } {
     mkdir_all_h(parent_of(path.clone()))
     let chunk: Vec<u8> = []
-    let i: i64 = 0
     loop (i: i64 = 0) {
         if i >= 8192i64 { break i }
         chunk.push(((i * 37i64 + 11i64) % 256i64).to_u8())
@@ -1612,7 +1606,6 @@ pub fn write_sized_h(path: str, size: i64) -> bool needs { std.os.Libc, std.sys.
     loop (round: u64 = 0) {
         if remaining <= 0i64 { break round }
         let n = std.num.min(remaining, 8192i64)
-        let j: i64 = 0
         loop (j: i64 = 0) {
             if j >= n { break j }
             content.push(chunk[j.to_u64()])
@@ -1741,7 +1734,6 @@ pub fn phase_analyze_main(s: ScourMain, binary: str, mut state: CheckState) need
             check(mut state, dom_str(dom_get_or_null(d.clone(), "command")) == .Some("analyze"), "analyze command == analyze", "")
             check(mut state, dom_str(dom_get_or_null(d.clone(), "mode")) == .Some("report"), "analyze mode == report", "")
             check(mut state, (dom_list(dom_get_or_null(d.clone(), "errors")) ?? []).is_empty(), "analyze errors empty", "")
-            let tree = dom_get(d.clone(), "tree") ?? dom_get_or_null(d.clone(), "root")
             check(mut state, dom_get(d.clone(), "tree").is_some(), "analyze tree/root present", "")
             let tree_v = match dom_get(d.clone(), "tree") {
                 .Some(t) => t.clone(),

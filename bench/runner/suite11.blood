@@ -113,7 +113,6 @@ pub fn override_string11(pairs: Vec<(str, str)>) -> str {
 
 pub fn write_big(path: str, ch: str, n: i64) -> str needs { std.os.Libc, std.sys.Fs } {
     let content = ""
-    let i: i64 = 0
     loop (i: i64 = 0) {
         if i >= n { break i }
         content.push(ch.clone())

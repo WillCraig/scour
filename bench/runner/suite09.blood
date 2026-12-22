@@ -24,7 +24,6 @@ pub fn status_fixture_run(fx: StatusFixture, args: Vec<str>, expect_json: bool) 
     }
     let binary = cmd[0].clone()
     let rest: Vec<str> = []
-    let i: u64 = 1
     loop (i: u64 = 1) {
         if i >= cmd.len() { break i }
         rest.push(cmd[i].clone())
@@ -67,7 +66,6 @@ pub fn run_suite09(binary: str, keep_fixtures: bool) -> u8 needs { std.sys.Proce
         write_bytes_h("${swift_build}/debug.o", "ssssssss", .Some(old))
         // 8192 bytes of 's'
         let s8192 = ""
-        let si: i64 = 0
         loop (si: i64 = 0) {
             if si >= 8192i64 { break si }
             s8192.push("s")
@@ -79,7 +77,6 @@ pub fn run_suite09(binary: str, keep_fixtures: bool) -> u8 needs { std.sys.Proce
         let rust_target = "${root}/app-rust/target"
         write_bytes_h("${root}/app-rust/Cargo.toml", "[package]\n", .Some(older))
         let r4096 = ""
-        let ri: i64 = 0
         loop (ri: i64 = 0) {
             if ri >= 4096i64 { break ri }
             r4096.push("r")
@@ -91,7 +88,6 @@ pub fn run_suite09(binary: str, keep_fixtures: bool) -> u8 needs { std.sys.Proce
         let next_dir = "${root}/app-next/.next"
         write_bytes_h("${root}/app-next/package.json", "{}\n", .Some(recent))
         let n2048 = ""
-        let ni: i64 = 0
         loop (ni: i64 = 0) {
             if ni >= 2048i64 { break ni }
             n2048.push("n")
@@ -391,7 +387,6 @@ pub fn byte_less_str(a: str, b: str) -> bool {
     let ab: [u8] = a
     let bb: [u8] = b
     let n = std.num.min(ab.len(), bb.len())
-    let i: u64 = 0
     loop (i: u64 = 0) {
         if i >= n { break ab.len() < bb.len() }
         if ab[i] != bb[i] { break ab[i] < bb[i] }

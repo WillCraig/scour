@@ -1,0 +1,13 @@
+{
+  "allow": [
+    "needless_clone",
+    "clone_in_loop",
+    "unused_needs",
+    "empty_catch_swallow",
+    "bool_param_flag",
+    "manual_for_else",
+    "indexed_for_mut",
+    "swappable_str_params",
+    "unmarked_copy"
+  ]
+}

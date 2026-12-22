@@ -111,7 +111,6 @@ pub fn has_key(obj: std.json.Value, key: str) -> bool {
 
 pub fn repeat_str(s: str, n: i64) -> str {
     let out = ""
-    let i: i64 = 0
     loop (i: i64 = 0) {
         if i >= n { break i }
         out.push(s.clone())

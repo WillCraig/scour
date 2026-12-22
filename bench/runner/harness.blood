@@ -670,3 +670,11 @@ pub fn stat_dev_h(path: str) -> u64 needs { std.os.Libc } {
         .None => 0u64,
     }
 }
+
+test "dom helpers" {
+    let dom = parse_dom("{\"a\": {\"b\": [1, 2, 3]}}") ?? .Null
+    assert dom_i64(dom_get_or_null(dom_get_or_null(dom.clone(), "a"), "b")) == .None
+    let arr = dom_list(dom_get_or_null(dom_get_or_null(dom.clone(), "a"), "b")) ?? []
+    assert arr.len() == 3u64
+    assert normalize_path("/x//y/../z") == "/x/z"
+}
