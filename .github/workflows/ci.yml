@@ -80,3 +80,51 @@ jobs:
 
       - name: Menu bar app tests
         run: swift test --package-path apps/scour-menubar
+
+  blood-engine:
+    name: Blood engine (check/test/lint + contract tests)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.19
+        run: |
+          set -euo pipefail
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood toolchain install 0.0.19
+          blood toolchain default 0.0.19
+          blood --version
+
+      - name: Blood check/test/lint (engine + fixture entry + benchtools)
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          (cd implementations/blood && blood check && blood test && blood lint)
+          (cd implementations/blood/fixture && blood check)
+          (cd bench/benchtools && blood check && blood test)
+
+      - name: Build Blood engines (production + fixture-seams)
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          (cd implementations/blood && blood build --release -o "$RUNNER_TEMP/scour-blood")
+          (cd implementations/blood/fixture && blood build --release -o "$RUNNER_TEMP/scour-blood-fixture")
+          "$RUNNER_TEMP/scour-blood" --version
+          test -x "$RUNNER_TEMP/scour-blood-fixture"
+
+      - name: Contract tests against Blood engine (fixtures only)
+        env:
+          SCOUR_BIN: ${{ runner.temp }}/scour-blood-fixture
+        run: |
+          set -euo pipefail
+          ./bench/contract-tests
+          shopt -s nullglob
+          for test_script in bench/contract-tests-*; do
+            if [ -x "$test_script" ]; then
+              "$test_script"
+            fi
+          done
