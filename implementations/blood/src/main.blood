@@ -1,0 +1,9 @@
+namespace scour
+
+pub const SCOUR_VERSION: str = "0.1.0"
+
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc, std.sys.FsSys } {
+    provide { std.sys.Host, std.sys.FsSys } {
+        0u8
+    }
+}

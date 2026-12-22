@@ -1,0 +1,192 @@
+namespace scour
+
+@derive(std.Eq, std.Copy)
+pub enum Category {
+    DerivedData,
+    Xcresult,
+    SwiftBuild,
+    RustTarget,
+    NodeModules,
+    NextBuild,
+    GitWorktree,
+    ScratchClone,
+    HomebrewCache,
+    CargoCache,
+    NpmCache,
+    PnpmStore,
+    PythonCache,
+    Simulator,
+    IosBackup,
+    TimeMachineSnapshot,
+    XctestDevice,
+    DeviceSupport,
+    GradleCache,
+    MavenCache,
+    BunCache,
+    LibraryCaches,
+    LibraryLogs,
+    BrowserCache,
+    Trash,
+    Installer,
+    OrphanLeftover,
+}
+
+pub fn category_id(c: Category) -> str {
+    match c {
+        .DerivedData => "derived-data",
+        .Xcresult => "xcresult",
+        .SwiftBuild => "swift-build",
+        .RustTarget => "rust-target",
+        .NodeModules => "node-modules",
+        .NextBuild => "next-build",
+        .GitWorktree => "git-worktree",
+        .ScratchClone => "scratch-clone",
+        .HomebrewCache => "homebrew-cache",
+        .CargoCache => "cargo-cache",
+        .NpmCache => "npm-cache",
+        .PnpmStore => "pnpm-store",
+        .PythonCache => "python-cache",
+        .Simulator => "simulator",
+        .IosBackup => "ios-backup",
+        .TimeMachineSnapshot => "time-machine-snapshot",
+        .XctestDevice => "xctest-device",
+        .DeviceSupport => "device-support",
+        .GradleCache => "gradle-cache",
+        .MavenCache => "maven-cache",
+        .BunCache => "bun-cache",
+        .LibraryCaches => "library-caches",
+        .LibraryLogs => "library-logs",
+        .BrowserCache => "browser-cache",
+        .Trash => "trash",
+        .Installer => "installer",
+        .OrphanLeftover => "orphan-leftover",
+    }
+}
+
+pub fn category_from_id(id: str) -> Option<Category> {
+    match id {
+        "derived-data" => .Some(.DerivedData),
+        "xcresult" => .Some(.Xcresult),
+        "swift-build" => .Some(.SwiftBuild),
+        "rust-target" => .Some(.RustTarget),
+        "node-modules" => .Some(.NodeModules),
+        "next-build" => .Some(.NextBuild),
+        "git-worktree" => .Some(.GitWorktree),
+        "scratch-clone" => .Some(.ScratchClone),
+        "homebrew-cache" => .Some(.HomebrewCache),
+        "cargo-cache" => .Some(.CargoCache),
+        "npm-cache" => .Some(.NpmCache),
+        "pnpm-store" => .Some(.PnpmStore),
+        "python-cache" => .Some(.PythonCache),
+        "simulator" => .Some(.Simulator),
+        "ios-backup" => .Some(.IosBackup),
+        "time-machine-snapshot" => .Some(.TimeMachineSnapshot),
+        "xctest-device" => .Some(.XctestDevice),
+        "device-support" => .Some(.DeviceSupport),
+        "gradle-cache" => .Some(.GradleCache),
+        "maven-cache" => .Some(.MavenCache),
+        "bun-cache" => .Some(.BunCache),
+        "library-caches" => .Some(.LibraryCaches),
+        "library-logs" => .Some(.LibraryLogs),
+        "browser-cache" => .Some(.BrowserCache),
+        "trash" => .Some(.Trash),
+        "installer" => .Some(.Installer),
+        "orphan-leftover" => .Some(.OrphanLeftover),
+        _ => .None,
+    }
+}
+
+/// All categories in declaration (Swift `allCases`) order.
+pub fn all_categories() -> Vec<Category> {
+    [
+        .DerivedData, .Xcresult, .SwiftBuild, .RustTarget, .NodeModules, .NextBuild,
+        .GitWorktree, .ScratchClone, .HomebrewCache, .CargoCache, .NpmCache, .PnpmStore,
+        .PythonCache, .Simulator, .IosBackup, .TimeMachineSnapshot, .XctestDevice,
+        .DeviceSupport, .GradleCache, .MavenCache, .BunCache, .LibraryCaches,
+        .LibraryLogs, .BrowserCache, .Trash, .Installer, .OrphanLeftover,
+    ]
+}
+
+/// SPEC table order excluding opt-in categories; report-only categories are
+/// appended after the default cache group.
+pub fn default_categories() -> Vec<Category> {
+    [
+        .DerivedData, .Xcresult, .SwiftBuild, .RustTarget, .NodeModules, .NextBuild,
+        .GitWorktree, .ScratchClone, .HomebrewCache, .CargoCache, .NpmCache, .PnpmStore,
+        .PythonCache, .IosBackup, .TimeMachineSnapshot, .BrowserCache, .Installer,
+    ]
+}
+
+pub fn category_is_global(c: Category) -> bool {
+    match c {
+        .DerivedData | .HomebrewCache | .CargoCache | .NpmCache | .PnpmStore | .PythonCache
+        | .IosBackup | .TimeMachineSnapshot | .Simulator | .XctestDevice | .DeviceSupport
+        | .GradleCache | .MavenCache | .BunCache | .LibraryCaches | .LibraryLogs
+        | .BrowserCache | .Trash | .Installer | .OrphanLeftover => true,
+        .Xcresult | .SwiftBuild | .RustTarget | .NodeModules | .NextBuild
+        | .GitWorktree | .ScratchClone => false,
+    }
+}
+
+/// Only whole-checkout categories get the full repo-wide git guard.
+pub fn category_is_repo_deleting(c: Category) -> bool {
+    match c {
+        .GitWorktree | .ScratchClone => true,
+        _ => false,
+    }
+}
+
+pub fn category_is_report_only(c: Category) -> bool {
+    match c {
+        .IosBackup | .TimeMachineSnapshot => true,
+        _ => false,
+    }
+}
+
+pub fn category_display_reason(c: Category) -> str {
+    match c {
+        .DerivedData => "Xcode DerivedData; regenerated on next build",
+        .Xcresult => "Xcode result bundle; regenerated by test runs",
+        .SwiftBuild => "SwiftPM build directory; regenerated on next build",
+        .RustTarget => "Cargo target directory; regenerated on next build",
+        .NodeModules => "node_modules directory; restored by package manager",
+        .NextBuild => "Next.js build output; regenerated on next build",
+        .GitWorktree => "stale git worktree",
+        .ScratchClone => "clean scratch clone past age threshold",
+        .HomebrewCache => "Homebrew download cache",
+        .CargoCache => "Cargo registry/git cache",
+        .NpmCache => "npm cache (~/.npm/_cacache)",
+        .PnpmStore => "pnpm store (prune-only via `pnpm store prune`; never wholesale-deleted)",
+        .PythonCache => "Python package cache (uv/pip)",
+        .Simulator => "shut-down simulator device past recency threshold",
+        .XctestDevice => "stale XCTest device (Shutdown, past recency threshold)",
+        .DeviceSupport => "superseded iOS DeviceSupport version",
+        .GradleCache => "Gradle cache (~/.gradle/caches); regenerated on demand",
+        .MavenCache => "Maven local repository cache (~/.m2/repository)",
+        .BunCache => "Bun install cache (~/.bun/install/cache)",
+        .LibraryCaches => "per-app Library cache (app not running)",
+        .LibraryLogs => "per-app logs past age threshold",
+        .IosBackup => "iOS device backup (report-only; see ~/Library/Application Support/MobileSync/Backup)",
+        .TimeMachineSnapshot => "Time Machine local snapshot (report-only; thin via `sudo tmutil thinlocalsnapshots`)",
+        .BrowserCache => "browser cache directory (cache only; never history/cookies/sessions/logins/bookmarks)",
+        .Trash => "Trash item older than the explicit --older-than rule threshold",
+        .Installer => "installer file (.dmg/.pkg/.iso) older than the age threshold",
+        .OrphanLeftover => "orphan leftover of an app absent from /Applications and ~/Applications (never an uninstaller; bundle-id correspondence only)",
+    }
+}
+
+pub struct Candidate {
+    pub path: str,
+    pub category: Category,
+    pub is_symlink: bool,
+}
+
+test "category ids roundtrip" {
+    for c in all_categories() {
+        let back = category_from_id(category_id(c))
+        assert back == .Some(c)
+    }
+    assert category_from_id("nope") == .None
+    assert all_categories().len() == 27u64
+    assert default_categories().len() == 17u64
+}

@@ -1,0 +1,171 @@
+namespace scour
+
+/// Lexical path normalization: collapse `.`/`..`/duplicate slashes without
+/// resolving symlinks (symlink resolution must never change a path's
+/// meaning for safety checks). Mirrors Swift `ScourPaths.normalize`.
+pub fn ScourPaths.normalize(path: str) -> str {
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if !parts.is_empty() {
+                let _popped = try { parts.pop()? } catch { std.NotFound {} => "" }
+                let _ = _popped
+            }
+            continue
+        }
+        parts.push(part.clone())
+    }
+    // macOS reports /tmp and /var paths with a /private prefix; /private/tmp
+    // and /private/var are the same directories, so drop the prefix or
+    // scope/containment comparisons silently miss.
+    if parts.len() > 1 && parts[0] == "private" && (parts[1] == "tmp" || parts[1] == "var") {
+        let rest = parts.slice(1u64, parts.len())
+        parts.clear()
+        for p in rest { parts.push(p.clone()) }
+    }
+    let out = ""
+    for p in parts {
+        out.push("/")
+        out.push(p)
+    }
+    if out.is_empty() { "/" } else { out }
+}
+
+/// Home directory: `$HOME` when set (so tests/fixtures can point it at a
+/// fake home), otherwise the passwd entry.
+pub fn ScourPaths.home() -> str needs { std.sys.Env } {
+    let env_home = std.sys.Env.var("HOME") ?? ""
+    if !env_home.is_empty() {
+        ScourPaths.normalize(env_home)
+    } else {
+        ScourPaths.normalize(std.sys.home_dir() ?? "/")
+    }
+}
+
+pub fn ScourPaths.expand_tilde(path: str) -> str needs { std.sys.Env } {
+    let h = ScourPaths.home()
+    if path == "~" { return h }
+    if path.starts_with("~/") {
+        ScourPaths.normalize("${h}${path[1u64..path.len()]}")
+    } else {
+        path.clone()
+    }
+}
+
+pub fn ScourPaths.absolutize(path: str) -> str needs { std.sys.Env, std.sys.FsSys } {
+    let p = ScourPaths.expand_tilde(path)
+    if !p.starts_with("/") {
+        let cwd = try { std.sys.cwd()? } catch { std.sys.IoError { .. } => "/" }
+        p = "${cwd}/${p}"
+    }
+    ScourPaths.normalize(p)
+}
+
+pub fn ScourPaths.basename(path: str) -> str {
+    let n = ScourPaths.normalize(path)
+    if n == "/" { return "/" }
+    let parts = n.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+pub fn ScourPaths.parent(path: str) -> str {
+    let n = ScourPaths.normalize(path)
+    if n == "/" { return "/" }
+    let bytes: [u8] = n
+    let last: u64 = 0
+    let found = false
+    for i in 0..bytes.len() {
+        if bytes[i] == 47u8 { last = i; found = true }
+    }
+    if !found || last == 0u64 { "/" } else { n[0u64..last].clone() }
+}
+
+pub fn ScourPaths.is_inside(child: str, parent: str) -> bool {
+    let c = ScourPaths.normalize(child)
+    let p = ScourPaths.normalize(parent)
+    c == p || c.starts_with(if p == "/" { "/" } else { "${p}/" })
+}
+
+/// lstat or None. Never follows symlinks.
+pub fn ScourPaths.lstat(path: str) -> Option<std.sys.CStat> needs { std.os.Libc } {
+    try { .Some(std.os.lstat(path)?) } catch { std.os.Errno { .. } => .None }
+}
+
+/// Raw `st_mode` word, or 0 when the path cannot be stat'ed.
+pub fn ScourPaths.mode_of(path: str) -> u16 needs { std.os.Libc } {
+    match ScourPaths.lstat(path) {
+        .Some(st) => std.sys.stat_mode(st),
+        .None => 0u16,
+    }
+}
+
+pub const S_IFMT: u16 = 0o170000u16
+pub const S_IFDIR: u16 = 0o040000u16
+pub const S_IFREG: u16 = 0o100000u16
+pub const S_IFLNK: u16 = 0o120000u16
+
+pub fn ScourPaths.is_symlink(path: str) -> bool needs { std.os.Libc } {
+    (ScourPaths.mode_of(path) & S_IFMT) == S_IFLNK
+}
+
+pub fn ScourPaths.is_directory(path: str) -> bool needs { std.os.Libc } {
+    (ScourPaths.mode_of(path) & S_IFMT) == S_IFDIR
+}
+
+pub fn ScourPaths.exists(path: str) -> bool needs { std.os.Libc } {
+    ScourPaths.lstat(path).is_some()
+}
+
+/// Allocated size of the entry itself (`st_blocks * 512`), lstat semantics.
+pub fn ScourPaths.allocated_bytes(path: str) -> u64 needs { std.os.Libc } {
+    match ScourPaths.lstat(path) {
+        .Some(st) => {
+            let b = std.sys.stat_blocks(st)
+            if b > 0 { b.to_u64() * 512u64 } else { 0u64 }
+        }
+        .None => 0u64,
+    }
+}
+
+/// Newest-mtime seconds of the entry itself (lstat), 0 when unavailable.
+pub fn ScourPaths.mtime_sec(path: str) -> i64 needs { std.os.Libc } {
+    match ScourPaths.lstat(path) {
+        .Some(st) => std.sys.stat_mtime(st).sec,
+        .None => 0i64,
+    }
+}
+
+pub struct ScourErrorEntry {
+    pub path: str,
+    pub message: str,
+}
+
+pub struct ExcludedPath {
+    pub path: str,
+    pub reason: str,
+}
+
+/// Byte-order (UTF-8 lexicographic) less-than for deterministic sorting.
+pub fn byte_order_less(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = std.num.min(ab.len(), bb.len())
+    let i: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n { break ab.len() < bb.len() }
+        if ab[i] != bb[i] { break ab[i] < bb[i] }
+        continue(i + 1)
+    }
+}
+
+test "normalize collapses" {
+    assert ScourPaths.normalize("/a//b/./c/../d") == "/a/b/d"
+    assert ScourPaths.normalize("/private/tmp/x") == "/tmp/x"
+    assert ScourPaths.normalize("/") == "/"
+    assert ScourPaths.normalize("/../a") == "/a"
+    assert ScourPaths.basename("/a/b/c") == "c"
+    assert ScourPaths.parent("/a/b/c") == "/a/b"
+    assert ScourPaths.is_inside("/a/b", "/a")
+    assert !ScourPaths.is_inside("/ab", "/a")
+}

@@ -1,0 +1,188 @@
+namespace scour
+
+pub const CORE_DEVICE_REASON: str = "CoreDevice — paired-device mount, not Mac disk, excluded"
+pub const MOUNT_REASON: str = "mounted filesystem boundary — on a different device than the scanned filesystem; excluded, not walked (du -x semantics)"
+pub const UNKNOWN_DEVICE_REASON: str = "device identity could not be determined — excluded fail-closed (not counted or descended)"
+
+pub fn core_device_path(home: str) -> str {
+    ScourPaths.normalize("${home}/Library/Developer/CoreDevice")
+}
+
+priv fn canonical_for_core_check(path: str) -> str {
+    let p = ScourPaths.normalize(path)
+    if p == "/System/Volumes/Data" { return "/" }
+    if p.starts_with("/System/Volumes/Data/") {
+        p = p["/System/Volumes/Data".len()..p.len()].clone()
+    }
+    std.text.lower(p)
+}
+
+pub fn is_core_device_path(path: str, home: str) -> bool {
+    let core = canonical_for_core_check(core_device_path(home))
+    let p = canonical_for_core_check(path)
+    p == core || p.starts_with("${core}/")
+}
+
+pub fn is_core_device_base(path: str, home: str) -> bool {
+    canonical_for_core_check(path) == canonical_for_core_check(core_device_path(home))
+}
+
+pub struct DeviceProbe {
+    pub exists: bool,
+    pub dev: Option<u64>,
+}
+
+pub fn device_probe(path: str, recheck: bool) -> DeviceProbe needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys } {
+    let st = ScourPaths.lstat(path)
+    if st.is_none() { return DeviceProbe { exists: false, dev: .None } }
+    let norm = ScourPaths.normalize(path)
+    match seam_device_override(norm, recheck) {
+        .Some(.Device { dev }) => return DeviceProbe { exists: true, dev: .Some(dev) },
+        .Some(.Unknown) => return DeviceProbe { exists: true, dev: .None },
+        .None => (),
+    }
+    let real = match st {
+        .Some(s) => std.sys.stat_dev(s),
+        .None => 0u64,
+    }
+    DeviceProbe { exists: true, dev: .Some(real) }
+}
+
+pub fn exclusion_reason(path: str, home: str) -> str {
+    if is_core_device_path(path, home) { CORE_DEVICE_REASON } else { MOUNT_REASON }
+}
+
+pub fn unknown_device_exclusion_reason(path: str, home: str) -> str {
+    if is_core_device_path(path, home) { CORE_DEVICE_REASON } else { UNKNOWN_DEVICE_REASON }
+}
+
+pub fn scan_root_refusal_reason(root: str, home: str, recheck: bool) -> Option<str> needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys } {
+    let r = ScourPaths.normalize(root)
+    let probe = device_probe(r, recheck)
+    if !probe.exists { return .None }
+    if is_core_device_path(r, home) && !is_core_device_base(r, home) {
+        return .Some("refusing root ${r}: ${CORE_DEVICE_REASON}")
+    }
+    let dev = match probe.dev {
+        .Some(d) => d,
+        .None => return .Some("refusing root ${r}: ${UNKNOWN_DEVICE_REASON}"),
+    }
+    let home_dev = match device_probe(home, recheck).dev {
+        .Some(d) => d,
+        .None => return .Some("refusing root ${r}: home filesystem device identity could not be determined — failing closed"),
+    }
+    if r != "/" && dev != home_dev {
+        return .Some("refusing root ${r}: root is on a mounted filesystem separate from the home filesystem (foreign mount); failing closed")
+    }
+    .None
+}
+
+pub fn analyze_target_refusal_reason(target: str, home: str) -> Option<str> needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys } {
+    let t = ScourPaths.normalize(target)
+    let probe = device_probe(t, false)
+    if !probe.exists { return .None }
+    if is_core_device_path(t, home) && !is_core_device_base(t, home) {
+        return .Some("refusing analyze target ${t}: ${CORE_DEVICE_REASON}")
+    }
+    let dev = match probe.dev {
+        .Some(d) => d,
+        .None => return .Some("refusing analyze target ${t}: ${UNKNOWN_DEVICE_REASON}"),
+    }
+    let home_dev = match device_probe(home, false).dev {
+        .Some(d) => d,
+        .None => return .Some("refusing analyze target ${t}: home filesystem device identity could not be determined — failing closed"),
+    }
+    if t != "/" && dev != home_dev {
+        return .Some("refusing analyze target ${t}: target is on a mounted filesystem separate from the home filesystem (foreign mount); failing closed")
+    }
+    .None
+}
+
+pub fn candidate_device_refusal_reason(path: str, home: str, roots: Vec<str>, recheck: bool) -> Option<str> needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys } {
+    let p = ScourPaths.normalize(path)
+    if is_core_device_path(p, home) { return .Some(CORE_DEVICE_REASON) }
+    // Longest matching root wins (Swift sorts by length descending).
+    let matching: Vec<str> = []
+    for r in roots {
+        if ScourPaths.is_inside(p, r) { matching.push(r.clone()) }
+    }
+    if !matching.is_empty() {
+        let root = longest_str(matching)
+        let rp = device_probe(root, recheck)
+        let rdev = match rp.dev {
+            .Some(d) if rp.exists => d,
+            _ => return .Some("filesystem device identity unavailable for root ${root} — failing closed"),
+        }
+        let pp = device_probe(p, recheck)
+        if !pp.exists { return .Some("item path missing or device identity unavailable — failing closed") }
+        let pdev = match pp.dev {
+            .Some(d) => d,
+            .None => return .Some("${UNKNOWN_DEVICE_REASON} at ${p}"),
+        }
+        if pdev != rdev { return .Some("${MOUNT_REASON} at ${p}") }
+        return .None
+    }
+    let home_dev = match device_probe(home, recheck).dev {
+        .Some(d) => d,
+        .None => return .Some("home filesystem device identity could not be determined — failing closed"),
+    }
+    let pp = device_probe(p, recheck)
+    if !pp.exists { return .Some("item path missing or device identity unavailable — failing closed") }
+    let pdev = match pp.dev {
+        .Some(d) => d,
+        .None => return .Some("${UNKNOWN_DEVICE_REASON} at ${p}"),
+    }
+    if pdev != home_dev { return .Some("${MOUNT_REASON} at ${p}") }
+    .None
+}
+
+pub fn longest_str(items: Vec<str>) -> str {
+    let best = ""
+    let have = false
+    for s in items {
+        if !have || s.len() > best.len() { best = s.clone(); have = true }
+    }
+    best
+}
+
+/// Excluded paths collected once per scan/analyze, de-duplicated by path,
+/// emitted in byte order.
+pub struct ExcludedCollector {
+    pub entries: Map<str, str>,
+}
+
+pub fn ExcludedCollector.new() -> ExcludedCollector {
+    ExcludedCollector { entries: Map.new() }
+}
+
+pub fn ExcludedCollector.add(mut c: ExcludedCollector, path: str, reason: str) {
+    let p = ScourPaths.normalize(path)
+    if c.entries.lookup(p).is_none() {
+        c.entries.insert(p.clone(), reason.clone())
+    }
+}
+
+pub fn ExcludedCollector.add_all(mut c: ExcludedCollector, others: Vec<ExcludedPath>) {
+    for e in others {
+        ExcludedCollector.add(mut c, e.path.clone(), e.reason.clone())
+    }
+}
+
+pub fn ExcludedCollector.all(c: ExcludedCollector) -> Vec<ExcludedPath> {
+    let keys: Vec<str> = []
+    for k in c.entries.keys_view() { keys.push(k.clone()) }
+    keys.sort_by({ (a: str, b: str) -> std.Ordering => if byte_order_less(a, b) { .Less } else if a == b { .Equal } else { .Greater } })
+    let out: Vec<ExcludedPath> = []
+    for k in keys {
+        let reason = c.entries.lookup(k) ?? MOUNT_REASON
+        out.push(ExcludedPath { path: k.clone(), reason })
+    }
+    out
+}
+
+test "core device canonical" {
+    assert is_core_device_path("/Users/willy/Library/Developer/CoreDevice/DeviceFS", "/Users/willy")
+    assert is_core_device_path("/users/WILLY/library/developer/coredevice", "/Users/willy")
+    assert !is_core_device_path("/Users/willy/Library/Developer/CoreSimulator", "/Users/willy")
+    assert is_core_device_path("/System/Volumes/Data/Users/willy/Library/Developer/CoreDevice", "/Users/willy")
+}

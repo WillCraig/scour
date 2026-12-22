@@ -1,0 +1,251 @@
+namespace scour
+
+pub struct ConfigError {
+    pub message: str,
+}
+
+pub struct ScourConfig {
+    pub roots: Vec<str>,
+    pub protected_paths: Vec<str>,
+    pub scratch_dirs: Vec<str>,
+    pub include_global_caches: bool,
+    pub git_worktree_days: i64,
+    pub scratch_clone_days: i64,
+    pub fresh_build_days: i64,
+    pub simulator_days: i64,
+    pub xctest_device_days: i64,
+    pub device_support_days: i64,
+    pub library_caches_days: i64,
+    pub library_logs_days: i64,
+    pub disabled_categories: Vec<str>,
+}
+
+pub fn ScourConfig.defaults(home: str) -> ScourConfig {
+    ScourConfig {
+        roots: ["${home}/Developer"],
+        protected_paths: [],
+        scratch_dirs: ["${home}/Developer/t3-runs"],
+        include_global_caches: false,
+        git_worktree_days: 14,
+        scratch_clone_days: 14,
+        fresh_build_days: 1,
+        simulator_days: 7,
+        xctest_device_days: 7,
+        device_support_days: 30,
+        library_caches_days: 14,
+        library_logs_days: 30,
+        disabled_categories: [],
+    }
+}
+
+pub fn ScourConfig.load(path: str) -> ScourConfig needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys } fails { ConfigError } {
+    let home = ScourPaths.home()
+    let cfg = ScourConfig.defaults(home)
+    if !ScourPaths.exists(path) { return cfg }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail ConfigError { message: "cannot read config ${path}: unreadable" },
+        std.Malformed { .. } => fail ConfigError { message: "cannot read config ${path}: not valid UTF-8" },
+    }
+    ScourConfig.apply(move cfg, text, path)?
+}
+
+pub fn ScourConfig.apply(move cfg: ScourConfig, text: str, path: str) -> ScourConfig needs { std.sys.Env, std.os.Libc, std.sys.FsSys } fails { ConfigError } {
+    let lines = text.split("\n")
+    let section: str = ""
+    let seen_keys: Set<str> = Set.new()
+    let skip_until: u64 = 0
+    for i in 0..lines.len() {
+        if i < skip_until { continue }
+        let raw_line = lines[i]
+        let line = raw_line.trim().clone()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[") {
+            if !(line.ends_with("]") && line.len() >= 3u64) {
+                fail ConfigError { message: "invalid config ${path}: malformed section header '${line}'" }
+            }
+            section = line[1u64..line.len() - 1].trim().clone()
+            continue
+        }
+        let eq = try { line.find("=")? } catch { std.NotFound {} => u64.MAX }
+        if eq == u64.MAX {
+            fail ConfigError { message: "invalid config ${path}: expected key = value, got '${line}'" }
+        }
+        let key = line[0u64..eq].trim().clone()
+        let value: str = line[eq + 1..line.len()].trim().clone()
+        if key.is_empty() {
+            fail ConfigError { message: "invalid config ${path}: empty key" }
+        }
+        if value.starts_with("[") && !value.ends_with("]") {
+            let n = lines.len()
+            let mut_j = i + 1
+            let mut_closed = false
+            loop (j: u64 = mut_j) {
+                if j >= n { break }
+                let cont = lines[j].trim().clone()
+                mut_j = j + 1
+                value.push(" ")
+                value.push(ScourConfig.strip_comment(cont))
+                if cont.contains("]") { mut_closed = true; break }
+                continue(j + 1)
+            }
+            skip_until = mut_j
+            if !mut_closed && !value.contains("]") {
+                fail ConfigError { message: "invalid config ${path}: unterminated array for '${key}'" }
+            }
+        }
+        let value2 = ScourConfig.strip_comment(value).trim().clone()
+        let dedup_key = "${section}.${key}"
+        if seen_keys.contains(dedup_key) {
+            fail ConfigError { message: "invalid config ${path}: duplicate key '${key}'" }
+        }
+        seen_keys.insert(dedup_key.clone())
+        if section == "" && key == "roots" {
+            cfg.roots = ScourConfig.parse_string_array(value2, path)?
+            for r in mut cfg.roots { r = ScourPaths.absolutize(r.clone()) }
+        } else if section == "" && key == "protected" {
+            cfg.protected_paths = ScourConfig.parse_string_array(value2, path)?
+            for r in mut cfg.protected_paths { r = ScourPaths.absolutize(r.clone()) }
+        } else if section == "" && key == "scratch_dirs" {
+            cfg.scratch_dirs = ScourConfig.parse_string_array(value2, path)?
+            for r in mut cfg.scratch_dirs { r = ScourPaths.absolutize(r.clone()) }
+        } else if section == "" && key == "include_global_caches" {
+            cfg.include_global_caches = ScourConfig.parse_bool(value2, path, key)?
+        } else if section == "age" && key == "git_worktree_days" {
+            cfg.git_worktree_days = ScourConfig.parse_int(value2, path, key)?
+        } else if section == "age" && key == "scratch_clone_days" {
+            cfg.scratch_clone_days = ScourConfig.parse_int(value2, path, key)?
+        } else if section == "age" && key == "fresh_build_days" {
+            cfg.fresh_build_days = ScourConfig.parse_int(value2, path, key)?
+        } else if section == "age" && key == "simulator_days" {
+            cfg.simulator_days = ScourConfig.parse_int(value2, path, key)?
+        } else if section == "age" && key == "xctest_device_days" {
+            cfg.xctest_device_days = ScourConfig.parse_int(value2, path, key)?
+        } else if section == "age" && key == "device_support_days" {
+            cfg.device_support_days = ScourConfig.parse_int(value2, path, key)?
+        } else if section == "age" && key == "library_caches_days" {
+            cfg.library_caches_days = ScourConfig.parse_int(value2, path, key)?
+        } else if section == "age" && key == "library_logs_days" {
+            cfg.library_logs_days = ScourConfig.parse_int(value2, path, key)?
+        } else if section == "categories" && key == "disabled" {
+            cfg.disabled_categories = ScourConfig.parse_string_array(value2, path)?
+        } else {
+            ScourConfig.parse_loose_value(value2, path)?
+        }
+    }
+    cfg
+}
+
+pub fn ScourConfig.strip_comment(s: str) -> str {
+    let bytes: [u8] = s
+    let in_string = false
+    let escaped = false
+    for idx in 0..bytes.len() {
+        let ch = bytes[idx]
+        if escaped { escaped = false; continue }
+        if ch == 92u8 && in_string { escaped = true; continue }
+        if ch == 34u8 { in_string = !in_string; continue }
+        if ch == 35u8 && !in_string {
+            return s[0u64..idx].clone()
+        }
+    }
+    s.clone()
+}
+
+pub fn ScourConfig.parse_int(value: str, path: str, key: str) -> i64 fails { ConfigError } {
+    let v = try { std.num.parse_i64(value)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail ConfigError { message: "invalid config ${path}: '${key}' must be a non-negative integer, got '${value}'" },
+    }
+    if v < 0 {
+        fail ConfigError { message: "invalid config ${path}: '${key}' must be a non-negative integer, got '${value}'" }
+    }
+    v
+}
+
+pub fn ScourConfig.parse_bool(value: str, path: str, key: str) -> bool fails { ConfigError } {
+    if value == "true" { true }
+    else if value == "false" { false }
+    else { fail ConfigError { message: "invalid config ${path}: '${key}' must be true or false, got '${value}'" } }
+}
+
+pub fn ScourConfig.parse_string_array(value: str, path: str) -> Vec<str> fails { ConfigError } {
+    let v = value.trim().clone()
+    if !(v.starts_with("[") && v.ends_with("]")) {
+        fail ConfigError { message: "invalid config ${path}: expected string array, got '${value}'" }
+    }
+    let vb: [u8] = v
+    let end = vb.len() - 1
+    let result: Vec<str> = []
+    loop (idx0: u64 = 1u64) {
+        let idx = skip_ws(vb, idx0, end)
+        if idx >= end { break result }
+        if vb[idx] != 34u8 {
+            fail ConfigError { message: "invalid config ${path}: expected quoted string in array '${value}'" }
+        }
+        let out = std.bytes.Bytes.new()
+        let closed = false
+        let after = loop (j: u64 = idx + 1) {
+            if j >= end { break j }
+            let ch = vb[j]
+            if ch == 92u8 {
+                if j + 1 >= end { break j }
+                let nch = vb[j + 1]
+                if nch == 110u8 { out.push_byte(10u8) }
+                else if nch == 116u8 { out.push_byte(9u8) }
+                else if nch == 34u8 { out.push_byte(34u8) }
+                else if nch == 92u8 { out.push_byte(92u8) }
+                else { out.push_byte(nch) }
+                continue(j + 2)
+            }
+            if ch == 34u8 { closed = true; break j + 1 }
+            out.push_byte(ch)
+            continue(j + 1)
+        }
+        if !closed {
+            fail ConfigError { message: "invalid config ${path}: unterminated string in '${value}'" }
+        }
+        let s = try { out.to_str()? } catch { std.Malformed { .. } => fail ConfigError { message: "invalid config ${path}: unterminated string in '${value}'" } }
+        result.push(s)
+        let idx2 = skip_ws(vb, after, end)
+        if idx2 >= end { break result }
+        if vb[idx2] != 44u8 {
+            fail ConfigError { message: "invalid config ${path}: expected ',' in array '${value}'" }
+        }
+        let idx3 = skip_ws(vb, idx2 + 1, end)
+        if idx3 >= end { break result }
+        continue(idx3)
+    }
+}
+
+priv fn skip_ws(bytes: [u8], idx: u64, end: u64) -> u64 {
+    loop (k: u64 = idx) {
+        if k >= end { break k }
+        let c = bytes[k]
+        if c == 32u8 || c == 9u8 || c == 10u8 { continue(k + 1) }
+        break k
+    }
+}
+
+pub fn ScourConfig.parse_loose_value(value: str, path: str) -> () fails { ConfigError } {
+    if value.starts_with("[") {
+        ScourConfig.parse_string_array(value, path)?
+        return ()
+    }
+    if value.starts_with("\"") {
+        ScourConfig.parse_string_array("[${value}]", path)?
+        return ()
+    }
+    let is_int = try { std.num.parse_i64(value)?; true } catch { std.Malformed { .. } | std.Overflow { .. } => false }
+    if is_int || value == "true" || value == "false" { return () }
+    fail ConfigError { message: "invalid config ${path}: unrecognized value '${value}'" }
+}
+
+test "config defaults" {
+    let cfg = ScourConfig.defaults("/home/x")
+    assert cfg.roots[0] == "/home/x/Developer"
+    assert cfg.fresh_build_days == 1
+}
+
+test "strip comment respects strings" {
+    assert ScourConfig.strip_comment("a = \"#x\" #y") == "a = \"#x\" "
+    assert ScourConfig.strip_comment("plain # c").trim() == "plain"
+}

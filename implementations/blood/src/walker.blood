@@ -1,0 +1,150 @@
+namespace scour
+
+pub struct WalkStats {
+    pub bytes: u64,
+    pub file_count: u64,
+    pub newest_mtime: i64,
+    pub errors: Vec<str>,
+    pub excluded: Vec<ExcludedPath>,
+}
+
+pub fn WalkStats.zero() -> WalkStats {
+    WalkStats { bytes: 0u64, file_count: 0u64, newest_mtime: 0i64, errors: [], excluded: [] }
+}
+
+const WALK_MAX_ERRORS: u64 = 256
+const WALK_MAX_EXCLUDED: u64 = 4096
+
+priv fn note_error(mut stats: WalkStats, path: str) {
+    if stats.errors.len() < WALK_MAX_ERRORS {
+        stats.errors.push(path.clone())
+    }
+}
+
+priv fn note_excluded(mut stats: WalkStats, path: str, reason: str) {
+    if stats.excluded.len() < WALK_MAX_EXCLUDED {
+        stats.excluded.push(ExcludedPath { path: ScourPaths.normalize(path), reason: reason.clone() })
+    }
+}
+
+/// Effective device id for a path: seam override when present, else the
+/// lstat `st_dev`. None means identity unavailable (fail closed).
+priv fn effective_dev(path: str, st: std.sys.CStat) -> Option<u64> needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys } {
+    match seam_device_override(path, false) {
+        .Some(.Device { dev }) => .Some(dev),
+        .Some(.Unknown) => .None,
+        .None => .Some(std.sys.stat_dev(st)),
+    }
+}
+
+/// Walk `path` without following symlinks and without crossing the
+/// starting device. Mirrors the C++ walker (lstat fallback semantics):
+/// fail-closed device boundary, `.git` admin trees count bytes but not
+/// age, directories contribute only their contents, symlinks contribute
+/// their own allocated bytes but are never followed or counted as files.
+pub fn walk_path(path: str, mut reporter: ProgressReporter, coarse_path: str) -> WalkStats needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let home = ScourPaths.home()
+    let stats = WalkStats.zero()
+    // Defense in depth: never walk anything under CoreDevice/DeviceFS.
+    if is_core_device_path(path, home) {
+        stats.excluded.push(ExcludedPath { path: ScourPaths.normalize(path), reason: CORE_DEVICE_REASON })
+        return stats
+    }
+    let root_st = match ScourPaths.lstat(path) {
+        .Some(s) => s,
+        .None => {
+            note_error(mut stats, path)
+            return stats
+        }
+    }
+    let root_dev = match effective_dev(path, root_st) {
+        .Some(d) => d,
+        .None => {
+            note_error(mut stats, path)
+            return stats
+        }
+    }
+    let root_mode = std.sys.stat_mode(root_st) & S_IFMT
+    let root_mtime = std.sys.stat_mtime(root_st).sec
+    if root_mtime > stats.newest_mtime { stats.newest_mtime = root_mtime }
+    if root_mode == S_IFREG {
+        stats.bytes = stats.bytes + allocated_of(root_st)
+        stats.file_count = stats.file_count + 1
+        return stats
+    }
+    if root_mode == S_IFLNK {
+        stats.bytes = stats.bytes + allocated_of(root_st)
+        return stats
+    }
+    if root_mode != S_IFDIR {
+        return stats
+    }
+    // Explicit stack of (dir, in_git_admin).
+    let stack_paths: Vec<str> = [path.clone()]
+    let stack_git: Vec<bool> = [false]
+    loop (round: u64 = 0) {
+        if stack_paths.is_empty() { break round }
+        let dir = stack_paths.pop() ?? ""
+        let in_git_admin = stack_git.pop() ?? false
+        process_dir(mut stats, dir, in_git_admin, root_dev, home, mut stack_paths, mut stack_git)
+        if reporter.enabled {
+            ProgressReporter.walker_progress(mut reporter, coarse_path.clone(), stats.bytes, stats.file_count)
+        }
+        continue(round + 1)
+    }
+    stats
+}
+
+priv fn allocated_of(st: std.sys.CStat) -> u64 {
+    let b = std.sys.stat_blocks(st)
+    if b > 0 { b.to_u64() * 512u64 } else { 0u64 }
+}
+
+priv fn process_dir(mut stats: WalkStats, dir: str, in_git_admin: bool, root_dev: u64, home: str, mut stack_paths: Vec<str>, mut stack_git: Vec<bool>) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let entries = match entries_opt {
+        .Some(e) => e,
+        .None => {
+            note_error(mut stats, dir.clone())
+            return
+        }
+    }
+    for entry in entries {
+        let name = entry.name.clone()
+        let child = if dir == "/" { "/${name}" } else { "${dir}/${name}" }
+        let st = match ScourPaths.lstat(child) {
+            .Some(s) => s,
+            .None => {
+                note_error(mut stats, child.clone())
+                continue
+            }
+        }
+        let dev = match effective_dev(child, st) {
+            .Some(d) => d,
+            .None => {
+                note_excluded(mut stats, child.clone(), unknown_device_exclusion_reason(child, home))
+                continue
+            }
+        }
+        if dev != root_dev {
+            note_excluded(mut stats, child.clone(), exclusion_reason(child, home))
+            continue
+        }
+        let mtime = std.sys.stat_mtime(st).sec
+        if !in_git_admin && name != ".git" && mtime > stats.newest_mtime {
+            stats.newest_mtime = mtime
+        }
+        let mode = std.sys.stat_mode(st) & S_IFMT
+        if mode == S_IFREG {
+            stats.bytes = stats.bytes + allocated_of(st)
+            stats.file_count = stats.file_count + 1
+        } else if mode == S_IFLNK {
+            stats.bytes = stats.bytes + allocated_of(st)
+        } else if mode == S_IFDIR {
+            stack_paths.push(child.clone())
+            stack_git.push(in_git_admin || name == ".git")
+        }
+    }
+}

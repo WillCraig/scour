@@ -1,0 +1,6 @@
+Package {
+    name: "scour"
+    version: "0.1.0"
+    entry: "scour.main"
+    ffi: Ffi { symbols: ["getppid"] }
+}

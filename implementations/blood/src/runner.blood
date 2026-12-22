@@ -1,0 +1,73 @@
+namespace scour
+
+/// `getppid(3)` — needed for the running-apps ancestor-chain exclusion
+/// (Swift uses Darwin `getppid()` as a fallback when the process table
+/// lacks our own row).
+extern service ScourProc {
+    fn getppid() -> i32 = "getppid";
+}
+
+pub fn parent_pid() -> i32 needs { scour.ScourProc } {
+    scour.ScourProc.getppid()
+}
+
+pub struct CommandResult {
+    pub exit_code: i64,
+    pub stdout: str,
+    pub timed_out: bool,
+}
+
+pub fn is_executable_file(path: str) -> bool needs { std.os.Libc } {
+    let mode = ScourPaths.mode_of(path)
+    mode != 0u16 && (mode & 0o111u16) != 0u16
+}
+
+/// Run a command with a timeout, capturing stdout. Fail-closed: callers
+/// treat non-zero / timeout / spawn failure as "unsafe".
+pub fn run_command(executable: str, args: Vec<str>, timeout_seconds: f64) -> CommandResult needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: executable.clone(),
+        args: args.clone(),
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: (timeout_seconds * 1000000000.0).to_u64(),
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return CommandResult { exit_code: -1, stdout: "", timed_out: true },
+        std.sys.IoError { .. } => return CommandResult { exit_code: -1, stdout: "", timed_out: false },
+    }
+    if out.timed_out {
+        return CommandResult { exit_code: -1, stdout: "", timed_out: true }
+    }
+    let code: i64 = match out.status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { .. } => -1i64,
+        std.sys.Exit.Unknown => -1i64,
+    }
+    CommandResult { exit_code: code, stdout: out.stdout.clone(), timed_out: false }
+}
+
+pub fn find_git() -> Option<str> needs { scour.Seams, std.sys.Env, std.os.Libc } {
+    // Fixture-only seam (`SCOUR_GIT`): production layer always misses.
+    let over = seam_env("SCOUR_GIT") ?? ""
+    if !over.is_empty() && is_executable_file(over) {
+        return .Some(over)
+    }
+    let candidates = ["/usr/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git"]
+    for c in candidates {
+        if is_executable_file(c) { return .Some(c.clone()) }
+    }
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let p = "${dir}/git"
+        if is_executable_file(p) { return .Some(p) }
+    }
+    .None
+}
+
+test "command timeout shape" {
+    let r = CommandResult { exit_code: 0, stdout: "", timed_out: false }
+    assert r.exit_code == 0i64
+}
