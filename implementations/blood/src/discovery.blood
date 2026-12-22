@@ -1,5 +1,6 @@
 namespace scour
 
+@derive(Copy)
 pub struct CheckBase {
     pub dev: u64,
     pub mode: u16,

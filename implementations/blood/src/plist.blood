@@ -20,7 +20,6 @@ pub fn xml_unescape(s: str) -> str {
     if !s.contains("&") { return s.clone() }
     let out = std.bytes.Bytes.new()
     let bytes: [u8] = s
-    let i: u64 = 0
     loop (i: u64 = 0) {
         if i >= bytes.len() { break i }
         let b = bytes[i]

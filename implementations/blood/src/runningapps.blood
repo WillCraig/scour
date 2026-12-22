@@ -9,6 +9,7 @@ pub struct RunningProcess {
     pub script_names: Vec<str>,
 }
 
+@derive(Copy)
 pub struct AppCheck {
     pub known: bool,
     pub running: bool,
@@ -184,7 +185,6 @@ pub fn parse_ps_line(raw: str) -> Option<RunningProcess> {
 priv fn split_first_fields(s: str, max_fields: u64) -> Vec<str> {
     let out: Vec<str> = []
     let bytes: [u8] = s
-    let i: u64 = 0
     loop (i: u64 = 0) {
         i = skip_ws_bytes(bytes, i)
         if i >= bytes.len() { break out }
@@ -243,7 +243,6 @@ priv fn plausible_bundle_prefix(prefix: str) -> bool {
     for i in 0..bytes.len() {
         let ch = bytes[i]
         if ch == 32u8 || ch == 9u8 {
-            let j = i + 1
             loop (j: u64 = i + 1) {
                 if j >= bytes.len() { break j }
                 let c = bytes[j]
@@ -308,7 +307,6 @@ priv fn add_identity(mut identity: Vec<str>, s: str) {
 priv fn split_ws(s: str) -> Vec<str> {
     let out: Vec<str> = []
     let bytes: [u8] = s
-    let i: u64 = 0
     loop (i: u64 = 0) {
         i = skip_ws_bytes(bytes, i)
         if i >= bytes.len() { break out }
@@ -374,7 +372,6 @@ priv fn interpreter_script_name(command: str, argv0: str) -> Option<str> {
     let tokens = split_ws(command)
     if tokens.len() <= 1u64 { return .None }
     let is_shell = base == "sh" || base == "bash" || base == "zsh" || base == "dash" || base == "fish"
-    let i: u64 = 1
     loop (i: u64 = 1) {
         if i >= tokens.len() { break .None }
         let t = strip_quotes(tokens[i].clone())

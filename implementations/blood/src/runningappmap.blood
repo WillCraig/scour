@@ -109,7 +109,6 @@ pub fn line_contains_token(line: str, token: str) -> bool {
     let tb: [u8] = token
     let require_before = is_alnum_byte(tb[0])
     let require_after = is_alnum_byte(tb[tb.len() - 1])
-    let from: u64 = 0
     loop (from: u64 = 0) {
         let at = try { line.find_from(token, from)? } catch { std.NotFound {} => u64.MAX }
         if at == u64.MAX { break false }

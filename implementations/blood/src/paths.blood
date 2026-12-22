@@ -9,8 +9,7 @@ pub fn ScourPaths.normalize(path: str) -> str {
         if part.is_empty() || part == "." { continue }
         if part == ".." {
             if !parts.is_empty() {
-                let _popped = try { parts.pop()? } catch { std.NotFound {} => "" }
-                let _ = _popped
+                parts.truncate(parts.len() - 1)
             }
             continue
         }
@@ -151,7 +150,6 @@ pub fn byte_order_less(a: str, b: str) -> bool {
     let ab: [u8] = a
     let bb: [u8] = b
     let n = std.num.min(ab.len(), bb.len())
-    let i: u64 = 0
     loop (i: u64 = 0) {
         if i >= n { break ab.len() < bb.len() }
         if ab[i] != bb[i] { break ab[i] < bb[i] }

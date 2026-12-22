@@ -120,7 +120,6 @@ priv fn parse_i64_or_null(s: str) -> Option<i64> {
 pub fn parse_args(args: Vec<str>) -> Options needs { std.sys.Stdio, std.os.Libc } {
     let opts = Options.new()
     let saw_command = false
-    let i: u64 = 1
     loop (i: u64 = 0) {
         if i >= args.len() { break i }
         let arg = args[i].clone()
@@ -687,11 +686,11 @@ priv fn path_component_distance(a: str, b: str) -> i64 {
     let bc = b.split("/")
     let common: u64 = 0
     let n = std.num.min(ac.len(), bc.len())
-    loop (k: u64 = 0) {
-        if common >= n { break common }
-        if ac[common] != bc[common] { break common }
+    loop {
+        if common >= n { break }
+        if ac[common] != bc[common] { break }
         common = common + 1
-        continue(common)
+        continue()
     }
     (ac.len() - common).to_i64() + (bc.len() - common).to_i64()
 }
@@ -1284,7 +1283,7 @@ pub fn run_all(args: Vec<str>) -> u8 needs { scour.Seams, std.sys.Env, std.os.Li
     let reporter = ProgressReporter.new(opts.progress, opts.command.clone(), mode.clone())
     let (items, errors, excluded_paths, _trunc) = collect_items(
         roots.clone(), enabled.clone(), config.clone(), git.clone(),
-        effective_include_global, effective_fresh, opts.older_than.clone(), 0i64, mut reporter,
+        effective_include_global, effective_fresh, opts.older_than, 0i64, mut reporter,
     )
 
     let unknown_selected_paths: Vec<str> = []
@@ -1414,7 +1413,7 @@ pub fn run_all(args: Vec<str>) -> u8 needs { scour.Seams, std.sys.Env, std.os.Li
             ProgressReporter.item_delete_started(mut reporter, item.clone())
             let family_key = containment_root_family(item.clone(), items_by_path)
             let family = family_by_root.lookup(family_key) ?? [item.clone()]
-            let outcome = delete_item(item.clone(), family, config.clone(), roots.clone(), effective_include_global, effective_fresh, opts.older_than.clone(), git.clone(), opts.permanent, mut errors)
+            let outcome = delete_item(item.clone(), family, config.clone(), roots.clone(), effective_include_global, effective_fresh, opts.older_than, git.clone(), opts.permanent, mut errors)
             items[idx].deleted = .Some(outcome.deleted)
             items[idx].disposition = outcome.disposition.clone()
             items[idx].trash_path = outcome.trash_path.clone()

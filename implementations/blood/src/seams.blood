@@ -29,6 +29,7 @@ pub fn seam_env(name: str) -> Option<str> needs { scour.Seams } {
 
 /// Parsed device-identity override (test seams only ever produce these;
 /// production always yields an empty list).
+@derive(Copy)
 pub enum DeviceOverrideValue {
     Device { dev: u64 },
     Unknown,

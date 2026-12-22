@@ -252,7 +252,6 @@ pub fn device_support_parse(basename: str) -> Option<Vec<i64>> {
 }
 
 pub fn device_support_compare(a: Vec<i64>, b: Vec<i64>) -> i64 {
-    let i: u64 = 0
     let n = std.num.max(a.len(), b.len())
     loop (i: u64 = 0) {
         if i >= n { break 0i64 }

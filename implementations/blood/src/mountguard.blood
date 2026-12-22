@@ -27,6 +27,7 @@ pub fn is_core_device_base(path: str, home: str) -> bool {
     canonical_for_core_check(path) == canonical_for_core_check(core_device_path(home))
 }
 
+@derive(Copy)
 pub struct DeviceProbe {
     pub exists: bool,
     pub dev: Option<u64>,
