@@ -31,7 +31,7 @@ if [ ! -x "$BINARY" ]; then
 fi
 if [ ! -f "$FIXTURE/manifest.json" ]; then
   echo "generating $SCALE fixtures in $FIXTURE ..."
-  python3 "$SCRIPT_DIR/generate-fixtures" --output "$FIXTURE" --scale "$SCALE" --force || exit 2
+  "$SCRIPT_DIR/generate-fixtures" --output "$FIXTURE" --scale "$SCALE" --force || exit 2
 fi
 SCALE_ACTUAL=$(python3 -c "import json;print(json.load(open('$FIXTURE/manifest.json'))['scale'])")
 FILES=$(python3 -c "import json;print(json.load(open('$FIXTURE/manifest.json'))['generated_file_count'])")

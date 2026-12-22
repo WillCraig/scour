@@ -1,0 +1,960 @@
+namespace benchtools
+
+/// Deterministic fixture generator: Blood replacement for the former
+/// `bench/generate-fixtures` Python script. Produces the identical fake
+/// workspace layout (same names, counts per scale, git states, mtimes);
+/// sparse-file sizes come from a local LCG seeded with the same seed
+/// (20261211) — sizes only affect apparent size of hole files, never
+/// allocated accounting, so byte-identical fixtures do not require
+/// replicating CPython's Mersenne Twister.
+pub const SEED: u64 = 20261211u64
+
+pub struct ScaleCounts {
+    pub derived: i64,
+    pub swift: i64,
+    pub rust: i64,
+    pub node: i64,
+    pub next: i64,
+    pub xcresult: i64,
+    pub cache: i64,
+    pub misc: i64,
+}
+
+pub fn normalize(path: str) -> str {
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if !parts.is_empty() { parts.truncate(parts.len() - 1) }
+            continue
+        }
+        parts.push(part.clone())
+    }
+    if parts.len() > 1 && parts[0] == "private" && (parts[1] == "tmp" || parts[1] == "var") {
+        let rest = parts.slice(1u64, parts.len())
+        parts.clear()
+        for p in rest { parts.push(p.clone()) }
+    }
+    let out = ""
+    for p in parts {
+        out.push("/")
+        out.push(p)
+    }
+    if out.is_empty() { "/" } else { out }
+}
+
+pub fn absolutize(path: str) -> str needs { std.sys.FsSys } {
+    let p = path.clone()
+    if !p.starts_with("/") {
+        let cwd = try { std.sys.cwd()? } catch { std.sys.IoError { .. } => "/" }
+        p = "${cwd}/${p}"
+    }
+    normalize(p)
+}
+
+pub fn json_escape(s: str) -> str {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34u8)
+    for b in bytes {
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b < 32u8 {
+            out.push_str("\\u")
+            out.push_str(std.text.fmt_hex_u64(b.to_u64(), 4u64))
+        } else { out.push_byte(b) }
+    }
+    out.push_byte(34u8)
+    try { out.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+pub fn rfc3339(epoch_sec: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: epoch_sec * 1000000000i64 })
+}
+
+pub fn parent_of(path: str) -> str {
+    let n = normalize(path)
+    if n == "/" { return "/" }
+    let bytes: [u8] = n
+    let last: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == 47u8 { last = i }
+    }
+    if last == 0u64 { "/" } else { n[0u64..last].clone() }
+}
+
+pub fn basename_of(path: str) -> str {
+    let n = normalize(path)
+    if n == "/" { return "/" }
+    let parts = n.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+pub fn mkdir_all(path: str) -> bool needs { std.os.Libc } {
+    try { std.os.mkdir_all(path)?; true } catch { std.os.Errno { .. } => false }
+}
+
+pub fn write_text(path: str, text: str) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.FsSys } {
+    let parent = parent_of(path)
+    if !mkdir_all(parent) { return false }
+    try { std.sys.write_text(path, text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn mode_of(path: str) -> u16 needs { std.os.Libc } {
+    let r: Option<std.sys.CStat> = try { .Some(std.os.lstat(path)?) } catch { std.os.Errno { .. } => .None }
+    match r {
+        .Some(st) => std.sys.stat_mode(st),
+        .None => 0u16,
+    }
+}
+
+pub fn exists_lp(path: str) -> bool needs { std.os.Libc } {
+    mode_of(path) != 0u16
+}
+
+pub fn is_symlink_lp(path: str) -> bool needs { std.os.Libc } {
+    (mode_of(path) & 0o170000u16) == 0o120000u16
+}
+
+pub fn is_directory_lp(path: str) -> bool needs { std.os.Libc } {
+    (mode_of(path) & 0o170000u16) == 0o040000u16
+}
+
+pub fn list_names(path: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => return .None }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    .Some(names)
+}
+
+pub fn remove_entry(path: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let mode = mode_of(path) & 0o170000u16
+    if mode == 0o040000u16 {
+        match list_names(path) {
+            .Some(names) => {
+                for name in names {
+                    let child = if path == "/" { "/${name}" } else { "${path}/${name}" }
+                    if !remove_entry(child) { return false }
+                }
+            }
+            .None => return false,
+        }
+        try { std.os.rmdir(path.clone())?; true } catch { std.os.Errno { .. } => false }
+    } else {
+        try { std.os.unlink(path.clone())?; true } catch { std.os.Errno { .. } => false }
+    }
+}
+
+pub struct Lcg {
+    pub state: u64,
+}
+
+pub fn Lcg.next_size(mut rng: Lcg) -> u64 {
+    rng.state = rng.state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+    (rng.state >> 33u64) % 8192u64
+}
+
+pub fn make_files(root: str, count: i64, mut rng: Lcg, mut total: i64) -> i64 needs { std.os.Libc } {
+    mkdir_all(root)
+    let i: i64 = 0
+    loop (i: i64 = 0) {
+        if i >= count { break i }
+        let shard = i / 1000
+        let shard_name = "${shard}"
+        while shard_name.len() < 3u64 { shard_name = "0${shard_name}" }
+        let sub = "${root}/s${shard_name}"
+        mkdir_all(sub)
+        let fidx = i % 1000
+        let file_name = "${fidx}"
+        while file_name.len() < 3u64 { file_name = "0${file_name}" }
+        let path = "${sub}/f${file_name}.dat"
+        let size = Lcg.next_size(mut rng)
+        let fd_opt: Option<std.os.Fd> = try { .Some(std.os.open(path.clone(), std.os.O_WRONLY | std.os.O_CREAT, 420u32)?) } catch { std.os.Errno { .. } => .None }
+        match fd_opt {
+            .Some(fd) => {
+                let _t = try { std.os.ftruncate(mut fd, size)?; true } catch { std.os.Errno { .. } => false }
+                std.os.close_quiet(move fd)
+            }
+            .None => (),
+        }
+        total = total + 1
+        continue(i + 1)
+    }
+    count
+}
+
+pub fn utime_path(path: str, when: i64) needs { std.os.Libc } {
+    let times = std.os.FileTimes {
+        access: std.os.Timespec { sec: when, nsec: 0 },
+        modified: std.os.Timespec { sec: when, nsec: 0 },
+    }
+    let _r = try { std.os.utimens(path.clone(), times, 0)?; true } catch { std.os.Errno { .. } => false }
+}
+
+pub fn set_mtime_tree(root: str, when: i64) needs { std.os.Libc, std.sys.Fs } {
+    // Collect dirs (deepest last), utime files during walk, dirs after.
+    let dirs: Vec<str> = []
+    let stack: Vec<str> = [root.clone()]
+    loop (round: u64 = 0) {
+        if stack.is_empty() { break round }
+        let dir = stack.pop() ?? ""
+        dirs.push(dir.clone())
+        match list_names(dir.clone()) {
+            .Some(names) => {
+                for name in names {
+                    let child = if dir == "/" { "/${name}" } else { "${dir}/${name}" }
+                    if is_symlink_lp(child.clone()) {
+                        // Python: symlink dirs skipped; symlink files utimed (follow).
+                        let target_is_dir = list_names(child.clone()).is_some()
+                        if target_is_dir { continue }
+                        utime_path(child.clone(), when)
+                        continue
+                    }
+                    if is_directory_lp(child.clone()) {
+                        stack.push(child.clone())
+                    } else {
+                        utime_path(child.clone(), when)
+                    }
+                }
+            }
+            .None => (),
+        }
+        continue(round + 1)
+    }
+    // dirs were collected parent-first per stack dive; reverse for children-first.
+    let i = dirs.len()
+    loop (k: u64 = 0) {
+        if i == 0u64 { break k }
+        i = i - 1
+        utime_path(dirs[i].clone(), when)
+        continue(k + 1)
+    }
+    utime_path(root.clone(), when)
+}
+
+pub fn git_env_entries() -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        entries.push("${k}=${v}")
+    }
+    let overrides = [
+        "GIT_AUTHOR_NAME=Scour Fixture",
+        "GIT_AUTHOR_EMAIL=fixture@example.invalid",
+        "GIT_COMMITTER_NAME=Scour Fixture",
+        "GIT_COMMITTER_EMAIL=fixture@example.invalid",
+        "GIT_AUTHOR_DATE=2024-01-01T00:00:00Z",
+        "GIT_COMMITTER_DATE=2024-01-01T00:00:00Z",
+        "GIT_CONFIG_NOSYSTEM=1",
+    ]
+    for o in overrides {
+        let key = o.split("=")[0].clone()
+        let replaced = false
+        let out: Vec<str> = []
+        for e in entries.clone() {
+            let ek = e.split("=")[0].clone()
+            if ek == key {
+                out.push(o.clone())
+                replaced = true
+            } else {
+                out.push(e.clone())
+            }
+        }
+        entries = out.clone()
+        if !replaced { entries.push(o.clone()) }
+    }
+    entries
+}
+
+pub fn run_git(args: Vec<str>, cwd: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let git = if exists_lp("/usr/bin/git") { "/usr/bin/git" } else { "git" }
+    let cmd = std.sys.Command {
+        program: git.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        env: .Some(git_env_entries()),
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return false }
+    if out.timed_out { return false }
+    match out.status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+pub fn git_ok(args: Vec<str>, cwd: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    run_git(args, cwd)
+}
+
+pub fn git_init(path: str) -> bool needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Stdio } {
+    mkdir_all(path)
+    run_git(["init", "-b", "main", path.clone()], "")
+}
+
+pub fn git_commit_all(path: str, message: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    if !run_git(["add", "-A"], path.clone()) { return false }
+    run_git(["commit", "-q", "-m", message.clone()], path.clone())
+}
+
+pub fn write_file(path: str, text: str) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.FsSys } {
+    write_text(path, text)
+}
+
+pub fn make_pushed_repo(path: str, remote_bare: str, files: Vec<(str, str)>) -> bool needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Stdio } {
+    if !git_init(path.clone()) { return false }
+    for (rel, text) in files {
+        if !write_file("${path}/${rel}", text) { return false }
+    }
+    if !git_commit_all(path.clone(), "fixture commit") { return false }
+    if !run_git(["init", "--bare", "-b", "main", remote_bare.clone()], "") { return false }
+    if !run_git(["remote", "add", "origin", remote_bare.clone()], path.clone()) { return false }
+    run_git(["push", "-q", "origin", "main"], path.clone())
+}
+
+pub enum PlistVal {
+    Str { value: str },
+    Date { epoch: i64 },
+    Int { value: i64 },
+    Bool { value: bool },
+}
+
+pub fn xml_escape(s: str) -> str {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        if b == 38u8 { out.push_str("&amp;") }
+        else if b == 60u8 { out.push_str("&lt;") }
+        else if b == 62u8 { out.push_str("&gt;") }
+        else { out.push_byte(b) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn plist_xml(pairs: Vec<(str, PlistVal)>) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    out.push("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push("<plist version=\"1.0\">\n<dict>\n")
+    for (key, val) in pairs {
+        out.push("<key>${xml_escape(key)}</key>\n")
+        match val {
+            .Str { value } => out.push("<string>${xml_escape(value)}</string>\n"),
+            .Date { epoch } => out.push("<date>${rfc3339(epoch)}</date>\n"),
+            .Int { value } => out.push("<integer>${value}</integer>\n"),
+            .Bool { value } => out.push(if value { "<true/>\n" } else { "<false/>\n" }),
+        }
+    }
+    out.push("</dict>\n</plist>\n")
+    out
+}
+
+pub const FAKE_SIMCTL_SCRIPT: str = r##"#!/usr/bin/env python3
+import json, os, shutil, sys
+state_path = os.environ.get("SCOUR_FAKE_SIMCTL_STATE", "")
+log_path = os.environ.get("SCOUR_FAKE_SIMCTL_LOG", "")
+def load():
+    with open(state_path) as fh:
+        return json.load(fh)
+def main():
+    args = sys.argv[1:]
+    mode = os.environ.get("SCOUR_FAKE_SIMCTL_MODE", "")
+    if args[:2] == ["list", "devices"]:
+        if mode == "malformed":
+            sys.stdout.write("{not json at all")
+            return 0
+        if mode == "fail":
+            print("simctl: simulated failure", file=sys.stderr)
+            return 1
+        groups = {}
+        for udid, d in load().get("devices", {}).items():
+            rt = d.get("runtime", "com.apple.CoreSimulator.SimRuntime.iOS-17-0")
+            groups.setdefault(rt, []).append({
+                "udid": udid, "name": d.get("name", "FixtureDevice"),
+                "state": d.get("state", "Shutdown"), "lastUsedAt": d.get("lastUsedAt"),
+                "isAvailable": d.get("isAvailable", True),
+                "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17",
+                "dataPath": ""})
+        json.dump({"devices": groups}, sys.stdout)
+        return 0
+    if args[:2] == ["list", "runtimes"]:
+        rts, seen = [], set()
+        for d in load().get("devices", {}).values():
+            rt = d.get("runtime", "com.apple.CoreSimulator.SimRuntime.iOS-17-0")
+            if rt not in seen:
+                seen.add(rt)
+                rts.append({"identifier": rt, "version": "17.0", "isAvailable": True})
+        json.dump({"runtimes": rts}, sys.stdout)
+        return 0
+    if args[:1] == ["delete"] and len(args) == 2:
+        udid = args[1]
+        dev = load().get("devices", {}).get(udid)
+        if log_path:
+            with open(log_path, "a") as fh:
+                fh.write("delete " + udid + "\n")
+        if dev is None or dev.get("state") != "Shutdown":
+            print("simctl: cannot delete " + udid, file=sys.stderr)
+            return 1
+        home = os.environ.get("HOME", "")
+        for base in ("Library/Developer/CoreSimulator/Devices",
+                     "Library/Developer/CoreSimulator/XCTestDevices",
+                     "Library/Developer/Xcode/XCTestDevices"):
+            p = os.path.join(home, base, udid)
+            if os.path.islink(p):
+                os.unlink(p)
+            elif os.path.lexists(p):
+                shutil.rmtree(p)
+        return 0
+    print("fake simctl: unsupported args " + repr(args), file=sys.stderr)
+    return 1
+sys.exit(main())
+"##
+
+pub const FAKE_PS_SCRIPT: str = r##"#!/usr/bin/env python3
+import os, sys
+p = os.environ.get("SCOUR_FAKE_PS_STATE", "")
+if p and os.path.exists(p):
+    for line in open(p):
+        name = line.strip()
+        if name:
+            print("/Applications/" + name + ".app/Contents/MacOS/" + name)
+sys.exit(0)
+"##
+
+pub fn chmod755(path: str) -> bool needs { std.os.Libc } {
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.os.open(path.clone(), std.os.O_RDONLY, 0u32)?) } catch { std.os.Errno { .. } => .None }
+    match fd_opt {
+        .Some(fd) => {
+            let raw = std.os.into_raw(move fd)
+            let ok = try { std.os.fchmod(raw, 493u32)?; true } catch { std.os.Errno { .. } => false }
+            std.os.close_quiet(std.os.from_raw(raw))
+            ok
+        }
+        .None => false,
+    }
+}
+
+pub struct SimEntry {
+    pub name: str,
+    pub state: str,
+    pub runtime: str,
+    pub last_used_rfc: str,
+}
+
+pub fn scales_for(scale: str) -> Option<ScaleCounts> {
+    match scale {
+        "small" => .Some(ScaleCounts { derived: 300, swift: 600, rust: 400, node: 600, next: 250, xcresult: 150, cache: 250, misc: 40 }),
+        "medium" => .Some(ScaleCounts { derived: 16000, swift: 18000, rust: 14000, node: 18000, next: 8000, xcresult: 4000, cache: 5000, misc: 300 }),
+        "large" => .Some(ScaleCounts { derived: 36000, swift: 42000, rust: 30000, node: 42000, next: 18000, xcresult: 9000, cache: 12000, misc: 800 }),
+        _ => .None,
+    }
+}
+
+pub struct Gen {
+    pub rng: Lcg,
+    pub total: i64,
+    pub sim_state: Vec<(str, SimEntry)>,
+}
+
+pub fn gen_files(mut g: Gen, root: str, count: i64) -> bool needs { std.os.Libc } {
+    make_files(root.clone(), count, mut g.rng, mut g.total)
+    true
+}
+
+pub fn swift_project(mut g: Gen, dev: str, remotes: str, name: str, counts: ScaleCounts, setup_kind: str) -> bool needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock } {
+    let path = "${dev}/${name}"
+    if !git_init(path.clone()) { return false }
+    write_file("${path}/Package.swift", "// ${name}\n")
+    write_file("${path}/src.txt", "v1\n")
+    write_file("${path}/.gitignore", ".build/\n")
+    if !git_commit_all(path.clone(), "init") { return false }
+    if setup_kind == "unpushed" {
+        let bare = "${remotes}/repos-unpushed.git"
+        if !run_git(["init", "--bare", "-b", "main", bare.clone()], "") { return false }
+        if !run_git(["remote", "add", "origin", bare.clone()], path.clone()) { return false }
+        if !run_git(["push", "-q", "origin", "main"], path.clone()) { return false }
+        write_file("${path}/src.txt", "v2 unpushed\n")
+        if !git_commit_all(path.clone(), "unpushed commit") { return false }
+    } else if setup_kind == "stash" {
+        let bare = "${remotes}/repos-stash.git"
+        if !run_git(["init", "--bare", "-b", "main", bare.clone()], "") { return false }
+        if !run_git(["remote", "add", "origin", bare.clone()], path.clone()) { return false }
+        if !run_git(["push", "-q", "origin", "main"], path.clone()) { return false }
+        write_file("${path}/stashme.txt", "stashed change\n")
+        if !run_git(["stash", "push", "-q", "--include-untracked", "-m", "fixture stash"], path.clone()) { return false }
+    } else if setup_kind == "untracked" {
+        let bare = "${remotes}/repos-untracked.git"
+        if !run_git(["init", "--bare", "-b", "main", bare.clone()], "") { return false }
+        if !run_git(["remote", "add", "origin", bare.clone()], path.clone()) { return false }
+        if !run_git(["push", "-q", "origin", "main"], path.clone()) { return false }
+        write_file("${path}/untracked.txt", "untracked\n")
+    }
+    gen_files(mut g, "${path}/.build", counts.misc * 2)
+    set_mtime_tree("${path}/.build", old_epoch())
+    true
+}
+
+pub fn now_epoch() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1000000000i64
+}
+
+pub fn old_epoch() -> i64 needs { std.sys.Clock } {
+    now_epoch() - 40i64 * 86400i64
+}
+
+pub fn make_device(mut g: Gen, home: str, base_rel: str, udid: str, runtime: str, state: Option<str>, last_used_ts: i64, mtime: i64, with_plist: bool, name: str, counts: ScaleCounts) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Clock } {
+    let d = "${home}/${base_rel}/${udid}"
+    gen_files(mut g, d.clone(), counts.misc)
+    if with_plist {
+        let pairs: Vec<(str, PlistVal)> = [
+            ("UDID", .Str { value: udid.clone() }),
+            ("name", .Str { value: name.clone() }),
+            ("runtime", .Str { value: runtime.clone() }),
+            ("deviceType", .Str { value: "com.apple.CoreSimulator.SimDeviceType.iPhone-17" }),
+            ("state", .Int { value: 1 }),
+            ("lastUsedAt", .Date { epoch: last_used_ts }),
+            ("isDeleted", .Bool { value: false }),
+            ("isEphemeral", .Bool { value: false }),
+        ]
+        write_file("${d}/device.plist", plist_xml(pairs))
+    }
+    set_mtime_tree(d.clone(), mtime)
+    match state {
+        .Some(st) => g.sim_state.push((udid.clone(), SimEntry { name: name.clone(), state: st.clone(), runtime: runtime.clone(), last_used_rfc: rfc3339(last_used_ts) })),
+        .None => (),
+    }
+    true
+}
+
+pub fn symlink_to(target: str, link: str) -> bool needs { std.os.Libc } {
+    mkdir_all(parent_of(link))
+    try { std.os.symlink(target.clone(), link.clone())?; true } catch { std.os.Errno { .. } => false }
+}
+
+pub fn generate(out: str, scale_name: str, counts: ScaleCounts) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let now = now_epoch()
+    let old = now - 40i64 * 86400i64
+    let recent = now - 86400i64
+    let day: i64 = 86400i64
+    let g = Gen { rng: Lcg { state: SEED }, total: 0, sim_state: [] }
+    let home = "${out}/home"
+    let dev = "${home}/Developer"
+    let remotes = "${out}/remotes"
+    mkdir_all(dev)
+    mkdir_all(remotes)
+
+    let dd = "${home}/Library/Developer/Xcode/DerivedData"
+    gen_files(mut g, "${dd}/AppDerived-aaa", counts.derived / 2)
+    set_mtime_tree("${dd}/AppDerived-aaa", old)
+    gen_files(mut g, "${dd}/AppDerived-bbb", counts.derived - counts.derived / 2)
+    set_mtime_tree("${dd}/AppDerived-bbb", old)
+    gen_files(mut g, "${dd}/AppDerived-fresh", counts.misc * 2)
+    set_mtime_tree("${dd}/AppDerived-fresh", now)
+
+    for rel in ["Library/Caches/Homebrew", ".cargo/registry/cache", ".cargo/git/checkouts", ".npm/_cacache", "Library/pnpm/store", ".cache/uv", "Library/Caches/pip"] {
+        let p = "${home}/${rel}"
+        gen_files(mut g, p.clone(), counts.cache)
+        set_mtime_tree(p.clone(), old)
+    }
+
+    let measure = "${dev}/measure"
+    write_file("${measure}/Package.swift", "// protected swift package\n")
+    gen_files(mut g, "${measure}/.build", counts.misc * 2)
+    write_file("${measure}/SENTINEL.txt", "protected sentinel\n")
+    set_mtime_tree("${measure}/.build", old)
+
+    let awake = "${dev}/awake"
+    write_file("${awake}/SENTINEL.txt", "protected sentinel awake\n")
+    gen_files(mut g, "${awake}/.build", counts.misc)
+    set_mtime_tree("${awake}/.build", old)
+
+    let clean_swift = "${dev}/clean-swift"
+    make_pushed_repo(clean_swift.clone(), "${remotes}/clean-swift.git", [("Package.swift", "// clean swift\n"), ("src.txt", "clean\n"), (".gitignore", ".build/\n")])
+    gen_files(mut g, "${clean_swift}/.build", counts.swift)
+    set_mtime_tree("${clean_swift}/.build", old)
+
+    let dirty_swift = "${dev}/dirty-swift"
+    git_init(dirty_swift.clone())
+    write_file("${dirty_swift}/Package.swift", "// dirty swift\n")
+    write_file("${dirty_swift}/src.txt", "committed\n")
+    write_file("${dirty_swift}/.gitignore", ".build/\n")
+    git_commit_all(dirty_swift.clone(), "init")
+    run_git(["init", "--bare", "-b", "main", "${remotes}/dirty-swift.git"], "")
+    run_git(["remote", "add", "origin", "${remotes}/dirty-swift.git"], dirty_swift.clone())
+    run_git(["push", "-q", "origin", "main"], dirty_swift.clone())
+    gen_files(mut g, "${dirty_swift}/.build", counts.misc * 2)
+    set_mtime_tree("${dirty_swift}/.build", old)
+    write_file("${dirty_swift}/src.txt", "dirty uncommitted change\n")
+
+    swift_project(mut g, dev.clone(), remotes.clone(), "repos-unpushed", counts, "unpushed")
+    swift_project(mut g, dev.clone(), remotes.clone(), "repos-stash", counts, "stash")
+    swift_project(mut g, dev.clone(), remotes.clone(), "repos-noremote", counts, "none")
+    swift_project(mut g, dev.clone(), remotes.clone(), "repos-untracked", counts, "untracked")
+
+    let fresh_swift = "${dev}/fresh-swift"
+    make_pushed_repo(fresh_swift.clone(), "${remotes}/fresh-swift.git", [("Package.swift", "// fresh swift\n"), ("src.txt", "fresh\n"), (".gitignore", ".build/\n")])
+    gen_files(mut g, "${fresh_swift}/.build", counts.misc * 2)
+    set_mtime_tree("${fresh_swift}/.build", now)
+
+    let age1d_swift = "${dev}/swift-age1d"
+    make_pushed_repo(age1d_swift.clone(), "${remotes}/swift-age1d.git", [("Package.swift", "// one day old swift\n"), ("src.txt", "age1d\n"), (".gitignore", ".build/\n")])
+    gen_files(mut g, "${age1d_swift}/.build", counts.misc * 2)
+    set_mtime_tree("${age1d_swift}/.build", now - 36i64 * 3600i64)
+
+    let fresh_rust = "${dev}/fresh-rust"
+    make_pushed_repo(fresh_rust.clone(), "${remotes}/fresh-rust.git", [("Cargo.toml", "[package]\nname=\"x\"\n"), ("src.txt", "fresh rust\n"), (".gitignore", "target/\n")])
+    gen_files(mut g, "${fresh_rust}/target", counts.misc * 2)
+    set_mtime_tree("${fresh_rust}/target", now)
+
+    let rust_app = "${dev}/rust-app"
+    make_pushed_repo(rust_app.clone(), "${remotes}/rust-app.git", [("Cargo.toml", "[package]\nname=\"x\"\n"), ("src.txt", "rust\n"), (".gitignore", "target/\n")])
+    gen_files(mut g, "${rust_app}/target", counts.rust)
+    set_mtime_tree("${rust_app}/target", old)
+
+    let no_marker_rust = "${dev}/rust-no-marker"
+    gen_files(mut g, "${no_marker_rust}/target", counts.misc)
+    set_mtime_tree("${no_marker_rust}/target", old)
+
+    let node_app = "${dev}/node-app"
+    make_pushed_repo(node_app.clone(), "${remotes}/node-app.git", [("package.json", "{}\n"), ("src.txt", "node\n"), (".gitignore", "node_modules/\n")])
+    gen_files(mut g, "${node_app}/node_modules", counts.node)
+    write_file("${node_app}/node_modules/pkg/package.json", "{}\n")
+    gen_files(mut g, "${node_app}/node_modules/pkg/node_modules", counts.misc)
+    set_mtime_tree("${node_app}/node_modules", old)
+
+    let no_marker_node = "${dev}/node-no-marker"
+    gen_files(mut g, "${no_marker_node}/node_modules", counts.misc)
+    write_file("${no_marker_node}/node_modules/pkg/package.json", "{}\n")
+    gen_files(mut g, "${no_marker_node}/node_modules/pkg/node_modules", counts.misc)
+    set_mtime_tree("${no_marker_node}/node_modules", old)
+
+    let real_modules = "${dev}/real-modules-data"
+    gen_files(mut g, real_modules.clone(), counts.misc * 2)
+    write_file("${real_modules}/SENTINEL.txt", "symlink target sentinel\n")
+    set_mtime_tree(real_modules.clone(), old)
+    let linked_node = "${dev}/linked-node-app"
+    write_file("${linked_node}/package.json", "{}\n")
+    symlink_to(real_modules.clone(), "${linked_node}/node_modules")
+
+    let next_app = "${dev}/next-app"
+    write_file("${next_app}/package.json", "{}\n")
+    write_file("${next_app}/next.config.js", "module.exports={}\n")
+    gen_files(mut g, "${next_app}/.next", counts.next)
+    set_mtime_tree("${next_app}/.next", old)
+
+    let scratch_base = "${dev}/t3-runs"
+    mkdir_all(scratch_base.clone())
+    let sc_old = "${scratch_base}/scratch-clean-old"
+    make_pushed_repo(sc_old.clone(), "${remotes}/scratch-clean-old.git", [("src.txt", "old clean\n"), ("Package.swift", "// scratch with build\n"), (".gitignore", "work/\n.build/\n")])
+    gen_files(mut g, "${sc_old}/work", counts.misc)
+    gen_files(mut g, "${sc_old}/.build", counts.misc * 2)
+    let big = ""
+    let bi: i64 = 0
+    loop (bi: i64 = 0) {
+        if bi >= 262144i64 { break bi }
+        big.push("x")
+        continue(bi + 1)
+    }
+    write_file("${sc_old}/.build/real-bytes.bin", big)
+    set_mtime_tree(sc_old.clone(), old)
+
+    let sc_family = "${scratch_base}/scratch-family-blocked"
+    make_pushed_repo(sc_family.clone(), "${remotes}/scratch-family-blocked.git", [("src.txt", "family blocked\n"), ("Package.swift", "// family blocked\n"), (".gitignore", "work/\n.build/\n*.xcresult/\n")])
+    gen_files(mut g, "${sc_family}/work", counts.misc)
+    gen_files(mut g, "${sc_family}/.build", counts.misc * 2)
+    gen_files(mut g, "${sc_family}/InnerZero.xcresult", counts.misc)
+    set_mtime_tree(sc_family.clone(), old)
+    set_mtime_tree("${sc_family}/InnerZero.xcresult", 0)
+
+    let sc_dirty = "${scratch_base}/scratch-dirty-old"
+    make_pushed_repo(sc_dirty.clone(), "${remotes}/scratch-dirty-old.git", [("src.txt", "dirty\n"), (".gitignore", "work/\n")])
+    gen_files(mut g, "${sc_dirty}/work", counts.misc)
+    write_file("${sc_dirty}/src.txt", "modified after commit\n")
+
+    let sc_recent = "${scratch_base}/scratch-clean-recent"
+    make_pushed_repo(sc_recent.clone(), "${remotes}/scratch-clean-recent.git", [("src.txt", "recent\n"), ("Package.swift", "// recent scratch with build\n"), (".gitignore", "work/\n.build/\n")])
+    gen_files(mut g, "${sc_recent}/work", counts.misc)
+    gen_files(mut g, "${sc_recent}/.build", counts.misc * 2)
+    set_mtime_tree(sc_recent.clone(), now - 2i64 * day)
+
+    let sc_unpushed = "${scratch_base}/scratch-unpushed-old"
+    make_pushed_repo(sc_unpushed.clone(), "${remotes}/scratch-unpushed-old.git", [("src.txt", "v1\n"), (".gitignore", "work/\n")])
+    gen_files(mut g, "${sc_unpushed}/work", counts.misc)
+    write_file("${sc_unpushed}/src.txt", "v2 unpushed\n")
+    git_commit_all(sc_unpushed.clone(), "unpushed")
+    set_mtime_tree(sc_unpushed.clone(), old)
+
+    let main_repo = "${dev}/main-repo"
+    make_pushed_repo(main_repo.clone(), "${remotes}/main-repo.git", [("src.txt", "main\n"), ("Package.swift", "// main package\n"), (".gitignore", "work/\n.build/\n")])
+    let wt_base = "${dev}/worktrees"
+    mkdir_all(wt_base.clone())
+    let wt_clean = "${wt_base}/wt-clean"
+    run_git(["worktree", "add", "-q", wt_clean.clone(), "HEAD"], main_repo.clone())
+    gen_files(mut g, "${wt_clean}/work", counts.misc)
+    gen_files(mut g, "${wt_clean}/.build", counts.misc * 2)
+    set_mtime_tree(wt_clean.clone(), old)
+    let wt_dirty = "${wt_base}/wt-dirty"
+    run_git(["worktree", "add", "-q", wt_dirty.clone(), "HEAD"], main_repo.clone())
+    write_file("${wt_dirty}/src.txt", "dirty worktree\n")
+
+    let xcresult = "${dev}/results/Task.xcresult"
+    gen_files(mut g, xcresult.clone(), counts.xcresult)
+    set_mtime_tree(xcresult.clone(), old)
+    let zero_xcresult = "${dev}/results/ZeroMtime.xcresult"
+    gen_files(mut g, zero_xcresult.clone(), counts.misc * 2)
+    set_mtime_tree(zero_xcresult.clone(), 0)
+
+    // iOS backups
+    let backup_root = "${home}/Library/Application Support/MobileSync/Backup"
+    mkdir_all(backup_root.clone())
+    let b1 = "${backup_root}/00008030-000E21343E96002E"
+    gen_files(mut g, b1.clone(), counts.misc * 3)
+    write_file("${b1}/Info.plist", plist_xml([
+        ("Device Name", .Str { value: "Will's iPhone" }),
+        ("Display Name", .Str { value: "Will's iPhone" }),
+        ("Product Type", .Str { value: "iPhone14,5" }),
+        ("Serial Number", .Str { value: "F17LQ00001" }),
+        ("Target Identifier", .Str { value: "00008030-000E21343E96002E" }),
+        ("Last Backup Date", .Date { epoch: old }),
+        ("GUID", .Str { value: "00008030-000E21343E96002E" }),
+        ("Is Encrypted", .Bool { value: false }),
+    ]))
+    write_file("${b1}/Manifest.plist", "fake manifest")
+    set_mtime_tree(b1.clone(), old)
+    let b2 = "${backup_root}/00008030-000E21343E96002F"
+    gen_files(mut g, b2.clone(), counts.misc * 2)
+    write_file("${b2}/Info.plist", plist_xml([
+        ("Device Name", .Str { value: "Will's iPhone" }),
+        ("Last Backup Date", .Date { epoch: old - 2i64 * day }),
+    ]))
+    set_mtime_tree(b2.clone(), old - 2i64 * day)
+    let b3 = "${backup_root}/00008027-001A2B3C4D5E6F78"
+    gen_files(mut g, b3.clone(), counts.misc * 4)
+    write_file("${b3}/Info.plist", plist_xml([
+        ("Device Name", .Str { value: "Will's iPad" }),
+        ("Last Backup Date", .Date { epoch: old - 5i64 * day }),
+    ]))
+    set_mtime_tree(b3.clone(), old - 5i64 * day)
+    let b4 = "${backup_root}/FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF"
+    gen_files(mut g, b4.clone(), counts.misc)
+    write_file("${b4}/Info.plist", plist_xml([
+        ("Product Type", .Str { value: "iPhone99,1" }),
+        ("Is Encrypted", .Bool { value: true }),
+    ]))
+    set_mtime_tree(b4.clone(), old)
+    symlink_to(b1.clone(), "${backup_root}/SYMLINK-BACKUP")
+
+    // v1.1 placements
+    let rt17 = "com.apple.CoreSimulator.SimRuntime.iOS-17-0"
+    let rt18 = "com.apple.CoreSimulator.SimRuntime.iOS-18-0"
+    let dev_base = "Library/Developer/CoreSimulator/Devices"
+    make_device(mut g, home.clone(), dev_base, "11111111-1111-1111-1111-111111111111", rt17, .Some("Shutdown"), old, old, true, "OldShutdown", counts)
+    let booted = make_device(mut g, home.clone(), dev_base, "22222222-2222-2222-2222-222222222222", rt18, .Some("Booted"), now, old, true, "BootedPhone", counts)
+    let _ = booted
+    write_file("${home}/${dev_base}/22222222-2222-2222-2222-222222222222/SENTINEL.txt", "booted device sentinel\n")
+    set_mtime_tree("${home}/${dev_base}/22222222-2222-2222-2222-222222222222", old)
+    make_device(mut g, home.clone(), dev_base, "33333333-3333-3333-3333-333333333333", rt18, .Some("Shutdown"), old, old, true, "ShutdownOnBootedRuntime", counts)
+    make_device(mut g, home.clone(), dev_base, "44444444-4444-4444-4444-444444444444", rt17, .Some("Shutdown"), old, now, true, "RecentMtime", counts)
+    make_device(mut g, home.clone(), dev_base, "55555555-5555-5555-5555-555555555555", rt17, .Some("Shutdown"), now - day, old, true, "RecentLastUsed", counts)
+    make_device(mut g, home.clone(), dev_base, "66666666-6666-6666-6666-666666666666", rt17, .None, old, old, true, "UnknownState", counts)
+    make_device(mut g, home.clone(), dev_base, "77777777-7777-7777-7777-777777777777", rt17, .None, old, old, false, "NoPlist", counts)
+    make_device(mut g, home.clone(), dev_base, "88888888-8888-8888-8888-888888888888", rt17, .Some("Shutdown"), old, old, true, "ProtectedPhone", counts)
+    make_device(mut g, home.clone(), dev_base, "99999999-9999-9999-9999-999999999999", rt17, .Some("Booting"), old, old, true, "BootingPhone", counts)
+    gen_files(mut g, "${home}/${dev_base}/NotADevice", counts.misc)
+    set_mtime_tree("${home}/${dev_base}/NotADevice", old)
+    symlink_to("${home}/${dev_base}/11111111-1111-1111-1111-111111111111", "${home}/${dev_base}/AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA")
+
+    let xct_base = "Library/Developer/CoreSimulator/XCTestDevices"
+    make_device(mut g, home.clone(), xct_base, "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB", rt17, .Some("Shutdown"), old, old, true, "OldXCTest", counts)
+    make_device(mut g, home.clone(), xct_base, "CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC", rt17, .Some("Shutdown"), old, now, true, "RecentXCTest", counts)
+
+    let ds_base = "${home}/Library/Developer/Xcode/iOS DeviceSupport"
+    gen_files(mut g, "${ds_base}/15.0 (20A362)", counts.misc)
+    set_mtime_tree("${ds_base}/15.0 (20A362)", old)
+    gen_files(mut g, "${ds_base}/16.0 (21A305)", counts.misc)
+    set_mtime_tree("${ds_base}/16.0 (21A305)", now)
+    let ds_newest = "${ds_base}/17.0 (21A329)"
+    gen_files(mut g, ds_newest.clone(), counts.misc)
+    write_file("${ds_newest}/SENTINEL.txt", "newest devicesupport sentinel\n")
+    set_mtime_tree(ds_newest.clone(), old)
+    gen_files(mut g, "${ds_base}/MysteryDir", counts.misc)
+    set_mtime_tree("${ds_base}/MysteryDir", old)
+
+    for rel in [".gradle/caches", ".m2/repository", ".bun/install/cache"] {
+        let p = "${home}/${rel}"
+        gen_files(mut g, p.clone(), counts.misc)
+        set_mtime_tree(p.clone(), old)
+    }
+
+    let lc_base = "${home}/Library/Caches"
+    gen_files(mut g, "${lc_base}/OldApp", counts.misc)
+    set_mtime_tree("${lc_base}/OldApp", old)
+    let safari_cache = "${lc_base}/Safari"
+    gen_files(mut g, safari_cache.clone(), counts.misc)
+    write_file("${safari_cache}/SENTINEL.txt", "running app cache sentinel\n")
+    set_mtime_tree(safari_cache.clone(), old)
+    gen_files(mut g, "${lc_base}/FreshApp", counts.misc)
+    set_mtime_tree("${lc_base}/FreshApp", now)
+
+    let ll_base = "${home}/Library/Logs"
+    gen_files(mut g, "${ll_base}/OldTool", counts.misc)
+    set_mtime_tree("${ll_base}/OldTool", old)
+    gen_files(mut g, "${ll_base}/FreshTool", counts.misc)
+    set_mtime_tree("${ll_base}/FreshTool", now)
+    let log_line = ""
+    let li2: i64 = 0
+    loop (li2: i64 = 0) {
+        if li2 >= 64i64 { break li2 }
+        log_line.push("old top-level log line\n")
+        continue(li2 + 1)
+    }
+    write_file("${ll_base}/OldTool.log", log_line.clone())
+    utime_path("${ll_base}/OldTool.log", old)
+    let fresh_log = ""
+    let li3: i64 = 0
+    loop (li3: i64 = 0) {
+        if li3 >= 64i64 { break li3 }
+        fresh_log.push("fresh top-level log line\n")
+        continue(li3 + 1)
+    }
+    write_file("${ll_base}/FreshTool.log", fresh_log.clone())
+    utime_path("${ll_base}/FreshTool.log", now)
+    write_file("${ll_base}/Protected.log", "protected top-level log sentinel\n")
+    utime_path("${ll_base}/Protected.log", old)
+    symlink_to("${ll_base}/OldTool.log", "${ll_base}/Linked.log")
+
+    // sim-state.json
+    let sim_json = "{\n  \"devices\": {"
+    let first_sim = true
+    for (udid, e) in g.sim_state.clone() {
+        if !first_sim { sim_json.push(",") }
+        first_sim = false
+        sim_json.push("\n    ${json_escape(udid)}: {\"name\": ${json_escape(e.name)}, \"state\": ${json_escape(e.state)}, \"runtime\": ${json_escape(e.runtime)}, \"lastUsedAt\": ${json_escape(e.last_used_rfc)}, \"isAvailable\": true}")
+    }
+    sim_json.push("\n  }\n}\n")
+    write_file("${out}/sim-state.json", sim_json)
+    write_file("${out}/ps-state.txt", "Safari\n")
+    write_file("${out}/fake-simctl", FAKE_SIMCTL_SCRIPT.clone())
+    chmod755("${out}/fake-simctl")
+    write_file("${out}/fake-ps", FAKE_PS_SCRIPT.clone())
+    chmod755("${out}/fake-ps")
+
+    symlink_to(measure.clone(), "${dev}/link-to-protected")
+    symlink_to("/nonexistent/scour-fixture-target", "${dev}/dangling-link")
+    symlink_to(".", "${dev}/loop-link")
+
+    let config_text = ""
+    config_text.push("# scour fixture config (generated by bench/generate-fixtures)\n")
+    config_text.push("roots = [\"~/Developer\"]\n")
+    config_text.push("include_global_caches = false\n")
+    config_text.push("protected = [\n")
+    config_text.push("  \"~/Developer/measure\",\n")
+    config_text.push("  \"~/Developer/awake\",\n")
+    config_text.push("  \"~/Library/Developer/CoreSimulator/Devices/88888888-8888-8888-8888-888888888888\",\n")
+    config_text.push("  \"~/Library/Logs/Protected.log\",\n")
+    config_text.push("]\n")
+    config_text.push("scratch_dirs = [\"~/Developer/t3-runs\"]\n")
+    config_text.push("\n")
+    config_text.push("[age]\n")
+    config_text.push("git_worktree_days = 14\n")
+    config_text.push("scratch_clone_days = 14\n")
+    config_text.push("fresh_build_days = 1\n")
+    config_text.push("simulator_days = 7\n")
+    config_text.push("xctest_device_days = 7\n")
+    config_text.push("device_support_days = 30\n")
+    config_text.push("library_caches_days = 14\n")
+    config_text.push("library_logs_days = 30\n")
+    config_text.push("\n")
+    config_text.push("[categories]\n")
+    config_text.push("disabled = []\n")
+    write_file("${out}/config.toml", config_text)
+
+    let manifest = ""
+    manifest.push("{\n")
+    manifest.push("  \"scale\": ${json_escape(scale_name)},\n")
+    manifest.push("  \"seed\": ${SEED},\n")
+    manifest.push("  \"generated_file_count\": ${g.total},\n")
+    manifest.push("  \"home_relative\": \"home\",\n")
+    manifest.push("  \"config_relative\": \"config.toml\",\n")
+    manifest.push("  \"counts\": {\"derived\": ${counts.derived}, \"swift\": ${counts.swift}, \"rust\": ${counts.rust}, \"node\": ${counts.node}, \"next\": ${counts.next}, \"xcresult\": ${counts.xcresult}, \"cache\": ${counts.cache}, \"misc\": ${counts.misc}}\n")
+    manifest.push("}\n")
+    write_file("${out}/manifest.json", manifest)
+    std.sys.Stdio.eprintln("fixtures: scale=${scale_name} files=${g.total} output=${out}")
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let args = std.os.args()
+        let output: Option<str> = .None
+        let scale = "medium"
+        let force = false
+        let i: u64 = 0
+        loop (i: u64 = 0) {
+            if i >= args.len() { break i }
+            let arg = args[i].clone()
+            if arg == "--output" {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("error: --output requires a value")
+                    return 2u8
+                }
+                output = .Some(args[i + 1].clone())
+                i = i + 2
+                continue(i)
+            }
+            if arg == "--scale" {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("error: --scale requires a value")
+                    return 2u8
+                }
+                scale = args[i + 1].clone()
+                i = i + 2
+                continue(i)
+            }
+            if arg == "--force" {
+                force = true
+                i = i + 1
+                continue(i)
+            }
+            if arg == "-h" || arg == "--help" {
+                std.sys.Stdio.eprintln("usage: generate-fixtures [--output DIR] [--scale small|medium|large] [--force]")
+                return 0u8
+            }
+            std.sys.Stdio.eprintln("error: unrecognized argument: ${arg}")
+            return 2u8
+        }
+        let counts = match scales_for(scale.clone()) {
+            .Some(c) => c,
+            .None => {
+                std.sys.Stdio.eprintln("error: invalid choice: '${scale}' (choose from large, medium, small)")
+                return 2u8
+            }
+        }
+        let out_abs: str = match output {
+            .Some(o) => absolutize(o),
+            .None => {
+                let self_path = try { std.os.self_path()? } catch { std.os.Errno { .. } => "benchtools" }
+                "${parent_of(parent_of(self_path))}/fixtures"
+            }
+        }
+        let non_empty = false
+        match list_names(out_abs.clone()) {
+            .Some(names) => non_empty = !names.is_empty(),
+            .None => (),
+        }
+        if exists_lp(out_abs.clone()) && non_empty {
+            if !force {
+                std.sys.Stdio.eprintln("error: ${out_abs} exists and is not empty (use --force)")
+                return 2u8
+            }
+            if !remove_entry(out_abs.clone()) {
+                std.sys.Stdio.eprintln("error: cannot remove existing output ${out_abs}")
+                return 1u8
+            }
+        }
+        generate(out_abs, scale, counts)
+    }
+}

@@ -29,3 +29,6 @@ bench/results/
 
 # Blood compiler cache
 .blood/
+
+# Blood bench tool cache
+bench/.benchtools-cache/

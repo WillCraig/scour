@@ -1,0 +1,6 @@
+Package {
+    name: "benchtools"
+    version: "0.1.0"
+    entry: "benchtools.main"
+    ffi: Ffi {}
+}
