@@ -552,3 +552,51 @@ pub fn dom_is_null_or_absent(obj: std.json.Value, key: str) -> bool {
         .Some(_) => false,
     }
 }
+
+pub fn xml_escape_h(s: str) -> str {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        if b == 38u8 { out.push_str("&amp;") }
+        else if b == 60u8 { out.push_str("&lt;") }
+        else if b == 62u8 { out.push_str("&gt;") }
+        else { out.push_byte(b) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn rfc3339_h(epoch_sec: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: epoch_sec * 1000000000i64 })
+}
+
+pub enum PlistValH {
+    Str { value: str },
+    Date { epoch: i64 },
+    Int { value: i64 },
+    Bool { value: bool },
+}
+
+pub fn plist_xml_h(pairs: Vec<(str, PlistValH)>) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    out.push("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push("<plist version=\"1.0\">\n<dict>\n")
+    for (key, val) in pairs {
+        out.push("<key>${xml_escape_h(key)}</key>\n")
+        match val {
+            .Str { value } => out.push("<string>${xml_escape_h(value)}</string>\n"),
+            .Date { epoch } => out.push("<date>${rfc3339_h(epoch)}</date>\n"),
+            .Int { value } => out.push("<integer>${value}</integer>\n"),
+            .Bool { value } => out.push(if value { "<true/>\n" } else { "<false/>\n" }),
+        }
+    }
+    out.push("</dict>\n</plist>\n")
+    out
+}
+
+pub fn rel_to_home(home: str, path: str) -> str {
+    let p = normalize_path(path)
+    let h = normalize_path(home)
+    if p == h { return "." }
+    if p.starts_with("${h}/") { return p[h.len() + 1..p.len()].clone() }
+    p
+}
