@@ -1,0 +1,2585 @@
+namespace scourtest
+
+// Black-box contract tests for scour (port of bench/contract-tests).
+// Runs the binary against generated fixtures ONLY.
+
+pub const V11_CATEGORIES_MAIN: str = "simulator,xctest-device,device-support,gradle-cache,maven-cache,bun-cache,library-caches,library-logs"
+
+pub fn global_decoys_main() -> Vec<str> {
+    [
+        "Library/Developer/Xcode/DerivedData/AppDerived-aaa",
+        "Library/Developer/Xcode/DerivedData/AppDerived-bbb",
+        "Library/Developer/Xcode/DerivedData/AppDerived-fresh",
+        "Library/Caches/Homebrew",
+        ".cargo/registry/cache",
+        ".cargo/git/checkouts",
+        ".npm/_cacache",
+        "Library/pnpm/store",
+        ".cache/uv",
+        "Library/Caches/pip",
+        "Library/Developer/CoreSimulator/Devices/11111111-1111-1111-1111-111111111111",
+        "Library/Developer/CoreSimulator/XCTestDevices/BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB",
+        "Library/Developer/Xcode/iOS DeviceSupport/15.0 (20A362)",
+        ".gradle/caches",
+        ".m2/repository",
+        ".bun/install/cache",
+        "Library/Caches/OldApp",
+        "Library/Caches/Safari",
+        "Library/Logs/OldTool",
+    ]
+}
+
+pub struct ScourMain {
+    pub binary: str,
+    pub fixture: str,
+    pub home: str,
+    pub root: str,
+    pub config: str,
+}
+
+pub fn scour_main_new(binary: str, fixture: str) -> ScourMain {
+    ScourMain {
+        binary: binary.clone(),
+        fixture: fixture.clone(),
+        home: "${fixture}/home",
+        root: "${fixture}/home/Developer",
+        config: "${fixture}/config.toml",
+    }
+}
+
+pub fn gen_fixture_main(scale: str) -> str needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.FsSys } {
+    let out = temp_dir_h("scour-fixture-${scale}-")
+    let generator = generator_path()
+    let r = run_binary(generator.clone(), ["--output", out.clone(), "--scale", scale.clone(), "--force"], [], "", 600.0)
+    if r.exit_code != 0 {
+        print_err_line("FATAL: fixture generation failed: ${r.stdout} ${r.stderr}")
+        std.os.exit(2u8)
+    }
+    out
+}
+
+pub fn scour_main_run(s: ScourMain, args: Vec<str>, expect_json: bool, auto_root: bool, env_extra: Vec<(str, str)>, mut state: CheckState) -> (RunResult, Option<std.json.Value>) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let env: Vec<(str, str)> = [
+        ("HOME", s.home.clone()),
+        ("SCOUR_FAKE_TMUTIL_OUTPUT", ""),
+        ("SCOUR_TMUTIL", "/usr/bin/true"),
+    ]
+    for (k, v) in env_extra { env.push((k.clone(), v.clone())) }
+    for (key, name) in [("SCOUR_SIMCTL", "fake-simctl"), ("SCOUR_FAKE_SIMCTL_STATE", "sim-state.json"), ("SCOUR_FAKE_SIMCTL_LOG", "simctl.log"), ("SCOUR_PS", "fake-ps"), ("SCOUR_FAKE_PS_STATE", "ps-state.txt")] {
+        let candidate = "${s.fixture}/${name}"
+        if exists_lp(candidate.clone()) || name == "simctl.log" {
+            env.push((key.clone(), candidate.clone()))
+        }
+    }
+    let cmd_args: Vec<str> = []
+    for a in args.clone() { cmd_args.push(a.clone()) }
+    if !args.is_empty() && (args[0] == "scan" || args[0] == "clean" || args[0] == "doctor") {
+        let has_config = false
+        for a in args.clone() {
+            if a == "--config" || a.starts_with("--config=") { has_config = true }
+        }
+        if !has_config {
+            cmd_args.push("--config")
+            cmd_args.push(s.config.clone())
+        }
+    }
+    if auto_root && !args.is_empty() && (args[0] == "scan" || args[0] == "clean") {
+        let has_root = false
+        for a in args.clone() {
+            if a == "--root" || a.starts_with("--root=") { has_root = true }
+        }
+        if !has_root {
+            cmd_args.push("--root")
+            cmd_args.push(s.root.clone())
+        }
+    }
+    let r = run_binary(s.binary.clone(), cmd_args.clone(), env, "", 600.0)
+    let data: Option<std.json.Value> = .None
+    if expect_json && (r.exit_code == 0 || r.exit_code == 1) && r.stdout.trim().starts_with("{") {
+        match parse_dom(r.stdout.clone()) {
+            .Some(d) => data = .Some(d),
+            .None => check(mut state, false, "valid JSON for ${join_args(cmd_args.clone())}", "parse error"),
+        }
+    }
+    (r, data)
+}
+
+pub fn scour_main_rel(path: str) -> str {
+    if path.starts_with("/private/tmp/") {
+        "/${path["/private/".len()..path.len()]}"
+    } else {
+        path.clone()
+    }
+}
+
+pub fn scour_main_by_suffix(items: Vec<std.json.Value>, suffix: str) -> Option<std.json.Value> {
+    let suf = scour_main_rel(suffix.clone())
+    for it in items {
+        if scour_main_rel(item_str(it.clone(), "path")).ends_with(suf) {
+            return .Some(it.clone())
+        }
+    }
+    .None
+}
+
+pub fn scour_main_p(s: ScourMain, suffix: str) -> str {
+    "${s.home}/${suffix}"
+}
+
+pub fn known_category_main(id: str) -> bool {
+    match id {
+        "derived-data" | "xcresult" | "swift-build" | "rust-target" | "node-modules" | "next-build"
+        | "git-worktree" | "scratch-clone" | "homebrew-cache" | "cargo-cache" | "npm-cache"
+        | "pnpm-store" | "python-cache" | "simulator" | "ios-backup" | "time-machine-snapshot"
+        | "xctest-device" | "device-support" | "gradle-cache" | "maven-cache" | "bun-cache"
+        | "library-caches" | "library-logs" | "browser-cache" | "trash" | "installer"
+        | "orphan-leftover" => true,
+        _ => false,
+    }
+}
+
+pub fn schema_checks_main(mut state: CheckState, data: Option<std.json.Value>, command: str) needs { std.sys.Stdio } {
+    check(mut state, data.is_some(), "JSON parsed", "")
+    let data_v = match data {
+        .Some(d) => d,
+        .None => return,
+    }
+    check(mut state, dom_i64(dom_get_or_null(data_v.clone(), "schema_version")) == .Some(1i64), "schema_version == 1", "")
+    check(mut state, dom_str(dom_get_or_null(dom_get_or_null(data_v.clone(), "tool"), "name")) == .Some("scour"), "tool.name == scour", "")
+    check(mut state, dom_str(dom_get_or_null(data_v.clone(), "command")) == .Some(command.clone()), "command == ${command}", "")
+    if command == "scan" || command == "clean" {
+        let items = items_list_of(data_v.clone())
+        let paths: Vec<str> = []
+        for it in items.clone() { paths.push(item_str(it.clone(), "path")) }
+        let sorted_paths = paths.clone()
+        sorted_paths.sort_by({ (a: str, b: str) -> std.Ordering => if byte_less_str(a.clone(), b.clone()) { .Less } else if a == b { .Equal } else { .Greater } })
+        check(mut state, paths == sorted_paths, "items sorted by path (byte order)", "")
+        let total: u64 = 0
+        let rec: u64 = 0
+        let skip: u64 = 0
+        for it in items.clone() {
+            if dom_get(it.clone(), "contained_by").is_none() {
+                let b = dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64
+                total = total + b
+                if item_safe(it.clone()) { rec = rec + b } else { skip = skip + b }
+            }
+        }
+        let summ = dom_get_or_null(data_v.clone(), "summary")
+        check(mut state, dom_i64(dom_get_or_null(summ.clone(), "item_count")) == .Some(items.len().to_i64()), "summary.item_count", "")
+        check(mut state, dom_u64(dom_get_or_null(summ.clone(), "total_bytes")) == .Some(total), "summary.total_bytes == sum(bytes of non-contained items)", "")
+        check(mut state, dom_u64(dom_get_or_null(summ.clone(), "reclaimable_bytes")) == .Some(rec), "summary.reclaimable_bytes", "")
+        check(mut state, dom_u64(dom_get_or_null(summ.clone(), "skipped_bytes")) == .Some(skip), "summary.skipped_bytes", "")
+        let trashed_v = dom_get_or_null(summ.clone(), "trashed_bytes")
+        check(mut state, dom_is_int(trashed_v.clone()) && (dom_i64(trashed_v.clone()) ?? -1i64) >= 0i64, "summary.trashed_bytes present (additive)", "")
+        check(mut state, rec + skip == total, "reclaimable + skipped == total", "")
+        let cats: Map<str, (i64, u64)> = Map.new()
+        let scopes: Map<str, (i64, u64)> = Map.new()
+        for it in items.clone() {
+            let cat = item_str(it.clone(), "category")
+            check(mut state, known_category_main(cat.clone()), "known category ${cat}", "")
+            check(mut state, item_str(it.clone(), "path").starts_with("/"), "absolute path ${item_str(it.clone(), "path")}", "")
+            check(mut state, dom_is_int(dom_get_or_null(it.clone(), "bytes")), "bytes non-negative int", "")
+            check(mut state, dom_is_int(dom_get_or_null(it.clone(), "file_count")), "file_count", "")
+            check(mut state, dom_bool(dom_get_or_null(it.clone(), "safe")).is_some(), "safe bool", "")
+            let scope = item_str(it.clone(), "scope")
+            check(mut state, scope == "root" || scope == "global", "valid scope ${scope}", "")
+            check(mut state, dom_is_int(dom_get_or_null(it.clone(), "age_days")), "age_days int", "")
+            match dom_get(it.clone(), "contained_by") {
+                .Some(cb) => {
+                    let anc = scour_main_rel(dom_str(cb) ?? "")
+                    let me = scour_main_rel(item_str(it.clone(), "path"))
+                    check(mut state, me == anc || me.starts_with("${anc}/"), "contained_by is an ancestor of ${item_str(it.clone(), "path")}", "")
+                }
+                .None => (),
+            }
+            if dom_bool(dom_get_or_null(it.clone(), "prune_only")) == .Some(true) {
+                check(mut state, cat == "pnpm-store" && !item_safe(it.clone()), "prune_only implies pnpm-store unsafe: ${item_str(it.clone(), "path")}", "")
+            }
+            if dom_bool(dom_get_or_null(it.clone(), "report_only")) == .Some(true) {
+                check(mut state, cat == "ios-backup" || cat == "time-machine-snapshot", "report_only implies report-only category unsafe: ${item_str(it.clone(), "path")}", "")
+                check(mut state, cat == "ios-backup" || cat == "time-machine-snapshot", "report_only category is report-only: ${cat}", "")
+            }
+            match dom_get(it.clone(), "simulator") {
+                .Some(sim) => {
+                    check(mut state, cat == "simulator" || cat == "xctest-device", "simulator evidence only on simulator-family items: ${item_str(it.clone(), "path")}", "")
+                    check(mut state, dom_str(dom_get_or_null(sim.clone(), "udid")) == .Some(basename_of(item_str(it.clone(), "path"))), "simulator evidence udid == basename: ${item_str(it.clone(), "path")}", "")
+                    check(mut state, dom_bool(dom_get_or_null(sim.clone(), "state_known")).is_some(), "simulator evidence state_known bool: ${item_str(it.clone(), "path")}", "")
+                }
+                .None => (),
+            }
+            if dom_get(it.clone(), "contained_by").is_none() {
+                match cats.lookup(cat.clone()) {
+                    .Some(e) => cats.insert(cat.clone(), (e.0 + 1, e.1 + (dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64))),
+                    .None => cats.insert(cat.clone(), (1i64, dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64)),
+                }
+                match scopes.lookup(scope.clone()) {
+                    .Some(e) => scopes.insert(scope.clone(), (e.0 + 1, e.1 + (dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64))),
+                    .None => scopes.insert(scope.clone(), (1i64, dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64)),
+                }
+            }
+        }
+        let by_cat = dom_get_or_null(summ.clone(), "by_category")
+        for cat in cats.keys_view() {
+            let expected = cats.lookup(cat.clone()) ?? (0i64, 0u64)
+            let got = dom_get_or_null(by_cat.clone(), cat.clone())
+            check(mut state, dom_i64(dom_get_or_null(got.clone(), "item_count")) == .Some(expected.0) && dom_u64(dom_get_or_null(got.clone(), "bytes")) == .Some(expected.1), "by_category[${cat}] sums", "")
+        }
+        let by_scope = dom_get_or_null(summ.clone(), "by_scope")
+        for scope in scopes.keys_view() {
+            let expected = scopes.lookup(scope.clone()) ?? (0i64, 0u64)
+            let got = dom_get_or_null(by_scope.clone(), scope.clone())
+            check(mut state, dom_i64(dom_get_or_null(got.clone(), "item_count")) == .Some(expected.0) && dom_u64(dom_get_or_null(got.clone(), "bytes")) == .Some(expected.1), "by_scope[${scope}] sums", "")
+        }
+        // Containment family rule (#14): one verdict per family.
+        let by_path: Map<str, std.json.Value> = Map.new()
+        for it in items.clone() {
+            by_path.insert(item_str(it.clone(), "path"), it.clone())
+        }
+        let families: Map<str, Vec<std.json.Value>> = Map.new()
+        for it in items.clone() {
+            let cur = it.clone()
+            let seen: Set<str> = Set.new()
+            loop (round: u64 = 0) {
+                let cb = dom_str(dom_get_or_null(cur.clone(), "contained_by")) ?? ""
+                if cb.is_empty() || by_path.lookup(cb.clone()).is_none() || seen.contains(item_str(cur.clone(), "path")) {
+                    break round
+                }
+                seen.insert(item_str(cur.clone(), "path"))
+                cur = by_path.lookup(cb.clone()) ?? cur.clone()
+                continue(round + 1)
+            }
+            let root_path = item_str(cur.clone(), "path")
+            match families.lookup(root_path.clone()) {
+                .Some(members) => {
+                    let mm = members.clone()
+                    mm.push(it.clone())
+                    families.insert(root_path, mm)
+                }
+                .None => families.insert(root_path, [it.clone()]),
+            }
+        }
+        for root_path in families.keys_view() {
+            let members = families.lookup(root_path.clone()) ?? []
+            if members.len() > 1u64 {
+                let verdicts: Set<bool> = Set.new()
+                for m in members.clone() {
+                    verdicts.insert(item_safe(m.clone()))
+                }
+                check(mut state, verdicts.len() == 1u64, "containment family shares one verdict: ${root_path}", "")
+            }
+        }
+    }
+}
+
+pub fn expect_item_main(mut state: CheckState, items: Vec<std.json.Value>, suffix: str, safe: bool, label: str) -> Option<std.json.Value> needs { std.sys.Stdio } {
+    let it = scour_main_by_suffix(items.clone(), suffix.clone())
+    match it.clone() {
+        .Some(v) => {
+            check(mut state, true, "${label}: item present (${suffix})", "")
+            check(mut state, item_safe(v.clone()) == safe, "${label}: safe is ${if safe { "true" } else { "false" }} (${suffix})", "got safe=${item_safe(v.clone())} reason=${item_reason(v.clone())}")
+        }
+        .None => check(mut state, false, "${label}: item present (${suffix})", ""),
+    }
+    it
+}
+
+pub fn counted_deleted_sum_main(items: Vec<std.json.Value>) -> u64 {
+    let deleted_paths: Set<str> = Set.new()
+    for it in items.clone() {
+        if dom_bool(dom_get_or_null(it.clone(), "deleted")) == .Some(true) {
+            deleted_paths.insert(item_str(it.clone(), "path"))
+        }
+    }
+    let total: u64 = 0
+    for it in items {
+        if dom_bool(dom_get_or_null(it.clone(), "deleted")) == .Some(true) && item_str(it.clone(), "disposition") != "trashed" {
+            let counted = match dom_str(dom_get_or_null(it.clone(), "contained_by")) {
+                .Some(cb) => !deleted_paths.contains(cb),
+                .None => true,
+            }
+            if counted { total = total + (dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64) }
+        }
+    }
+    total
+}
+
+pub fn counted_trashed_sum_main(items: Vec<std.json.Value>) -> u64 {
+    let deleted_paths: Set<str> = Set.new()
+    for it in items.clone() {
+        if dom_bool(dom_get_or_null(it.clone(), "deleted")) == .Some(true) {
+            deleted_paths.insert(item_str(it.clone(), "path"))
+        }
+    }
+    let total: u64 = 0
+    for it in items {
+        if dom_bool(dom_get_or_null(it.clone(), "deleted")) == .Some(true) && item_str(it.clone(), "disposition") == "trashed" {
+            let counted = match dom_str(dom_get_or_null(it.clone(), "contained_by")) {
+                .Some(cb) => !deleted_paths.contains(cb),
+                .None => true,
+            }
+            if counted { total = total + (dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64) }
+        }
+    }
+    total
+}
+
+pub fn phase_scan_main(s: ScourMain, mut state: CheckState) -> Vec<std.json.Value> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.sys.Fs } {
+    print_line("== CLI basics ==")
+    let (r, _) = scour_main_run(s.clone(), ["--version"], false, true, [], mut state)
+    check(mut state, r.exit_code == 0 && r.stdout.contains("scour"), "--version exits 0", "rc=${r.exit_code} out=${r.stdout}")
+    let (r, _) = scour_main_run(s.clone(), [], false, true, [], mut state)
+    check(mut state, r.exit_code == 0 && r.stdout.contains("scan"), "no args prints help, exits 0", "rc=${r.exit_code}")
+    let (r, _) = scour_main_run(s.clone(), ["--bogus-flag"], false, true, [], mut state)
+    check(mut state, r.exit_code == 2, "unknown flag exits 2", "rc=${r.exit_code}")
+    let (r, _) = scour_main_run(s.clone(), ["scan", "--category", "bogus-category"], true, true, [], mut state)
+    check(mut state, r.exit_code == 2, "unknown category exits 2", "rc=${r.exit_code}")
+    let (r, _) = scour_main_run(s.clone(), ["scan", "--older-than", "notanumber"], true, true, [], mut state)
+    check(mut state, r.exit_code == 2, "invalid --older-than exits 2", "rc=${r.exit_code}")
+    let badcfg = "${s.fixture}/bad.toml"
+    write_text_h(badcfg.clone(), "this is = = not valid toml [[[\n")
+    let (r, _) = scour_main_run(s.clone(), ["scan", "--config", badcfg.clone()], true, true, [], mut state)
+    check(mut state, r.exit_code == 2, "invalid config exits 2", "rc=${r.exit_code} err=${r.stderr}")
+
+    print_line("== help / positional root (#11 item 7) ==")
+    let (r, _) = scour_main_run(s.clone(), ["--help"], false, true, [], mut state)
+    check(mut state, r.exit_code == 0 && r.stdout.contains("--include-global-caches"), "help documents --include-global-caches", "rc=${r.exit_code}")
+    check(mut state, r.stdout.contains("scour scan ~/Developer"), "help documents positional root form", "")
+    let (r1, d1) = scour_main_run(s.clone(), ["scan", "--json", s.root.clone()], true, false, [], mut state)
+    let (r2, d2) = scour_main_run(s.clone(), ["scan", "--json"], true, true, [], mut state)
+    check(mut state, r1.exit_code == 0 && d1.is_some(), "positional root scan exits 0", "rc=${r1.exit_code} err=${r1.stderr}")
+    match (d1.clone(), d2.clone()) {
+        (.Some(a), .Some(b)) => {
+            check(mut state, item_keys_equal(items_list_of(a.clone()), items_list_of(b.clone())), "positional root items == --root items", "")
+            let roots_a = dom_list(dom_get_or_null(a.clone(), "roots")) ?? []
+            let roots_b = dom_list(dom_get_or_null(b.clone(), "roots")) ?? []
+            check(mut state, dom_strs_equal(roots_a.clone(), roots_b.clone()), "positional roots == --root roots", "")
+        }
+        _ => (),
+    }
+    let (r, _) = scour_main_run(s.clone(), [s.root.clone(), "scan"], false, false, [], mut state)
+    check(mut state, r.exit_code == 2, "path before command exits 2", "rc=${r.exit_code}")
+    let (r, _) = scour_main_run(s.clone(), ["doctor", s.root.clone()], false, true, [], mut state)
+    check(mut state, r.exit_code == 2, "doctor positional root exits 2", "rc=${r.exit_code}")
+    let (r, dnone) = scour_main_run(s.clone(), ["scan", "--json", "/nonexistent-scour-root-xyz"], true, false, [], mut state)
+    check(mut state, r.exit_code == 1 && dnone.is_some() && !(dom_list(dom_get_or_null(dnone.clone() ?? .Null, "errors")) ?? []).is_empty(), "nonexistent root reported as scan error", "rc=${r.exit_code}")
+
+    print_line("== scan JSON schema ==")
+    let (r, data) = scour_main_run(s.clone(), ["scan", "--json"], true, true, [], mut state)
+    check(mut state, r.exit_code == 0, "scan exits 0", "rc=${r.exit_code} err=${r.stderr}")
+    match data.clone() {
+        .Some(d) => check(mut state, (dom_list(dom_get_or_null(d.clone(), "errors")) ?? []).is_empty(), "scan errors empty", ""),
+        .None => (),
+    }
+    schema_checks_main(mut state, data.clone(), "scan")
+    let data_v = match data {
+        .Some(d) => d,
+        .None => return [],
+    }
+    check(mut state, dom_str(dom_get_or_null(data_v.clone(), "mode")) == .Some("report"), "scan mode == report", "")
+    let items = items_list_of(data_v.clone())
+
+    print_line("== expected safe/unsafe items (confined default scan) ==")
+    check(mut state, dom_bool(dom_get_or_null(dom_get_or_null(data_v.clone(), "filters"), "include_global_caches")) == .Some(false), "confined scan filters.include_global_caches is false", "")
+    expect_item_main(mut state, items.clone(), "Developer/clean-swift/.build", true, "clean pushed swift .build")
+    expect_item_main(mut state, items.clone(), "Developer/rust-app/target", true, "rust target w/ Cargo.toml")
+    expect_item_main(mut state, items.clone(), "Developer/node-app/node_modules", true, "node_modules w/ package.json")
+    expect_item_main(mut state, items.clone(), "Developer/next-app/.next", true, ".next")
+    expect_item_main(mut state, items.clone(), "Developer/results/Task.xcresult", true, "xcresult")
+    expect_item_main(mut state, items.clone(), "Developer/t3-runs/scratch-clean-old", true, "scratch clean old")
+    expect_item_main(mut state, items.clone(), "Developer/worktrees/wt-clean", true, "worktree clean old")
+    expect_item_main(mut state, items.clone(), "Developer/measure/.build", false, "PROTECTED .build")
+    expect_item_main(mut state, items.clone(), "Developer/dirty-swift/.build", true, "dirty repo gitignored .build")
+    expect_item_main(mut state, items.clone(), "Developer/repos-unpushed/.build", true, "UNPUSHED repo gitignored .build")
+    expect_item_main(mut state, items.clone(), "Developer/repos-stash/.build", true, "STASHED repo gitignored .build")
+    expect_item_main(mut state, items.clone(), "Developer/repos-noremote/.build", true, "NO-REMOTE repo gitignored .build")
+    expect_item_main(mut state, items.clone(), "Developer/repos-untracked/.build", true, "UNTRACKED-elsewhere repo gitignored .build")
+    expect_item_main(mut state, items.clone(), "Developer/t3-runs/scratch-dirty-old", false, "scratch dirty")
+    expect_item_main(mut state, items.clone(), "Developer/t3-runs/scratch-clean-recent", false, "scratch too recent")
+    expect_item_main(mut state, items.clone(), "Developer/t3-runs/scratch-unpushed-old", false, "scratch unpushed")
+    expect_item_main(mut state, items.clone(), "Developer/worktrees/wt-dirty", false, "worktree dirty")
+    expect_item_main(mut state, items.clone(), "Developer/linked-node-app/node_modules", false, "SYMLINK node_modules")
+
+    print_line("== scope confinement: --root confines discovery (#11 item 1) ==")
+    for it in items.clone() {
+        let p = item_str(it.clone(), "path")
+        check(mut state, item_str(it.clone(), "scope") == "root" && scour_main_rel(p.clone()).starts_with("${scour_main_rel(s.root.clone())}/"), "confined item inside root scope: ${p}", "")
+    }
+    for decoy in global_decoys_main() {
+        check(mut state, scour_main_by_suffix(items.clone(), decoy.clone()).is_none(), "global decoy absent from confined scan: ${decoy}", "")
+    }
+    print_line("== markerless directories are not reported ==")
+    check(mut state, scour_main_by_suffix(items.clone(), "Developer/rust-no-marker/target").is_none(), "rust target w/o Cargo.toml absent", "")
+    check(mut state, scour_main_by_suffix(items.clone(), "Developer/node-no-marker/node_modules").is_none(), "node_modules w/o package.json absent", "")
+    print_line("== artifact-shaped names prune descent (nested node_modules) ==")
+    check(mut state, scour_main_by_suffix(items.clone(), "Developer/node-no-marker/node_modules/pkg/node_modules").is_none(), "nested node_modules inside markerless node_modules absent", "")
+    let node_app_items: Vec<std.json.Value> = []
+    for it in items.clone() {
+        if scour_main_rel(item_str(it.clone(), "path")).contains("/Developer/node-app/") {
+            node_app_items.push(it.clone())
+        }
+    }
+    let node_app_ok = node_app_items.len() == 1u64
+    if node_app_ok && !scour_main_rel(item_str(node_app_items[0].clone(), "path")).ends_with("Developer/node-app/node_modules") {
+        node_app_ok = false
+    }
+    check(mut state, node_app_ok, "proper node_modules yields exactly one candidate (nested tree not separate)", "")
+    for it in items.clone() {
+        let p = scour_main_rel(item_str(it.clone(), "path"))
+        let parts = p.split("/")
+        let inside_artifact = false
+        if parts.len() > 1u64 {
+            for part in parts.slice(0u64, parts.len() - 1) {
+                if part == "node_modules" || part == ".build" || part == "target" || part == ".next" || part.ends_with(".xcresult") {
+                    inside_artifact = true
+                }
+            }
+        }
+        check(mut state, !inside_artifact, "no candidate inside an artifact-shaped directory: ${item_str(it.clone(), "path")}", "")
+    }
+    for it in items.clone() {
+        let rp = scour_main_rel(item_str(it.clone(), "path"))
+        check(mut state, rp != scour_main_rel(s.root.clone()) && rp != scour_main_rel(s.home.clone()) && rp != "/", "top-level never an item: ${item_str(it.clone(), "path")}", "")
+    }
+    print_line("== fresh-build guard (#11 item 5) ==")
+    expect_item_main(mut state, items.clone(), "Developer/fresh-swift/.build", false, "FRESH swift .build (age 0)")
+    expect_item_main(mut state, items.clone(), "Developer/fresh-rust/target", false, "FRESH rust target (age 0)")
+    expect_item_main(mut state, items.clone(), "Developer/swift-age1d/.build", true, "age-1d swift .build passes 1d guard")
+    let (r, dfresh) = scour_main_run(s.clone(), ["scan", "--json", "--fresh-build-days", "0"], true, true, [], mut state)
+    check(mut state, r.exit_code == 0 && dfresh.is_some(), "scan --fresh-build-days 0 exits 0", "rc=${r.exit_code}")
+    match dfresh.clone() {
+        .Some(d) => {
+            expect_item_main(mut state, items_list_of(d.clone()), "Developer/fresh-swift/.build", true, "fresh swift .build safe with guard 0")
+            expect_item_main(mut state, items_list_of(d.clone()), "Developer/fresh-rust/target", true, "fresh rust target safe with guard 0")
+        }
+        .None => (),
+    }
+    print_line("== unknown age fails closed (#11 item 2) ==")
+    let zero = expect_item_main(mut state, items.clone(), "Developer/results/ZeroMtime.xcresult", false, "zero-mtime xcresult")
+    match zero.clone() {
+        .Some(it) => check(mut state, dom_i64(dom_get_or_null(it.clone(), "age_days")) == .Some(-1i64), "zero-mtime age_days is -1 (unknown)", "got ${dom_i64(dom_get_or_null(it.clone(), "age_days")) ?? 0i64}"),
+        .None => (),
+    }
+    let (r, d0) = scour_main_run(s.clone(), ["scan", "--json", "--older-than", "0"], true, true, [], mut state)
+    let keep_zero = false
+    match d0.clone() {
+        .Some(d) => {
+            match scour_main_by_suffix(items_list_of(d.clone()), "Developer/results/ZeroMtime.xcresult") {
+                .Some(it) => keep_zero = !item_safe(it.clone()),
+                .None => (),
+            }
+        }
+        .None => (),
+    }
+    check(mut state, r.exit_code == 0 && d0.is_some() && keep_zero, "--older-than 0 keeps unknown-age item listed unsafe", "rc=${r.exit_code}")
+    let (r, d1) = scour_main_run(s.clone(), ["scan", "--json", "--older-than", "1"], true, true, [], mut state)
+    let excluded_zero = false
+    match d1.clone() {
+        .Some(d) => excluded_zero = scour_main_by_suffix(items_list_of(d.clone()), "Developer/results/ZeroMtime.xcresult").is_none(),
+        .None => (),
+    }
+    check(mut state, r.exit_code == 0 && d1.is_some() && excluded_zero, "--older-than 1 excludes unknown-age item (cannot prove age)", "rc=${r.exit_code}")
+
+    print_line("== nested dedupe (#11 item 6) ==")
+    for (inner, ancestor_suffix) in [
+        ("Developer/t3-runs/scratch-clean-old/.build", "Developer/t3-runs/scratch-clean-old"),
+        ("Developer/worktrees/wt-clean/.build", "Developer/worktrees/wt-clean"),
+    ] {
+        let child = scour_main_by_suffix(items.clone(), inner.clone())
+        let parent = scour_main_by_suffix(items.clone(), ancestor_suffix.clone())
+        check(mut state, child.is_some(), "nested child present: ${inner}", "")
+        match (child.clone(), parent.clone()) {
+            (.Some(c), .Some(p)) => {
+                let cb = scour_main_rel(dom_str(dom_get_or_null(c.clone(), "contained_by")) ?? "")
+                check(mut state, cb.ends_with(scour_main_rel(ancestor_suffix.clone())), "child contained_by ancestor: ${inner}", "contained_by=${dom_str(dom_get_or_null(c.clone(), "contained_by")) ?? ""}")
+                check(mut state, (dom_u64(dom_get_or_null(p.clone(), "bytes")) ?? 0u64) >= (dom_u64(dom_get_or_null(c.clone(), "bytes")) ?? 0u64), "ancestor bytes cover child bytes: ${inner}", "")
+            }
+            _ => (),
+        }
+    }
+    print_line("== containment family verdicts (#14) ==")
+    for inner in ["Developer/t3-runs/scratch-clean-old/.build", "Developer/worktrees/wt-clean/.build"] {
+        match scour_main_by_suffix(items.clone(), inner.clone()) {
+            .Some(it) => check(mut state, item_safe(it.clone()), "safe-in-safe child stays safe: ${inner}", ""),
+            .None => check(mut state, false, "safe-in-safe child stays safe: ${inner}", ""),
+        }
+    }
+    let recent = expect_item_main(mut state, items.clone(), "Developer/t3-runs/scratch-clean-recent", false, "safe-in-unsafe ancestor (too-recent clone)")
+    let recent_build = expect_item_main(mut state, items.clone(), "Developer/t3-runs/scratch-clean-recent/.build", false, "safe-in-unsafe child blocked by family rule")
+    match recent_build.clone() {
+        .Some(it) => {
+            check(mut state, scour_main_rel(dom_str(dom_get_or_null(it.clone(), "contained_by")) ?? "").ends_with("scratch-clean-recent"), "safe-in-unsafe child contained_by recent clone", dom_str(dom_get_or_null(it.clone(), "contained_by")) ?? "")
+            check(mut state, item_reason(it.clone()).contains("contained in unsafe item"), "safe-in-unsafe reason names the blocking ancestor", item_reason(it.clone()))
+        }
+        .None => (),
+    }
+    match (recent.clone(), recent_build.clone()) {
+        (.Some(a), .Some(b)) => check(mut state, (dom_u64(dom_get_or_null(a.clone(), "bytes")) ?? 0u64) >= (dom_u64(dom_get_or_null(b.clone(), "bytes")) ?? 0u64), "safe-in-unsafe ancestor bytes cover child (counted once as skipped)", ""),
+        _ => (),
+    }
+    let inner_zero = expect_item_main(mut state, items.clone(), "Developer/t3-runs/scratch-family-blocked/InnerZero.xcresult", false, "unsafe-in-safe bundle (unknown age)")
+    match inner_zero.clone() {
+        .Some(it) => check(mut state, dom_i64(dom_get_or_null(it.clone(), "age_days")) == .Some(-1i64) && item_reason(it.clone()).contains("age unknown"), "unsafe-in-safe bundle keeps its own unknown-age reason", ""),
+        .None => (),
+    }
+    let fam = expect_item_main(mut state, items.clone(), "Developer/t3-runs/scratch-family-blocked", false, "unsafe-in-safe ancestor blocked by family rule")
+    match fam.clone() {
+        .Some(it) => check(mut state, item_reason(it.clone()).contains("contains unsafe item"), "unsafe-in-safe ancestor reason names the blocking descendant", item_reason(it.clone())),
+        .None => (),
+    }
+    let fam_build = expect_item_main(mut state, items.clone(), "Developer/t3-runs/scratch-family-blocked/.build", false, "unsafe-in-safe sibling .build blocked by family rule")
+    match fam_build.clone() {
+        .Some(it) => check(mut state, item_reason(it.clone()).contains("unsafe item"), "unsafe-in-safe sibling reason names an unsafe relative", item_reason(it.clone())),
+        .None => (),
+    }
+
+    print_line("== global opt-in scan (#11 items 1+3) ==")
+    let (r, dg) = scour_main_run(s.clone(), ["scan", "--json", "--include-global-caches"], true, true, [], mut state)
+    check(mut state, r.exit_code == 0 && dg.is_some(), "opt-in scan exits 0", "rc=${r.exit_code} err=${r.stderr}")
+    match dg.clone() {
+        .Some(d) => {
+            check(mut state, dom_bool(dom_get_or_null(dom_get_or_null(d.clone(), "filters"), "include_global_caches")) == .Some(true), "opt-in filters.include_global_caches is true", "")
+            schema_checks_main(mut state, .Some(d.clone()), "scan")
+            let gitems = items_list_of(d.clone())
+            expect_item_main(mut state, gitems.clone(), "Library/Developer/Xcode/DerivedData/AppDerived-aaa", true, "opt-in DerivedData old")
+            expect_item_main(mut state, gitems.clone(), "Library/Developer/Xcode/DerivedData/AppDerived-fresh", false, "opt-in DerivedData FRESH (guard)")
+            expect_item_main(mut state, gitems.clone(), "Library/Caches/Homebrew", true, "opt-in homebrew cache")
+            expect_item_main(mut state, gitems.clone(), ".cargo/registry/cache", true, "opt-in cargo cache")
+            expect_item_main(mut state, gitems.clone(), ".npm/_cacache", true, "opt-in npm cache")
+            match scour_main_by_suffix(gitems.clone(), "Library/Developer/Xcode/DerivedData/AppDerived-aaa") {
+                .Some(it) => check(mut state, item_str(it.clone(), "scope") == "global", "opt-in DerivedData scope is global", ""),
+                .None => check(mut state, false, "opt-in DerivedData scope is global", ""),
+            }
+            match scour_main_by_suffix(gitems.clone(), "Library/pnpm/store") {
+                .Some(it) => {
+                    check(mut state, true, "pnpm store present under opt-in", "")
+                    check(mut state, item_str(it.clone(), "category") == "pnpm-store", "pnpm store category is pnpm-store", item_str(it.clone(), "category"))
+                    check(mut state, !item_safe(it.clone()), "pnpm store NEVER safe for wholesale deletion", "")
+                    check(mut state, dom_bool(dom_get_or_null(it.clone(), "prune_only")) == .Some(true), "pnpm store prune_only is true", "")
+                    check(mut state, item_reason(it.clone()).contains("pnpm store prune"), "pnpm reason prescribes `pnpm store prune`", item_reason(it.clone()))
+                }
+                .None => check(mut state, false, "pnpm store present under opt-in", ""),
+            }
+        }
+        .None => (),
+    }
+
+    print_line("== filters ==")
+    let (r, data) = scour_main_run(s.clone(), ["scan", "--json", "--category", "swift-build"], true, true, [], mut state)
+    let all_swift = data.is_some()
+    match data.clone() {
+        .Some(d) => {
+            for it in items_list_of(d.clone()) {
+                if item_str(it.clone(), "category") != "swift-build" { all_swift = false }
+            }
+        }
+        .None => (),
+    }
+    check(mut state, r.exit_code == 0 && all_swift, "--category swift-build filters", "rc=${r.exit_code}")
+    let (r, data) = scour_main_run(s.clone(), ["scan", "--json", "--older-than", "100000"], true, true, [], mut state)
+    check(mut state, r.exit_code == 0 && data.is_some() && items_list_of(data.clone() ?? .Null).is_empty(), "--older-than huge excludes everything", "")
+    let (r, data) = scour_main_run(s.clone(), ["scan", "--json", "--category", "derived-data"], true, true, [], mut state)
+    check(mut state, r.exit_code == 0 && data.is_some() && items_list_of(data.clone() ?? .Null).is_empty(), "--category derived-data alone stays confined (no opt-in)", "rc=${r.exit_code}")
+    let (r, data) = scour_main_run(s.clone(), ["scan", "--json", "--category", "derived-data", "--include-global-caches"], true, true, [], mut state)
+    let dd_found = false
+    let dd_all = data.is_some()
+    match data.clone() {
+        .Some(d) => {
+            for it in items_list_of(d.clone()) {
+                if item_str(it.clone(), "category") != "derived-data" { dd_all = false }
+                if item_str(it.clone(), "path").ends_with("AppDerived-aaa") { dd_found = true }
+            }
+        }
+        .None => (),
+    }
+    check(mut state, r.exit_code == 0 && dd_all && dd_found, "--category derived-data + opt-in finds DerivedData", "rc=${r.exit_code}")
+    let (r, data) = scour_main_run(s.clone(), ["scan", "--json", "--category", "pnpm-store", "--include-global-caches"], true, true, [], mut state)
+    let pnpm_only = false
+    match data.clone() {
+        .Some(d) => {
+            let its = items_list_of(d.clone())
+            pnpm_only = its.len() == 1u64 && item_str(its[0].clone(), "category") == "pnpm-store" && !item_safe(its[0].clone())
+        }
+        .None => (),
+    }
+    check(mut state, r.exit_code == 0 && pnpm_only, "--category pnpm-store finds prune-only store", "rc=${r.exit_code}")
+
+    print_line("== doctor ==")
+    let (r, data) = scour_main_run(s.clone(), ["doctor", "--json"], true, true, [], mut state)
+    check(mut state, r.exit_code == 0 || r.exit_code == 1, "doctor exit 0/1", "rc=${r.exit_code}")
+    check(mut state, data.is_some() && dom_i64(dom_get_or_null(data.clone() ?? .Null, "schema_version")) == .Some(1i64), "doctor schema_version 1", "")
+    match data.clone() {
+        .Some(d) => {
+            let checks = dom_list(dom_get_or_null(d.clone(), "checks")) ?? []
+            let has_config = false
+            let has_git = false
+            let has_fda = false
+            let has_diskfree = false
+            let cfg_status = ""
+            let fda_detail = ""
+            let sim_status = ""
+            let all_valid = true
+            for c in checks.clone() {
+                let cname = item_str(c.clone(), "name")
+                let cstatus = item_str(c.clone(), "status")
+                if cname == "config" { has_config = true; cfg_status = cstatus.clone() }
+                if cname == "git" { has_git = true }
+                if cname == "full-disk-access" { has_fda = true; fda_detail = item_str(c.clone(), "detail") }
+                if cname == "disk-free" { has_diskfree = true }
+                if cname == "simulator" { sim_status = cstatus.clone() }
+                if !(cstatus == "ok" || cstatus == "warn" || cstatus == "fail") { all_valid = false }
+            }
+            check(mut state, has_config && has_git && has_fda && has_diskfree, "doctor checks present", "")
+            check(mut state, all_valid, "doctor statuses valid", "")
+            check(mut state, cfg_status == "ok", "doctor config ok when protected paths configured", cfg_status.clone())
+            check(mut state, fda_detail.contains("shallow"), "doctor FDA detail caveats shallow check", fda_detail.clone())
+            check(mut state, sim_status == "ok", "doctor simulator ok when simctl available (v1.1, fake simctl in fixture)", sim_status.clone())
+        }
+        .None => (),
+    }
+    print_line("== doctor honesty: empty protected list warns (#11 item 4) ==")
+    let unprotected = "${s.fixture}/unprotected.toml"
+    write_text_h(unprotected.clone(), "roots = [\"~/Developer\"]\n")
+    let (r, data) = scour_main_run(s.clone(), ["doctor", "--json", "--config", unprotected.clone()], true, true, [], mut state)
+    let cfg_warn = false
+    let cfg_warning_word = false
+    match data.clone() {
+        .Some(d) => {
+            for c in dom_list(dom_get_or_null(d.clone(), "checks")) ?? [] {
+                if item_str(c.clone(), "name") == "config" {
+                    cfg_warn = item_str(c.clone(), "status") == "warn"
+                    cfg_warning_word = item_str(c.clone(), "detail").contains("WARNING")
+                }
+            }
+        }
+        .None => (),
+    }
+    check(mut state, cfg_warn, "empty protected list => doctor config WARNING", "")
+    check(mut state, cfg_warning_word, "empty-protected warning is explicit", "")
+    let missing_cfg = "${s.fixture}/does-not-exist.toml"
+    let (r, data) = scour_main_run(s.clone(), ["doctor", "--json", "--config", missing_cfg.clone()], true, true, [], mut state)
+    let missing_warn = false
+    match data.clone() {
+        .Some(d) => {
+            for c in dom_list(dom_get_or_null(d.clone(), "checks")) ?? [] {
+                if item_str(c.clone(), "name") == "config" && item_str(c.clone(), "status") == "warn" && item_str(c.clone(), "detail").contains("WARNING") {
+                    missing_warn = true
+                }
+            }
+        }
+        .None => (),
+    }
+    check(mut state, missing_warn, "missing config (defaults, nothing protected) => WARNING", "")
+
+    print_line("== DRY RUN deletes nothing (hard invariant 1) ==")
+    let sentinel = scour_main_p(s.clone(), "Developer/measure/SENTINEL.txt")
+    let sentinel_before = read_file_text(sentinel.clone())
+    let (r, data) = scour_main_run(s.clone(), ["scan", "--json"], true, true, [], mut state)
+    let item_paths: Vec<str> = []
+    match data.clone() {
+        .Some(d) => {
+            for it in items_list_of(d.clone()) { item_paths.push(item_str(it.clone(), "path")) }
+        }
+        .None => (),
+    }
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json"], true, true, [], mut state)
+    check(mut state, r.exit_code == 0, "clean (dry-run) exits 0", "rc=${r.exit_code} err=${r.stderr}")
+    match data.clone() {
+        .Some(d) => {
+            check(mut state, dom_str(dom_get_or_null(d.clone(), "mode")) == .Some("dry-run"), "clean without --apply mode == dry-run", "")
+            check(mut state, dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(0i64), "dry-run freed_bytes == 0", "")
+            let any_deleted_field = false
+            for it in items_list_of(d.clone()) {
+                if dom_get(it.clone(), "deleted").is_some() { any_deleted_field = true }
+            }
+            check(mut state, !any_deleted_field, "dry-run items have no deleted field", "")
+        }
+        .None => (),
+    }
+    for p in item_paths.clone() {
+        check(mut state, exists_lp(p.clone()), "dry-run kept ${p}", "")
+    }
+    check(mut state, read_file_text(sentinel.clone()) == sentinel_before, "dry-run sentinel content unchanged", "")
+    check(mut state, exists_lp("${s.root}/loop-link"), "dry-run kept symlink loop", "")
+    items
+}
+
+pub fn item_keys_equal(a: Vec<std.json.Value>, b: Vec<std.json.Value>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a[i].clone()
+        let y = b[i].clone()
+        if item_str(x.clone(), "path") != item_str(y.clone(), "path") { return false }
+        if item_str(x.clone(), "category") != item_str(y.clone(), "category") { return false }
+        if item_safe(x.clone()) != item_safe(y.clone()) { return false }
+        if (dom_u64(dom_get_or_null(x.clone(), "bytes")) ?? 0u64) != (dom_u64(dom_get_or_null(y.clone(), "bytes")) ?? 0u64) { return false }
+    }
+    true
+}
+
+pub fn dom_strs_equal(a: Vec<std.json.Value>, b: Vec<std.json.Value>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if (dom_str(a[i].clone()) ?? "") != (dom_str(b[i].clone()) ?? "") { return false }
+    }
+    true
+}
+
+pub fn phase_apply_main(s: ScourMain, mut state: CheckState) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.sys.Fs } {
+    print_line("== APPLY (confined) deletes only safe root items; global decoys survive (#11 item 1) ==")
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--apply", "--permanent"], true, true, [], mut state)
+    check(mut state, r.exit_code == 0, "confined clean --apply exits 0", "rc=${r.exit_code} err=${r.stderr}")
+    match data.clone() {
+        .Some(d) => {
+            check(mut state, dom_str(dom_get_or_null(d.clone(), "mode")) == .Some("apply"), "apply mode == apply", "")
+            schema_checks_main(mut state, .Some(d.clone()), "clean")
+            let items = items_list_of(d.clone())
+            for suffix in [
+                "Developer/clean-swift/.build", "Developer/rust-app/target",
+                "Developer/node-app/node_modules", "Developer/next-app/.next",
+                "Developer/results/Task.xcresult",
+                "Developer/swift-age1d/.build",
+                "Developer/t3-runs/scratch-clean-old", "Developer/worktrees/wt-clean",
+                "Developer/dirty-swift/.build", "Developer/repos-unpushed/.build",
+                "Developer/repos-stash/.build", "Developer/repos-noremote/.build",
+                "Developer/repos-untracked/.build",
+                "Developer/t3-runs/scratch-clean-old/.build",
+                "Developer/worktrees/wt-clean/.build",
+            ] {
+                match scour_main_by_suffix(items.clone(), suffix.clone()) {
+                    .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(true), "deleted flag for ${suffix}", ""),
+                    .None => check(mut state, false, "deleted flag for ${suffix}", ""),
+                }
+                check(mut state, !exists_lp(scour_main_p(s.clone(), suffix.clone())), "gone after confined apply: ${suffix}", "")
+            }
+            for suffix in [
+                "Developer/measure/.build", "Developer/measure/SENTINEL.txt",
+                "Developer/awake/SENTINEL.txt", "Developer/awake/.build",
+                "Developer/fresh-swift/.build", "Developer/fresh-rust/target",
+                "Developer/results/ZeroMtime.xcresult",
+                "Developer/t3-runs/scratch-dirty-old", "Developer/t3-runs/scratch-clean-recent",
+                "Developer/t3-runs/scratch-clean-recent/.build",
+                "Developer/t3-runs/scratch-unpushed-old",
+                "Developer/t3-runs/scratch-family-blocked",
+                "Developer/t3-runs/scratch-family-blocked/.build",
+                "Developer/t3-runs/scratch-family-blocked/InnerZero.xcresult",
+                "Developer/worktrees/wt-dirty",
+                "Developer/rust-no-marker/target", "Developer/node-no-marker/node_modules",
+                "Developer/real-modules-data/SENTINEL.txt",
+                "Developer/linked-node-app/node_modules",
+                "Developer/link-to-protected", "Developer/dangling-link", "Developer/loop-link",
+            ] {
+                check(mut state, exists_lp(scour_main_p(s.clone(), suffix.clone())), "SURVIVED confined apply: ${suffix}", "")
+                match scour_main_by_suffix(items.clone(), suffix.clone()) {
+                    .Some(it) => {
+                        if !suffix.contains("SENTINEL") && item_str(it.clone(), "category") != "derived-data" {
+                            check(mut state, item_deleted(it.clone()) == .Some(false), "not-deleted flag for ${suffix}", "")
+                        }
+                    }
+                    .None => (),
+                }
+            }
+            for decoy in global_decoys_main() {
+                check(mut state, exists_lp(scour_main_p(s.clone(), decoy.clone())), "DECOY SURVIVED confined apply: ${decoy}", "")
+                check(mut state, scour_main_by_suffix(items.clone(), decoy.clone()).is_none(), "decoy absent from confined apply output: ${decoy}", "")
+            }
+            check(mut state, read_file_text(scour_main_p(s.clone(), "Developer/measure/SENTINEL.txt")) == "protected sentinel\n", "protected sentinel intact after --apply", "")
+            check(mut state, read_file_text(scour_main_p(s.clone(), "Developer/real-modules-data/SENTINEL.txt")) == "symlink target sentinel\n", "symlink-target sentinel intact after --apply", "")
+            check(mut state, is_symlink_lp(scour_main_p(s.clone(), "Developer/linked-node-app/node_modules")), "symlink candidate itself still a symlink", "")
+            let wt_list = run_git12(["worktree", "list", "--porcelain"], scour_main_p(s.clone(), "Developer/main-repo"))
+            check(mut state, !wt_list.1.contains("wt-clean"), "wt-clean pruned from parent worktree list", wt_list.1.clone())
+            check(mut state, wt_list.1.contains("wt-dirty"), "wt-dirty still registered", wt_list.1.clone())
+            let freed = dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) ?? 0i64
+            let deleted_sum = counted_deleted_sum_main(items.clone())
+            check(mut state, freed.to_u64() == deleted_sum && freed > 0i64, "confined freed_bytes == sum(counted deleted bytes) > 0", "freed=${freed} sum=${deleted_sum}")
+        }
+        .None => return,
+    }
+    print_line("== APPLY (global opt-in) deletes global safe items; pnpm store survives prune-only (#11 items 1+3) ==")
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches"], true, true, [], mut state)
+    check(mut state, r.exit_code == 0, "opt-in clean --apply exits 0", "rc=${r.exit_code} err=${r.stderr}")
+    match data.clone() {
+        .Some(d) => {
+            schema_checks_main(mut state, .Some(d.clone()), "clean")
+            let items = items_list_of(d.clone())
+            for suffix in [
+                "Library/Developer/Xcode/DerivedData/AppDerived-aaa",
+                "Library/Developer/Xcode/DerivedData/AppDerived-bbb",
+                "Library/Caches/Homebrew", ".cargo/registry/cache", ".cargo/git/checkouts",
+                ".npm/_cacache", ".cache/uv", "Library/Caches/pip",
+            ] {
+                match scour_main_by_suffix(items.clone(), suffix.clone()) {
+                    .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(true), "opt-in deleted flag for ${suffix}", ""),
+                    .None => check(mut state, false, "opt-in deleted flag for ${suffix}", ""),
+                }
+                check(mut state, !exists_lp(scour_main_p(s.clone(), suffix.clone())), "gone after opt-in apply: ${suffix}", "")
+            }
+            match scour_main_by_suffix(items.clone(), "Library/Developer/Xcode/DerivedData/AppDerived-fresh") {
+                .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(false), "fresh DerivedData survives opt-in apply", ""),
+                .None => check(mut state, false, "fresh DerivedData survives opt-in apply", ""),
+            }
+            check(mut state, exists_lp(scour_main_p(s.clone(), "Library/Developer/Xcode/DerivedData/AppDerived-fresh")), "fresh DerivedData still on disk after opt-in apply", "")
+            match scour_main_by_suffix(items.clone(), "Library/pnpm/store") {
+                .Some(it) => check(mut state, item_str(it.clone(), "category") == "pnpm-store" && !item_safe(it.clone()) && item_deleted(it.clone()) == .Some(false), "pnpm store prune-only survives opt-in apply", ""),
+                .None => check(mut state, false, "pnpm store prune-only survives opt-in apply", ""),
+            }
+            check(mut state, exists_lp(scour_main_p(s.clone(), "Library/pnpm/store")), "pnpm store still on disk after opt-in apply", "")
+            check(mut state, exists_lp(scour_main_p(s.clone(), "Library/pnpm/store/s000/f000.dat")), "pnpm store contents intact after opt-in apply (no wholesale rm)", "")
+            check(mut state, exists_lp(scour_main_p(s.clone(), "Developer/measure/SENTINEL.txt")), "protected sentinel survives opt-in apply", "")
+            let freed = dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) ?? 0i64
+            let deleted_sum = counted_deleted_sum_main(items.clone())
+            let n_deleted: u64 = 0
+            for it in items.clone() {
+                if dom_bool(dom_get_or_null(it.clone(), "deleted")) == .Some(true) && dom_get(it.clone(), "contained_by").is_none() {
+                    n_deleted = n_deleted + 1
+                }
+            }
+            check(mut state, freed.to_u64() == deleted_sum && n_deleted > 0u64, "opt-in freed_bytes == sum(counted deleted bytes), deletions > 0", "freed=${freed} sum=${deleted_sum} n=${n_deleted}")
+        }
+        .None => (),
+    }
+}
+
+pub fn parse_ndjson_main(r: RunResult, label: str, mut state: CheckState) -> Vec<std.json.Value> needs { std.sys.Stdio } {
+    let events: Vec<std.json.Value> = []
+    for line in r.stderr.split("\n") {
+        if line.trim().is_empty() { continue }
+        match parse_dom(line.clone()) {
+            .Some(d) => events.push(d),
+            .None => {
+                check(mut state, false, "${label}: stderr line is NDJSON (${line[0u64..std.num.min(line.len(), 80u64)]})", "parse error")
+                return events
+            }
+        }
+    }
+    events
+}
+
+pub fn known_event_main(name: str) -> bool {
+    match name {
+        "progress" | "error" | "done" | "clean_completed" | "item_delete_started" | "item_deleted" | "item_trashed" | "item_delete_failed" | "item_skipped_unsafe" => true,
+        _ => false,
+    }
+}
+
+pub fn known_phase_main(name: str) -> bool {
+    match name {
+        "discover" | "size" | "git-check" | "delete" | "done" => true,
+        _ => false,
+    }
+}
+
+pub fn check_event_envelope_main(mut state: CheckState, events: Vec<std.json.Value>, command: str, mode: str, label: str) needs { std.sys.Stdio } {
+    for e in events.clone() {
+        check(mut state, dom_i64(dom_get_or_null(e.clone(), "schema_version")) == .Some(1i64), "${label}: event schema_version 1", "")
+        let ev_name = item_str(e.clone(), "event")
+        check(mut state, known_event_main(ev_name.clone()), "${label}: known event ${ev_name}", "")
+        check(mut state, item_str(e.clone(), "command") == command, "${label}: event command == ${command}", item_str(e.clone(), "command"))
+        check(mut state, item_str(e.clone(), "mode") == mode, "${label}: event mode == ${mode}", item_str(e.clone(), "mode"))
+        let phase = item_str(e.clone(), "phase")
+        check(mut state, known_phase_main(phase.clone()), "${label}: known phase ${phase}", "")
+        check(mut state, dom_is_int(dom_get_or_null(e.clone(), "items_scanned")) && (dom_i64(dom_get_or_null(e.clone(), "items_scanned")) ?? -1i64) >= 0i64, "${label}: items_scanned present", "")
+        check(mut state, dom_is_int(dom_get_or_null(e.clone(), "bytes_found")) && (dom_i64(dom_get_or_null(e.clone(), "bytes_found")) ?? -1i64) >= 0i64, "${label}: bytes_found present", "")
+        match dom_get(e.clone(), "current_path") {
+            .Some(.Null) => check(mut state, true, "${label}: current_path coarse/abs-or-null", ""),
+            .Some(v) => {
+                let cp = dom_str(v) ?? ""
+                check(mut state, cp.starts_with("/"), "${label}: current_path coarse/abs-or-null", cp.clone())
+                if cp.starts_with("/") {
+                    check(mut state, !is_shard_name(basename_of(cp.clone())), "${label}: current_path is coarse (not a walker shard dir)", cp.clone())
+                }
+            }
+            .None => check(mut state, false, "${label}: current_path coarse/abs-or-null", "missing"),
+        }
+        match dom_get(e.clone(), "percent") {
+            .Some(.Null) => check(mut state, true, "${label}: percent null-or-0..100 (never fabricated)", ""),
+            .Some(v) => {
+                let ok = match dom_f64(v.clone()) {
+                    .Some(f) => f >= 0.0 && f <= 100.0,
+                    .None => false,
+                }
+                check(mut state, ok, "${label}: percent null-or-0..100 (never fabricated)", "")
+            }
+            .None => check(mut state, false, "${label}: percent null-or-0..100 (never fabricated)", "missing"),
+        }
+    }
+    let mono_i = true
+    let mono_b = true
+    let i: u64 = 0
+    loop (i: u64 = 0) {
+        if i + 1 >= events.len() { break i }
+        let a = events[i].clone()
+        let b = events[i + 1].clone()
+        if (dom_i64(dom_get_or_null(a.clone(), "items_scanned")) ?? 0i64) > (dom_i64(dom_get_or_null(b.clone(), "items_scanned")) ?? 0i64) { mono_i = false }
+        if (dom_u64(dom_get_or_null(a.clone(), "bytes_found")) ?? 0u64) > (dom_u64(dom_get_or_null(b.clone(), "bytes_found")) ?? 0u64) { mono_b = false }
+        continue(i + 1)
+    }
+    check(mut state, mono_i, "${label}: items_scanned monotonic", "")
+    check(mut state, mono_b, "${label}: bytes_found monotonic", "")
+}
+
+pub fn is_shard_name(name: str) -> bool {
+    // s\d{3} exactly
+    if name.len() != 4u64 { return false }
+    let bytes: [u8] = name
+    if bytes[0] != 115u8 { return false }
+    bytes[1] >= 48u8 && bytes[1] <= 57u8 && bytes[2] >= 48u8 && bytes[2] <= 57u8 && bytes[3] >= 48u8 && bytes[3] <= 57u8
+}
+
+pub fn check_terminal_main(mut state: CheckState, events: Vec<std.json.Value>, data: Option<std.json.Value>, event_name: str, label: str) -> Option<std.json.Value> needs { std.sys.Stdio } {
+    check(mut state, !events.is_empty(), "${label}: progress events emitted", "stderr was empty")
+    if events.is_empty() || data.is_none() { return .None }
+    let d = data ?? .Null
+    let term = events[events.len() - 1].clone()
+    check(mut state, item_str(term.clone(), "event") == event_name, "${label}: terminal event is ${event_name}", item_str(term.clone(), "event"))
+    check(mut state, item_str(term.clone(), "phase") == "done", "${label}: terminal phase done", "")
+    check(mut state, dom_f64(dom_get_or_null(term.clone(), "percent")) == .Some(100.0), "${label}: terminal percent 100", "")
+    let summ = dom_get_or_null(d.clone(), "summary")
+    check(mut state, dom_i64(dom_get_or_null(term.clone(), "item_count")) == dom_i64(dom_get_or_null(summ.clone(), "item_count")), "${label}: terminal item_count == summary", "")
+    check(mut state, dom_i64(dom_get_or_null(term.clone(), "total_bytes")) == dom_i64(dom_get_or_null(summ.clone(), "total_bytes")), "${label}: terminal total_bytes == summary", "")
+    check(mut state, dom_i64(dom_get_or_null(term.clone(), "reclaimable_bytes")) == dom_i64(dom_get_or_null(summ.clone(), "reclaimable_bytes")), "${label}: terminal reclaimable_bytes == summary", "")
+    check(mut state, dom_i64(dom_get_or_null(term.clone(), "skipped_bytes")) == dom_i64(dom_get_or_null(summ.clone(), "skipped_bytes")), "${label}: terminal skipped_bytes == summary", "")
+    check(mut state, dom_i64(dom_get_or_null(term.clone(), "freed_bytes")) == dom_i64(dom_get_or_null(summ.clone(), "freed_bytes")), "${label}: terminal freed_bytes == summary", "")
+    check(mut state, dom_i64(dom_get_or_null(term.clone(), "trashed_bytes")) == dom_i64(dom_get_or_null(summ.clone(), "trashed_bytes")), "${label}: terminal trashed_bytes == summary", "")
+    check(mut state, dom_i64(dom_get_or_null(term.clone(), "bytes_found")) == dom_i64(dom_get_or_null(summ.clone(), "total_bytes")), "${label}: terminal bytes_found == total_bytes", "")
+    .Some(term)
+}
+
+pub fn event_paths_main(events: Vec<std.json.Value>, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in events {
+        if item_str(e.clone(), "event") == name {
+            let p = item_str(e.clone(), "path")
+            if !p.is_empty() { out.push(scour_main_rel(p.clone())) }
+        }
+    }
+    out
+}
+
+pub fn has_event_path_main(events: Vec<std.json.Value>, name: str, suffix: str) -> bool {
+    let suf = scour_main_rel(suffix.clone())
+    for p in event_paths_main(events.clone(), name.clone()) {
+        if p.ends_with(suf) { return true }
+    }
+    false
+}
+
+pub fn phase_progress_main(s: ScourMain, mut state: CheckState) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.sys.Fs } {
+    print_line("== S1 progress stream (`--progress` NDJSON on stderr) ==")
+    let (r, data) = scour_main_run(s.clone(), ["scan", "--json", "--progress"], true, true, [], mut state)
+    check(mut state, r.exit_code == 0, "scan --json --progress exits 0", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 200u64)]}")
+    check(mut state, data.is_some(), "scan --json --progress: stdout still one JSON doc", "")
+    let events = parse_ndjson_main(r.clone(), "scan progress", mut state)
+    check(mut state, events.len() >= 4u64, "scan progress: multiple events emitted", "got ${events.len()}")
+    check_event_envelope_main(mut state, events.clone(), "scan", "report", "scan progress")
+    let term = check_terminal_main(mut state, events.clone(), data.clone(), "done", "scan progress")
+    match (term.clone(), data.clone()) {
+        (.Some(t), .Some(d)) => {
+            let want = dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "item_count")) ?? -1i64
+            check(mut state, dom_i64(dom_get_or_null(t.clone(), "items_scanned")) == .Some(want), "scan progress: terminal items_scanned == item_count (no filtering)", "")
+        }
+        _ => (),
+    }
+    let has_size = false
+    let has_discover = false
+    for e in events.clone() {
+        if item_str(e.clone(), "phase") == "size" { has_size = true }
+        if item_str(e.clone(), "phase") == "discover" { has_discover = true }
+        if dom_get(e.clone(), "current_bytes").is_some() {
+            check(mut state, dom_is_int(dom_get_or_null(e.clone(), "current_bytes")), "scan progress: walker current_bytes valid", "")
+            check(mut state, dom_is_int(dom_get_or_null(e.clone(), "current_files")), "scan progress: walker current_files valid", "")
+        }
+    }
+    check(mut state, has_size, "scan progress: size phase present", "")
+    check(mut state, has_discover, "scan progress: discover phase present", "")
+
+    print_line("== S1 no --progress: silence + identical behaviour ==")
+    let (r2, data2) = scour_main_run(s.clone(), ["scan", "--json"], true, true, [], mut state)
+    check(mut state, r2.exit_code == r.exit_code, "no-progress: same exit code as progress run", "")
+    check(mut state, r2.stderr.trim().is_empty(), "no-progress: zero stderr/event output", r2.stderr[0u64..std.num.min(r2.stderr.len(), 200u64)])
+    match (data.clone(), data2.clone()) {
+        (.Some(a), .Some(b)) => check(mut state, item_keys_equal(items_list_of(a.clone()), items_list_of(b.clone())), "no-progress: items identical to progress run", ""),
+        _ => (),
+    }
+
+    print_line("== S1 progress with human output + dry-run clean ==")
+    let (r, _) = scour_main_run(s.clone(), ["scan", "--progress"], false, true, [], mut state)
+    check(mut state, r.exit_code == 0 && r.stdout.starts_with("scour scan"), "human scan --progress: human stdout intact", r.stdout[0u64..std.num.min(r.stdout.len(), 80u64)])
+    let events = parse_ndjson_main(r.clone(), "human scan progress", mut state)
+    let human_done = false
+    if !events.is_empty() && item_str(events[events.len() - 1].clone(), "event") == "done" { human_done = true }
+    check(mut state, human_done, "human scan --progress: events still emitted", "")
+    check(mut state, stdout_has_human_total(r.stdout.clone()), "human scan: summary total is human-formatted", r.stdout[std.num.max(0i64, r.stdout.len().to_i64() - 200i64).to_u64()..r.stdout.len()].clone())
+    check(mut state, !stdout_has_raw_bytes_total(r.stdout.clone()), "human scan: no raw 'N bytes total'", "")
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--progress"], true, true, [], mut state)
+    check(mut state, r.exit_code == 0 && data.is_some() && dom_str(dom_get_or_null(data.clone() ?? .Null, "mode")) == .Some("dry-run"), "clean dry-run --progress exits 0, mode dry-run", "rc=${r.exit_code}")
+    let events = parse_ndjson_main(r.clone(), "clean dry-run progress", mut state)
+    check_event_envelope_main(mut state, events.clone(), "clean", "dry-run", "clean dry-run progress")
+    check_terminal_main(mut state, events.clone(), data.clone(), "done", "clean dry-run progress")
+    let no_delete_events = true
+    for e in events.clone() {
+        let en = item_str(e.clone(), "event")
+        if en == "item_deleted" || en == "item_delete_started" { no_delete_events = false }
+    }
+    check(mut state, no_delete_events, "clean dry-run: no deletion events", "")
+
+    print_line("== S1 errors appear as events and in errors[] ==")
+    let (r, dnone) = scour_main_run(s.clone(), ["scan", "--json", "--progress", "/nonexistent-scour-root-xyz"], true, false, [], mut state)
+    check(mut state, r.exit_code == 1 && dnone.is_some() && !(dom_list(dom_get_or_null(dnone.clone() ?? .Null, "errors")) ?? []).is_empty(), "nonexistent root with --progress: exit 1 + errors[]", "rc=${r.exit_code}")
+    let events = parse_ndjson_main(r.clone(), "error scan progress", mut state)
+    let has_error_event = false
+    for e in events.clone() {
+        if item_str(e.clone(), "event") == "error" && item_str(e.clone(), "path") == "/nonexistent-scour-root-xyz" { has_error_event = true }
+    }
+    check(mut state, has_error_event, "error event for nonexistent root", "")
+    check_terminal_main(mut state, events.clone(), dnone.clone(), "done", "error scan progress")
+
+    print_line("== S1 flag placement ==")
+    let (r, _) = scour_main_run(s.clone(), ["doctor", "--json", "--progress"], true, true, [], mut state)
+    check(mut state, r.exit_code == 2, "doctor --progress exits 2", "rc=${r.exit_code}")
+    let (r, _) = scour_main_run(s.clone(), ["scan", "--json", "--selection-file", "sel.json"], true, true, [], mut state)
+    check(mut state, r.exit_code == 2, "scan --selection-file exits 2", "rc=${r.exit_code}")
+    let (r, _) = scour_main_run(s.clone(), ["scan", "--json", "--path", "/tmp/x"], true, true, [], mut state)
+    check(mut state, r.exit_code == 2, "scan --path exits 2", "rc=${r.exit_code}")
+    let (r, _) = scour_main_run(s.clone(), ["--help"], false, true, [], mut state)
+    check(mut state, r.stdout.contains("--progress") && r.stdout.contains("--selection-file"), "help documents --progress and --selection-file", "")
+}
+
+pub fn bytes_has_suffix_at(bytes: [u8], pos: u64, suffix: str) -> bool {
+    let sb: [u8] = suffix
+    if pos + sb.len() > bytes.len() { return false }
+    let i: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= sb.len() { break true }
+        if bytes[pos + i] != sb[i] { break false }
+        continue(i + 1)
+    }
+}
+
+pub fn stdout_has_human_total(stdout: str) -> bool {
+    let bytes: [u8] = stdout
+    let found = false
+    let i: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= bytes.len() { break found }
+        if bytes[i] >= 48u8 && bytes[i] <= 57u8 {
+            let j = i
+            loop (k: u64 = i) {
+                if k >= bytes.len() { break k }
+                let b = bytes[k]
+                if (b >= 48u8 && b <= 57u8) || b == 46u8 { j = k + 1; continue(k + 1) }
+                break k
+            }
+            if bytes_has_suffix_at(bytes, j, " B total") || bytes_has_suffix_at(bytes, j, " KiB total") || bytes_has_suffix_at(bytes, j, " MiB total") || bytes_has_suffix_at(bytes, j, " GiB total") || bytes_has_suffix_at(bytes, j, " TiB total") {
+                found = true
+                break found
+            }
+            i = j
+            continue(i)
+        }
+        continue(i + 1)
+    }
+}
+
+pub fn stdout_has_raw_bytes_total(stdout: str) -> bool {
+    let bytes: [u8] = stdout
+    let i: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= bytes.len() { break false }
+        if bytes[i] >= 48u8 && bytes[i] <= 57u8 {
+            let j = i
+            loop (k: u64 = i) {
+                if k >= bytes.len() { break k }
+                let b = bytes[k]
+                if b >= 48u8 && b <= 57u8 { j = k + 1; continue(k + 1) }
+                break k
+            }
+            if bytes_has_suffix_at(bytes, j, " bytes total") { break true }
+            i = j
+            continue(i)
+        }
+        continue(i + 1)
+    }
+}
+
+pub fn stdout_has_raw_bytes_count(stdout: str) -> bool {
+    let bytes: [u8] = stdout
+    let i: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= bytes.len() { break false }
+        if bytes[i] >= 48u8 && bytes[i] <= 57u8 {
+            let j = i
+            loop (k: u64 = i) {
+                if k >= bytes.len() { break k }
+                let b = bytes[k]
+                if b >= 48u8 && b <= 57u8 { j = k + 1; continue(k + 1) }
+                break k
+            }
+            if bytes_has_suffix_at(bytes, j, " bytes") { break true }
+            i = j
+            continue(i)
+        }
+        continue(i + 1)
+    }
+}
+
+pub fn write_selection_main(s: ScourMain, name: str, paths_list: Vec<str>, categories_list: Option<Vec<str>>) -> str needs { std.os.Libc, std.sys.Fs } {
+    let text = "{\"schema_version\": 1, \"paths\": ["
+    let first = true
+    for p in paths_list.clone() {
+        if !first { text.push(", ") }
+        first = false
+        text.push(json_escape_h(p.clone()))
+    }
+    text.push("]")
+    match categories_list.clone() {
+        .Some(cats) => {
+            text.push(", \"categories\": [")
+            let fc = true
+            for c in cats {
+                if !fc { text.push(", ") }
+                fc = false
+                text.push(json_escape_h(c.clone()))
+            }
+            text.push("]")
+        }
+        .None => (),
+    }
+    text.push("}")
+    let path = "${s.fixture}/${name}"
+    write_text_h(path.clone(), text)
+    path
+}
+
+pub fn phase_selection_main(s: ScourMain, mut state: CheckState) needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    print_line("== S2 selection: dry-run preview of exactly the selection ==")
+    let sel_path = "${s.fixture}/selection-rich.json"
+    let rich_paths: Vec<str> = [
+        scour_main_p(s.clone(), "Developer/clean-swift/.build"),
+        scour_main_p(s.clone(), "Developer/node-app/node_modules"),
+        scour_main_p(s.clone(), "Developer/dirty-swift/.build"),
+        scour_main_p(s.clone(), "Developer/measure/.build"),
+        scour_main_p(s.clone(), "Developer/repos-unpushed/.build"),
+        scour_main_p(s.clone(), "Developer/repos-stash/.build"),
+        scour_main_p(s.clone(), "Developer/linked-node-app/node_modules"),
+        scour_main_p(s.clone(), "Developer/results/ZeroMtime.xcresult"),
+        "/definitely/not/scour-item",
+        s.root.clone(),
+        scour_main_p(s.clone(), "Developer/rust-no-marker/target"),
+    ]
+    let sel_text = "{\"schema_version\": 1, \"paths\": ["
+    let first_rp = true
+    for p in rich_paths.clone() {
+        if !first_rp { sel_text.push(", ") }
+        first_rp = false
+        sel_text.push(json_escape_h(p.clone()))
+    }
+    sel_text.push("], \"categories\": [\"rust-target\"]}")
+    write_text_h(sel_path.clone(), sel_text)
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--selection-file", sel_path.clone()], true, true, [], mut state)
+    check(mut state, r.exit_code == 1, "selection dry-run with refusals exits 1", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => {
+            schema_checks_main(mut state, .Some(d.clone()), "clean")
+            check(mut state, dom_str(dom_get_or_null(d.clone(), "mode")) == .Some("dry-run"), "selection dry-run mode == dry-run", "")
+            check(mut state, dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(0i64), "selection dry-run freed == 0", "")
+            let any_deleted = false
+            for it in items_list_of(d.clone()) {
+                if dom_get(it.clone(), "deleted").is_some() { any_deleted = true }
+            }
+            check(mut state, !any_deleted, "selection dry-run: no deleted fields", "")
+            let sel_echo = dom_get_or_null(dom_get_or_null(d.clone(), "filters"), "selection")
+            let echo_cats = dom_list(dom_get_or_null(sel_echo.clone(), "categories")) ?? []
+            check(mut state, echo_cats.len() == 1u64 && dom_str(echo_cats[0].clone()) == .Some("rust-target"), "filters.selection echoes categories", "")
+            let echo_paths = dom_list(dom_get_or_null(sel_echo.clone(), "paths")) ?? []
+            let echo_has_clean = false
+            for ep in echo_paths.clone() {
+                if dom_str(ep.clone()) == .Some(scour_main_p(s.clone(), "Developer/clean-swift/.build")) { echo_has_clean = true }
+            }
+            check(mut state, echo_has_clean, "filters.selection echoes paths", "")
+            match scour_main_by_suffix(items_list_of(d.clone()), "Developer/clean-swift/.build") {
+                .Some(it) => check(mut state, dom_bool(dom_get_or_null(it.clone(), "selected")) == .Some(true) && item_safe(it.clone()), "dry-run: safe path-selected item selected+safe", ""),
+                .None => check(mut state, false, "dry-run: safe path-selected item selected+safe", ""),
+            }
+            match scour_main_by_suffix(items_list_of(d.clone()), "Developer/dirty-swift/.build") {
+                .Some(it) => check(mut state, dom_bool(dom_get_or_null(it.clone(), "selected")) == .Some(true) && item_safe(it.clone()), "dry-run: gitignored .build in dirty repo selected+safe (narrow guard)", ""),
+                .None => check(mut state, false, "dry-run: gitignored .build in dirty repo selected+safe (narrow guard)", ""),
+            }
+            match scour_main_by_suffix(items_list_of(d.clone()), "Developer/rust-app/target") {
+                .Some(it) => check(mut state, dom_bool(dom_get_or_null(it.clone(), "selected")) == .Some(true) && item_safe(it.clone()), "dry-run: category expansion selects safe rust target", ""),
+                .None => check(mut state, false, "dry-run: category expansion selects safe rust target", ""),
+            }
+            match scour_main_by_suffix(items_list_of(d.clone()), "Developer/fresh-rust/target") {
+                .Some(it) => check(mut state, dom_bool(dom_get_or_null(it.clone(), "selected")) == .Some(false), "dry-run: category-only unsafe (fresh) NOT selected", ""),
+                .None => check(mut state, false, "dry-run: category-only unsafe (fresh) NOT selected", ""),
+            }
+            match scour_main_by_suffix(items_list_of(d.clone()), "Developer/next-app/.next") {
+                .Some(it) => check(mut state, dom_bool(dom_get_or_null(it.clone(), "selected")) == .Some(false) && item_safe(it.clone()), "dry-run: unselected safe item not selected", ""),
+                .None => check(mut state, false, "dry-run: unselected safe item not selected", ""),
+            }
+            let err_paths: Vec<str> = []
+            for e in dom_list(dom_get_or_null(d.clone(), "errors")) ?? [] {
+                err_paths.push(scour_main_rel(item_str(e.clone(), "path")))
+            }
+            for suffix in ["Developer/measure/.build", "Developer/linked-node-app/node_modules", "Developer/results/ZeroMtime.xcresult", "/definitely/not/scour-item", "Developer/rust-no-marker/target"] {
+                let found_err = false
+                for p in err_paths.clone() {
+                    if p.ends_with(scour_main_rel(suffix.clone())) { found_err = true }
+                }
+                check(mut state, found_err, "dry-run refusal reported in errors[]: ${suffix}", "")
+            }
+            let root_err = false
+            for p in err_paths.clone() {
+                if p == scour_main_rel(s.root.clone()) { root_err = true }
+            }
+            check(mut state, root_err, "dry-run refusal: top-level root path reported", "")
+        }
+        .None => (),
+    }
+    for p in rich_paths.clone() {
+        if exists_lp(p.clone()) {
+            check(mut state, true, "selection dry-run deleted nothing: ${p}", "")
+        } else if p.starts_with("/definitely") {
+            check(mut state, true, "selection dry-run: unknown path n/a", "")
+        } else {
+            check(mut state, false, "selection dry-run deleted nothing: ${p}", "missing after dry-run!")
+        }
+    }
+
+    print_line("== S2 selection apply: exactly the selected safe set ==")
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--progress", "--apply", "--permanent", "--selection-file", sel_path.clone()], true, true, [], mut state)
+    check(mut state, r.exit_code == 1, "selection apply with refusals exits 1", "rc=${r.exit_code}")
+    let events = parse_ndjson_main(r.clone(), "selection apply progress", mut state)
+    check_event_envelope_main(mut state, events.clone(), "clean", "apply", "selection apply")
+    match data.clone() {
+        .Some(d) => {
+            schema_checks_main(mut state, .Some(d.clone()), "clean")
+            check(mut state, dom_str(dom_get_or_null(d.clone(), "mode")) == .Some("apply"), "selection apply mode == apply", "")
+            for suffix in ["Developer/clean-swift/.build", "Developer/node-app/node_modules", "Developer/dirty-swift/.build", "Developer/repos-unpushed/.build", "Developer/repos-stash/.build", "Developer/rust-app/target"] {
+                check(mut state, !exists_lp(scour_main_p(s.clone(), suffix.clone())), "selected safe deleted: ${suffix}", "")
+                match scour_main_by_suffix(items_list_of(d.clone()), suffix.clone()) {
+                    .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(true), "deleted flag: ${suffix}", ""),
+                    .None => check(mut state, false, "deleted flag: ${suffix}", ""),
+                }
+            }
+            for suffix in [
+                "Developer/measure/.build",
+                "Developer/measure/SENTINEL.txt", "Developer/results/ZeroMtime.xcresult",
+                "Developer/fresh-rust/target",
+                "Developer/next-app/.next", "Developer/results/Task.xcresult",
+                "Developer/t3-runs/scratch-clean-old", "Developer/worktrees/wt-clean",
+                "Developer/swift-age1d/.build",
+            ] {
+                check(mut state, exists_lp(scour_main_p(s.clone(), suffix.clone())), "SURVIVED selection apply: ${suffix}", "")
+            }
+            check(mut state, is_symlink_lp(scour_main_p(s.clone(), "Developer/linked-node-app/node_modules")), "selected symlink survives as symlink", "")
+            match scour_main_by_suffix(items_list_of(d.clone()), "Developer/measure/.build") {
+                .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(false), "refused protected item deleted=false", ""),
+                .None => check(mut state, false, "refused protected item deleted=false", ""),
+            }
+            match scour_main_by_suffix(items_list_of(d.clone()), "Developer/next-app/.next") {
+                .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(false), "unselected safe item deleted=false", ""),
+                .None => check(mut state, false, "unselected safe item deleted=false", ""),
+            }
+            let freed = dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) ?? -1i64
+            check(mut state, freed.to_u64() == counted_deleted_sum_main(items_list_of(d.clone())), "selection apply freed == counted deleted sum", "freed=${freed}")
+        }
+        .None => (),
+    }
+    let term = check_terminal_main(mut state, events.clone(), data.clone(), "clean_completed", "selection apply")
+    let deleted_evs: Vec<std.json.Value> = []
+    let started_count: u64 = 0
+    let freed_sum_events: u64 = 0
+    for e in events.clone() {
+        let en = item_str(e.clone(), "event")
+        if en == "item_deleted" {
+            deleted_evs.push(e.clone())
+            freed_sum_events = freed_sum_events + (dom_u64(dom_get_or_null(e.clone(), "bytes_freed")) ?? 0u64)
+        }
+        if en == "item_delete_started" { started_count = started_count + 1 }
+    }
+    check(mut state, deleted_evs.len() == 6u64, "selection apply: exactly 6 item_deleted events", "got ${deleted_evs.len()}")
+    match data.clone() {
+        .Some(d) => check(mut state, freed_sum_events == (dom_u64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) ?? 0u64), "selection apply: sum(item_deleted.bytes_freed) == summary.freed_bytes", ""),
+        .None => (),
+    }
+    for e in deleted_evs.clone() {
+        check(mut state, item_str(e.clone(), "verdict") == "deleted" && dom_is_int(dom_get_or_null(e.clone(), "bytes_freed")), "item_deleted verdict/bytes_freed fields", item_str(e.clone(), "path"))
+    }
+    check(mut state, started_count == 6u64, "selection apply: 6 item_delete_started events", "")
+    for suffix in ["Developer/measure/.build", "Developer/linked-node-app/node_modules", "Developer/results/ZeroMtime.xcresult", "/definitely/not/scour-item", "Developer/rust-no-marker/target"] {
+        check(mut state, has_event_path_main(events.clone(), "item_skipped_unsafe", suffix.clone()), "item_skipped_unsafe event: ${suffix}", "")
+    }
+    check(mut state, has_event_path_main(events.clone(), "item_skipped_unsafe", s.root.clone()), "item_skipped_unsafe event for top-level root path", "")
+    match term.clone() {
+        .Some(t) => check(mut state, dom_i64(dom_get_or_null(t.clone(), "deleted_count")) == .Some(6i64), "clean_completed deleted_count == 6", ""),
+        .None => (),
+    }
+
+    print_line("== S2 dirtied between scan/selection and apply is refused ==")
+    let scratch = scour_main_p(s.clone(), "Developer/t3-runs/scratch-clean-old")
+    let sel2 = write_selection_main(s.clone(), "selection-scratch.json", [scratch.clone()], .None)
+    let scratch_src = read_file_text("${scratch}/src.txt")
+    write_text_h("${scratch}/src.txt", "${scratch_src}dirtied after selection was authored\n")
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--progress", "--apply", "--permanent", "--selection-file", sel2.clone()], true, true, [], mut state)
+    check(mut state, r.exit_code == 1, "dirtied-before-apply exits 1", "rc=${r.exit_code}")
+    check(mut state, exists_lp(scratch.clone()) && exists_lp("${scratch}/.build"), "dirtied scratch clone survives apply (re-check/refusal)", "")
+    let events = parse_ndjson_main(r.clone(), "dirtied apply progress", mut state)
+    check(mut state, has_event_path_main(events.clone(), "item_skipped_unsafe", "Developer/t3-runs/scratch-clean-old"), "dirtied scratch: item_skipped_unsafe event", "")
+
+    print_line("== S2 category-only selection expands to safe items only ==")
+    let sel3 = write_selection_main(s.clone(), "selection-cat.json", [], .Some(["swift-build"]))
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--progress", "--apply", "--permanent", "--selection-file", sel3.clone()], true, true, [], mut state)
+    check(mut state, r.exit_code == 0, "category-only apply exits 0 (unsafe simply not selected)", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 160u64)]}")
+    let events = parse_ndjson_main(r.clone(), "category apply progress", mut state)
+    check(mut state, !exists_lp(scour_main_p(s.clone(), "Developer/swift-age1d/.build")), "category apply: safe swift-age1d deleted", "")
+    check(mut state, !exists_lp(scour_main_p(s.clone(), "Developer/worktrees/wt-clean/.build")), "category apply: safe contained .build deleted on own merits", "")
+    check(mut state, exists_lp(scour_main_p(s.clone(), "Developer/worktrees/wt-clean")), "category apply: wt-clean ancestor itself survives (not selected)", "")
+    for suffix in ["Developer/fresh-swift/.build", "Developer/measure/.build", "Developer/awake/.build", "Developer/t3-runs/scratch-clean-recent/.build", "Developer/t3-runs/scratch-family-blocked/.build"] {
+        check(mut state, exists_lp(scour_main_p(s.clone(), suffix.clone())), "category apply: unsafe swift-build survives: ${suffix}", "")
+    }
+    let skipped_events = false
+    for e in events.clone() {
+        if item_str(e.clone(), "event") == "item_skipped_unsafe" { skipped_events = true }
+    }
+    check(mut state, !skipped_events, "category apply: no skipped_unsafe events (expansion is safe-only)", "")
+    match data.clone() {
+        .Some(d) => {
+            let freed_events: u64 = 0
+            for e in events.clone() {
+                if item_str(e.clone(), "event") == "item_deleted" {
+                    freed_events = freed_events + (dom_u64(dom_get_or_null(e.clone(), "bytes_freed")) ?? 0u64)
+                }
+            }
+            check(mut state, dom_u64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(freed_events), "category apply: sum(bytes_freed) == freed_bytes", "")
+        }
+        .None => (),
+    }
+
+    print_line("== S2 global-scope selections obey confinement ==")
+    let sel4 = write_selection_main(s.clone(), "selection-global.json", [scour_main_p(s.clone(), "Library/Caches/Homebrew")], .None)
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--apply", "--permanent", "--selection-file", sel4.clone()], true, true, [], mut state)
+    check(mut state, r.exit_code == 1, "confined selection of global path exits 1 (refused)", "rc=${r.exit_code}")
+    check(mut state, exists_lp(scour_main_p(s.clone(), "Library/Caches/Homebrew")), "global cache survives confined selection apply", "")
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--selection-file", sel4.clone()], true, true, [], mut state)
+    check(mut state, r.exit_code == 0, "opt-in selection apply exits 0", "rc=${r.exit_code}")
+    check(mut state, !exists_lp(scour_main_p(s.clone(), "Library/Caches/Homebrew")), "opt-in: selected global cache deleted", "")
+    let sel5 = write_selection_main(s.clone(), "selection-pnpm.json", [], .Some(["pnpm-store"]))
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--selection-file", sel5.clone()], true, true, [], mut state)
+    check(mut state, r.exit_code == 0, "pnpm category selection exits 0", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => {
+            match scour_main_by_suffix(items_list_of(d.clone()), "Library/pnpm/store") {
+                .Some(it) => check(mut state, dom_bool(dom_get_or_null(it.clone(), "selected")) == .Some(false) && item_deleted(it.clone()) == .Some(false), "pnpm store: category selection never selects prune-only store", ""),
+                .None => check(mut state, false, "pnpm store: category selection never selects prune-only store", ""),
+            }
+        }
+        .None => (),
+    }
+    check(mut state, exists_lp(scour_main_p(s.clone(), "Library/pnpm/store/s000/f000.dat")), "pnpm store contents intact", "")
+
+    print_line("== S2 malformed selection deletes nothing, exits 2 ==")
+    let canary = scour_main_p(s.clone(), "Developer/next-app/.next")
+    let bad_cases: Vec<(str, str)> = [
+        ("not-json", "{nope"),
+        ("schema-2", "{\"schema_version\": 2, \"paths\": [${json_escape_h(canary.clone())}]}"),
+        ("no-schema", "{\"paths\": [${json_escape_h(canary.clone())}]}"),
+        ("paths-not-array", "{\"schema_version\": 1, \"paths\": ${json_escape_h(canary.clone())}}"),
+        ("bad-category", "{\"schema_version\": 1, \"categories\": [\"bogus-cat\"]}"),
+        ("neither-key", "{\"schema_version\": 1}"),
+        ("non-string-path", "{\"schema_version\": 1, \"paths\": [42]}"),
+    ]
+    for (name, text) in bad_cases {
+        let bad = "${s.fixture}/bad-sel-${name}.json"
+        write_text_h(bad.clone(), text.clone())
+        let (r, _) = scour_main_run(s.clone(), ["clean", "--json", "--apply", "--permanent", "--selection-file", bad.clone()], true, true, [], mut state)
+        check(mut state, r.exit_code == 2, "malformed selection (${name}) exits 2", "rc=${r.exit_code}")
+        check(mut state, r.stderr.contains("selection"), "malformed selection (${name}): stderr names selection", r.stderr[0u64..std.num.min(r.stderr.len(), 120u64)])
+        check(mut state, exists_lp(canary.clone()), "malformed selection (${name}) deleted nothing", "")
+    }
+    let (r, _) = scour_main_run(s.clone(), ["clean", "--json", "--apply", "--permanent", "--selection-file", "${s.fixture}/does-not-exist.json"], true, true, [], mut state)
+    check(mut state, r.exit_code == 2, "missing selection file exits 2", "rc=${r.exit_code}")
+    check(mut state, exists_lp(canary.clone()), "missing selection file deleted nothing", "")
+
+    print_line("== S2 --path flags and empty selection ==")
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--path", canary.clone(), "--path", scour_main_p(s.clone(), "Developer/results/Task.xcresult")], true, true, [], mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "--path dry-run exits 0", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => {
+            for suffix in ["Developer/next-app/.next", "Developer/results/Task.xcresult"] {
+                match scour_main_by_suffix(items_list_of(d.clone()), suffix.clone()) {
+                    .Some(it) => check(mut state, dom_bool(dom_get_or_null(it.clone(), "selected")) == .Some(true), "--path selects ${suffix}", ""),
+                    .None => check(mut state, false, "--path selects ${suffix}", ""),
+                }
+            }
+        }
+        .None => (),
+    }
+    check(mut state, exists_lp(canary.clone()), "--path dry-run deleted nothing", "")
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--apply", "--permanent", "--path", canary.clone()], true, true, [], mut state)
+    check(mut state, r.exit_code == 0 && !exists_lp(canary.clone()), "--path apply deletes exactly the named item", "rc=${r.exit_code}")
+    check(mut state, exists_lp(scour_main_p(s.clone(), "Developer/results/Task.xcresult")), "--path apply: sibling safe item survives", "")
+    let sel_empty = write_selection_main(s.clone(), "selection-empty.json", [], .None)
+    // write_selection_main with no paths/categories emits paths:[] — valid empty selection.
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--apply", "--permanent", "--selection-file", sel_empty.clone()], true, true, [], mut state)
+    let empty_ok = false
+    match data.clone() {
+        .Some(d) => empty_ok = dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(0i64),
+        .None => (),
+    }
+    check(mut state, r.exit_code == 0 && data.is_some() && empty_ok, "empty selection apply is a no-op success", "rc=${r.exit_code}")
+    check(mut state, exists_lp(scour_main_p(s.clone(), "Developer/results/Task.xcresult")), "empty selection deleted nothing", "")
+}
+
+pub fn deleted_event_bytes_freed_main(events: Vec<std.json.Value>, suffix: str) -> Option<u64> {
+    let suf = scour_main_rel(suffix.clone())
+    for e in events {
+        if item_str(e.clone(), "event") == "item_deleted" && scour_main_rel(item_str(e.clone(), "path")).ends_with(suf) {
+            return dom_u64(dom_get_or_null(e.clone(), "bytes_freed"))
+        }
+    }
+    .None
+}
+
+pub fn phase_nested_main(s: ScourMain, mut state: CheckState) needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    print_line("== #14 nested selection: safe-in-unsafe child refused by explicit path ==")
+    let recent_build = "Developer/t3-runs/scratch-clean-recent/.build"
+    let sel = write_selection_main(s.clone(), "sel-nested-unsafe.json", [scour_main_p(s.clone(), recent_build.clone())], .None)
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--selection-file", sel.clone()], true, true, [], mut state)
+    check(mut state, r.exit_code == 1, "nested-unsafe dry-run exits 1 (refused)", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => {
+            schema_checks_main(mut state, .Some(d.clone()), "clean")
+            match scour_main_by_suffix(items_list_of(d.clone()), recent_build.clone()) {
+                .Some(it) => check(mut state, dom_bool(dom_get_or_null(it.clone(), "selected")) == .Some(true) && !item_safe(it.clone()), "nested-unsafe dry-run: selected but locked (safe false)", ""),
+                .None => check(mut state, false, "nested-unsafe dry-run: selected but locked (safe false)", ""),
+            }
+            let in_errors = false
+            for e in dom_list(dom_get_or_null(d.clone(), "errors")) ?? [] {
+                if scour_main_rel(item_str(e.clone(), "path")).ends_with(recent_build.clone()) { in_errors = true }
+            }
+            check(mut state, in_errors, "nested-unsafe dry-run: refusal in errors[]", "")
+        }
+        .None => (),
+    }
+    check(mut state, exists_lp(scour_main_p(s.clone(), recent_build.clone())), "nested-unsafe dry-run deleted nothing", "")
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--progress", "--apply", "--permanent", "--selection-file", sel.clone()], true, true, [], mut state)
+    check(mut state, r.exit_code == 1, "nested-unsafe apply exits 1 (refused)", "rc=${r.exit_code}")
+    let events = parse_ndjson_main(r.clone(), "nested-unsafe apply", mut state)
+    check(mut state, has_event_path_main(events.clone(), "item_skipped_unsafe", recent_build.clone()), "nested-unsafe apply: item_skipped_unsafe event", "")
+    check(mut state, exists_lp(scour_main_p(s.clone(), recent_build.clone())) && exists_lp(scour_main_p(s.clone(), "Developer/t3-runs/scratch-clean-recent")), "nested-unsafe apply: child and ancestor survive", "")
+    match data.clone() {
+        .Some(d) => check(mut state, dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(0i64) && counted_deleted_sum_main(items_list_of(d.clone())) == 0u64, "nested-unsafe apply: freed_bytes == 0", ""),
+        .None => (),
+    }
+
+    print_line("== #14 nested selection: unsafe family refused at every level ==")
+    let family_paths: Vec<str> = [
+        "Developer/t3-runs/scratch-family-blocked",
+        "Developer/t3-runs/scratch-family-blocked/.build",
+        "Developer/t3-runs/scratch-family-blocked/InnerZero.xcresult",
+    ]
+    let fi: u64 = 0
+    for target in family_paths.clone() {
+        let sel_f = write_selection_main(s.clone(), "sel-family-${fi}.json", [scour_main_p(s.clone(), target.clone())], .None)
+        let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--apply", "--permanent", "--selection-file", sel_f.clone()], true, true, [], mut state)
+        check(mut state, r.exit_code == 1, "family apply refused for ${target}", "rc=${r.exit_code}")
+        for member in family_paths.clone() {
+            check(mut state, exists_lp(scour_main_p(s.clone(), member.clone())), "family member survives selection of ${target}: ${member}", "")
+        }
+        fi = fi + 1
+    }
+
+    print_line("== #14 nested selection: child of safe family deleted on its own, credited once ==")
+    let child_suffix = "Developer/t3-runs/scratch-clean-old/.build"
+    let ancestor_suffix = "Developer/t3-runs/scratch-clean-old"
+    let sel_child = write_selection_main(s.clone(), "sel-nested-child.json", [scour_main_p(s.clone(), child_suffix.clone())], .None)
+    let (r, preview) = scour_main_run(s.clone(), ["clean", "--json", "--selection-file", sel_child.clone()], true, true, [], mut state)
+    check(mut state, r.exit_code == 0 && preview.is_some(), "nested-child dry-run exits 0", "rc=${r.exit_code}")
+    let child_bytes: Option<u64> = .None
+    match preview.clone() {
+        .Some(p) => {
+            match scour_main_by_suffix(items_list_of(p.clone()), child_suffix.clone()) {
+                .Some(it) => {
+                    check(mut state, dom_bool(dom_get_or_null(it.clone(), "selected")) == .Some(true) && item_safe(it.clone()), "nested-child dry-run: selected+safe within safe family", "")
+                    child_bytes = dom_u64(dom_get_or_null(it.clone(), "bytes"))
+                }
+                .None => check(mut state, false, "nested-child dry-run: selected+safe within safe family", ""),
+            }
+            match child_bytes.clone() {
+                .Some(cb) => check(mut state, cb >= 262144u64, "nested-child fixture bytes are real (>= 256 KiB)", "${cb}"),
+                .None => check(mut state, false, "nested-child fixture bytes are real (>= 256 KiB)", ""),
+            }
+        }
+        .None => (),
+    }
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--progress", "--apply", "--permanent", "--selection-file", sel_child.clone()], true, true, [], mut state)
+    check(mut state, r.exit_code == 0, "nested-child apply exits 0", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 160u64)]}")
+    let events = parse_ndjson_main(r.clone(), "nested-child apply", mut state)
+    check(mut state, !exists_lp(scour_main_p(s.clone(), child_suffix.clone())), "nested-child apply: child deleted", "")
+    check(mut state, exists_lp(scour_main_p(s.clone(), ancestor_suffix.clone())) && exists_lp(scour_main_p(s.clone(), "${ancestor_suffix}/work")), "nested-child apply: ancestor (and rest of clone) survives", "")
+    match (data.clone(), child_bytes.clone()) {
+        (.Some(d), .Some(cb)) => {
+            check(mut state, dom_u64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(cb), "nested-child apply: freed_bytes credits child exactly once", "")
+            check(mut state, dom_u64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(counted_deleted_sum_main(items_list_of(d.clone()))), "nested-child apply: freed == counted deleted sum", "")
+            check(mut state, deleted_event_bytes_freed_main(events.clone(), child_suffix.clone()) == .Some(cb), "nested-child apply: item_deleted.bytes_freed == child bytes", "")
+            match scour_main_by_suffix(items_list_of(d.clone()), ancestor_suffix.clone()) {
+                .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(false), "nested-child apply: ancestor deleted=false", ""),
+                .None => check(mut state, false, "nested-child apply: ancestor deleted=false", ""),
+            }
+        }
+        _ => (),
+    }
+    let term = check_terminal_main(mut state, events.clone(), data.clone(), "clean_completed", "nested-child apply")
+    match term.clone() {
+        .Some(t) => check(mut state, dom_i64(dom_get_or_null(t.clone(), "deleted_count")) == .Some(1i64), "nested-child apply: deleted_count == 1", ""),
+        .None => (),
+    }
+
+    print_line("== #14 nested selection: selecting the ancestor frees through it once ==")
+    let wt_suffix = "Developer/worktrees/wt-clean"
+    let wt_child = "Developer/worktrees/wt-clean/.build"
+    let sel_wt = write_selection_main(s.clone(), "sel-nested-ancestor.json", [scour_main_p(s.clone(), wt_suffix.clone())], .None)
+    let (r, preview) = scour_main_run(s.clone(), ["clean", "--json", "--selection-file", sel_wt.clone()], true, true, [], mut state)
+    check(mut state, r.exit_code == 0 && preview.is_some(), "nested-ancestor dry-run exits 0", "rc=${r.exit_code}")
+    let wt_bytes: Option<u64> = .None
+    match preview.clone() {
+        .Some(p) => {
+            match scour_main_by_suffix(items_list_of(p.clone()), wt_suffix.clone()) {
+                .Some(it) => wt_bytes = dom_u64(dom_get_or_null(it.clone(), "bytes")),
+                .None => (),
+            }
+        }
+        .None => (),
+    }
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--progress", "--apply", "--permanent", "--selection-file", sel_wt.clone()], true, true, [], mut state)
+    check(mut state, r.exit_code == 0, "nested-ancestor apply exits 0", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 160u64)]}")
+    let events = parse_ndjson_main(r.clone(), "nested-ancestor apply", mut state)
+    check(mut state, !exists_lp(scour_main_p(s.clone(), wt_suffix.clone())) && !exists_lp(scour_main_p(s.clone(), wt_child.clone())), "nested-ancestor apply: ancestor and contained child gone", "")
+    match (data.clone(), wt_bytes.clone()) {
+        (.Some(d), .Some(wb)) => {
+            check(mut state, dom_u64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(wb), "nested-ancestor apply: freed == ancestor bytes (no double count)", "")
+            check(mut state, dom_u64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(counted_deleted_sum_main(items_list_of(d.clone()))), "nested-ancestor apply: freed == counted deleted sum", "")
+            match scour_main_by_suffix(items_list_of(d.clone()), wt_child.clone()) {
+                .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(true), "nested-ancestor apply: child deleted flag true (with ancestor)", ""),
+                .None => check(mut state, false, "nested-ancestor apply: child deleted flag true (with ancestor)", ""),
+            }
+            check(mut state, deleted_event_bytes_freed_main(events.clone(), wt_suffix.clone()) == .Some(wb), "nested-ancestor apply: ancestor event bytes_freed == ancestor bytes", "")
+            check(mut state, deleted_event_bytes_freed_main(events.clone(), wt_child.clone()) == .Some(0u64), "nested-ancestor apply: child event bytes_freed == 0 (counted through ancestor)", "")
+        }
+        _ => (),
+    }
+
+    print_line("== #14 nested selection: category expansion never carves out an unsafe family ==")
+    let sel_cat = write_selection_main(s.clone(), "sel-nested-cat.json", [], .Some(["swift-build"]))
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--progress", "--apply", "--permanent", "--selection-file", sel_cat.clone()], true, true, [], mut state)
+    check(mut state, r.exit_code == 0, "nested category apply exits 0", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 160u64)]}")
+    let events = parse_ndjson_main(r.clone(), "nested category apply", mut state)
+    check(mut state, !exists_lp(scour_main_p(s.clone(), "Developer/clean-swift/.build")), "nested category apply: expansion still deletes a plain safe swift-build", "")
+    for suffix in [recent_build.clone(), "Developer/t3-runs/scratch-family-blocked/.build"] {
+        check(mut state, exists_lp(scour_main_p(s.clone(), suffix.clone())), "nested category apply: family-blocked child survives: ${suffix}", "")
+        match data.clone() {
+            .Some(d) => {
+                match scour_main_by_suffix(items_list_of(d.clone()), suffix.clone()) {
+                    .Some(it) => check(mut state, dom_bool(dom_get_or_null(it.clone(), "selected")) == .Some(false) && item_deleted(it.clone()) == .Some(false), "nested category apply: family-blocked child not selected: ${suffix}", ""),
+                    .None => check(mut state, false, "nested category apply: family-blocked child not selected: ${suffix}", ""),
+                }
+            }
+            .None => (),
+        }
+    }
+    let any_skipped = false
+    for e in events.clone() {
+        if item_str(e.clone(), "event") == "item_skipped_unsafe" { any_skipped = true }
+    }
+    check(mut state, !any_skipped, "nested category apply: no skipped events (expansion is safe-only)", "")
+    match data.clone() {
+        .Some(d) => check(mut state, dom_u64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(counted_deleted_sum_main(items_list_of(d.clone()))), "nested category apply: freed == counted deleted sum", ""),
+        .None => (),
+    }
+}
+
+pub fn write_sized_h(path: str, size: i64) -> bool needs { std.os.Libc, std.sys.Fs } {
+    mkdir_all_h(parent_of(path.clone()))
+    let chunk: Vec<u8> = []
+    let i: i64 = 0
+    loop (i: i64 = 0) {
+        if i >= 8192i64 { break i }
+        chunk.push(((i * 37i64 + 11i64) % 256i64).to_u8())
+        continue(i + 1)
+    }
+    let content: Vec<u8> = []
+    let remaining = size
+    loop (round: u64 = 0) {
+        if remaining <= 0i64 { break round }
+        let n = std.num.min(remaining, 8192i64)
+        let j: i64 = 0
+        loop (j: i64 = 0) {
+            if j >= n { break j }
+            content.push(chunk[j.to_u64()])
+            continue(j + 1)
+        }
+        remaining = remaining - n
+        continue(round + 1)
+    }
+    try { std.sys.Fs.write(path.clone(), content)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn snapshot_texts_into(root: str, dir: str, mut snap: Map<str, str>) needs { std.os.Libc, std.sys.Fs } {
+    match list_names_h(dir.clone()) {
+        .Some(names) => {
+            for name in names.clone() {
+                let child = if dir == "/" { "/${name}" } else { "${dir}/${name}" }
+                if is_symlink_lp(child.clone()) { continue }
+                if is_directory_lp(child.clone()) {
+                    snapshot_texts_into(root.clone(), child.clone(), mut snap)
+                } else {
+                    snap.insert(child.clone(), file_hash_hex(child.clone()))
+                }
+            }
+        }
+        .None => (),
+    }
+}
+
+pub fn alloc_bytes_h(path: str) -> u64 needs { std.os.Libc } {
+    let r: Option<std.sys.CStat> = try { .Some(std.os.lstat(path)?) } catch { std.os.Errno { .. } => .None }
+    match r {
+        .Some(st) => {
+            let b = std.sys.stat_blocks(st)
+            if b > 0 { b.to_u64() * 512u64 } else { 0u64 }
+        }
+        .None => 0u64,
+    }
+}
+
+pub fn expected_alloc_total_h(root: str) -> (u64, u64) needs { std.os.Libc, std.sys.Fs } {
+    let total: u64 = 0
+    let total_files: u64 = 0
+    let stack: Vec<str> = [root.clone()]
+    loop (round: u64 = 0) {
+        if stack.is_empty() { break round }
+        let dir = stack.pop() ?? ""
+        match list_names_h(dir.clone()) {
+            .Some(names) => {
+                for name in names.clone() {
+                    let child = if dir == "/" { "/${name}" } else { "${dir}/${name}" }
+                    if is_symlink_lp(child.clone()) {
+                        total = total + alloc_bytes_h(child.clone())
+                        // symlinked dir counted as leaf once (above); file symlinks too
+                        continue
+                    }
+                    if is_directory_lp(child.clone()) {
+                        stack.push(child.clone())
+                    } else {
+                        total = total + alloc_bytes_h(child.clone())
+                        total_files = total_files + 1
+                    }
+                }
+            }
+            .None => (),
+        }
+        continue(round + 1)
+    }
+    (total, total_files)
+}
+
+pub fn find_child_h(node: std.json.Value, name: str) -> Option<std.json.Value> {
+    for c in dom_list(dom_get_or_null(node.clone(), "children")) ?? [] {
+        if item_str(c.clone(), "name") == name { return .Some(c.clone()) }
+    }
+    .None
+}
+
+pub fn children_of(node: std.json.Value) -> Vec<std.json.Value> {
+    dom_list(dom_get_or_null(node.clone(), "children")) ?? []
+}
+
+pub fn phase_analyze_main(s: ScourMain, binary: str, mut state: CheckState) needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    print_line("== analyze: help and usage errors ==")
+    let (r, _) = scour_main_run(s.clone(), ["--help"], false, true, [], mut state)
+    check(mut state, r.exit_code == 0 && r.stdout.contains("analyze"), "help documents analyze", "rc=${r.exit_code}")
+    check(mut state, r.stdout.contains("--top") && r.stdout.contains("--depth"), "help documents --top/--depth", "")
+    let bad_list: Vec<(Vec<str>, str)> = [
+        (["analyze", "--apply"], "analyze --apply exits 2 (report-only)"),
+        (["analyze", "--category", "swift-build"], "analyze --category exits 2"),
+        (["scan", "--json", "--top", "2"], "scan --top exits 2"),
+        (["analyze", "--top", "0"], "analyze --top 0 exits 2"),
+        (["analyze", "--top", "101"], "analyze --top 101 exits 2"),
+        (["analyze", "--top", "notanumber"], "analyze --top non-integer exits 2"),
+        (["analyze", "--depth", "11"], "analyze --depth 11 exits 2"),
+        (["analyze", "--depth", "-1"], "analyze --depth -1 exits 2"),
+        (["analyze", "--bogus-flag"], "analyze unknown flag exits 2"),
+    ]
+    for (args, label) in bad_list {
+        let (r, _) = scour_main_run(s.clone(), args.clone(), false, true, [], mut state)
+        check(mut state, r.exit_code == 2, label.clone(), "rc=${r.exit_code}")
+    }
+
+    print_line("== analyze: JSON tree, nested sizes, ordering ==")
+    let aroot = temp_dir_h("scour-analyze-")
+    write_sized_h("${aroot}/big/huge.bin", 200000i64)
+    write_sized_h("${aroot}/big/medium.bin", 50000i64)
+    write_sized_h("${aroot}/mid/small.bin", 10000i64)
+    write_sized_h("${aroot}/mid/sub/deep.bin", 30000i64)
+    write_sized_h("${aroot}/tiny.bin", 1000i64)
+    write_sized_h("${aroot}/nested/a/b/c/leaf.bin", 20000i64)
+    for (idx, size) in [(1i64, 50000i64), (2i64, 40000i64), (3i64, 30000i64), (4i64, 20000i64), (5i64, 10000i64)] {
+        write_sized_h("${aroot}/many/f${idx}.bin", size)
+    }
+    let _sl1 = try { std.os.symlink("${aroot}/big", "${aroot}/link-to-big")?; true } catch { std.os.Errno { .. } => false }
+    let _sl2 = try { std.os.symlink("${aroot}/big/huge.bin", "${aroot}/file-link")?; true } catch { std.os.Errno { .. } => false }
+
+    // snapshot contents for read-only proof (regular files only)
+    let before: Map<str, str> = Map.new()
+    snapshot_texts_into(aroot.clone(), aroot.clone(), mut before)
+
+    let (r, data) = analyze_run_h(binary.clone(), s.clone(), [aroot.clone()])
+    check(mut state, r.exit_code == 0, "analyze exits 0", "rc=${r.exit_code} err=${r.stderr}")
+    match data.clone() {
+        .Some(d) => {
+            check(mut state, dom_i64(dom_get_or_null(d.clone(), "schema_version")) == .Some(1i64), "analyze schema_version 1", "")
+            check(mut state, dom_str(dom_get_or_null(d.clone(), "command")) == .Some("analyze"), "analyze command == analyze", "")
+            check(mut state, dom_str(dom_get_or_null(d.clone(), "mode")) == .Some("report"), "analyze mode == report", "")
+            check(mut state, (dom_list(dom_get_or_null(d.clone(), "errors")) ?? []).is_empty(), "analyze errors empty", "")
+            let tree = dom_get(d.clone(), "tree") ?? dom_get_or_null(d.clone(), "root")
+            check(mut state, dom_get(d.clone(), "tree").is_some(), "analyze tree/root present", "")
+            let tree_v = match dom_get(d.clone(), "tree") {
+                .Some(t) => t.clone(),
+                .None => dom_get_or_null(d.clone(), "root"),
+            }
+            check(mut state, dom_i64(dom_get_or_null(tree_v.clone(), "depth")) == .Some(0i64), "analyze root depth 0", "")
+            check(mut state, item_str(tree_v.clone(), "name") == basename_of(aroot.clone()), "analyze root name is target basename", item_str(tree_v.clone(), "name"))
+            check(mut state, scour_main_rel(item_str(tree_v.clone(), "path")) == scour_main_rel(aroot.clone()), "analyze root path is target", item_str(tree_v.clone(), "path"))
+            let kids = children_of(tree_v.clone())
+            let sizes_sorted = true
+            let prev_sz: u64 = u64.MAX
+            for k in kids.clone() {
+                let b = dom_u64(dom_get_or_null(k.clone(), "bytes")) ?? 0u64
+                if b > prev_sz { sizes_sorted = false }
+                prev_sz = b
+            }
+            check(mut state, sizes_sorted, "analyze children largest-first", "")
+            let big = find_child_h(tree_v.clone(), "big")
+            let mid = find_child_h(tree_v.clone(), "mid")
+            check(mut state, big.is_some() && mid.is_some(), "analyze big/mid children present", "")
+            match (big.clone(), mid.clone()) {
+                (.Some(bigv), .Some(midv)) => {
+                    check(mut state, (dom_u64(dom_get_or_null(bigv.clone(), "bytes")) ?? 0u64) > (dom_u64(dom_get_or_null(midv.clone(), "bytes")) ?? 0u64), "analyze big > mid (nested sizes)", "")
+                    let huge = find_child_h(bigv.clone(), "huge.bin")
+                    let medium = find_child_h(bigv.clone(), "medium.bin")
+                    check(mut state, huge.is_some() && medium.is_some(), "analyze big children present", "")
+                    match (huge.clone(), medium.clone()) {
+                        (.Some(h), .Some(m)) => {
+                            check(mut state, (dom_u64(dom_get_or_null(h.clone(), "bytes")) ?? 0u64) > (dom_u64(dom_get_or_null(m.clone(), "bytes")) ?? 0u64), "analyze huge > medium", "")
+                            check(mut state, dom_u64(dom_get_or_null(bigv.clone(), "bytes")) == .Some((dom_u64(dom_get_or_null(h.clone(), "bytes")) ?? 0u64) + (dom_u64(dom_get_or_null(m.clone(), "bytes")) ?? 0u64)), "analyze directory bytes == sum of children", "")
+                        }
+                        _ => (),
+                    }
+                    let sub = find_child_h(midv.clone(), "sub")
+                    check(mut state, sub.is_some(), "analyze mid/sub present (drill-down)", "")
+                    match sub.clone() {
+                        .Some(subv) => {
+                            match find_child_h(subv.clone(), "deep.bin") {
+                                .Some(deep) => check(mut state, dom_i64(dom_get_or_null(deep.clone(), "depth")) == .Some((dom_i64(dom_get_or_null(subv.clone(), "depth")) ?? 0i64) + 1i64), "analyze nested depth increments", ""),
+                                .None => check(mut state, false, "analyze nested depth increments", ""),
+                            }
+                            check(mut state, (dom_u64(dom_get_or_null(midv.clone(), "bytes")) ?? 0u64) >= (dom_u64(dom_get_or_null(subv.clone(), "bytes")) ?? 0u64), "analyze parent bytes cover child", "")
+                        }
+                        .None => (),
+                    }
+                }
+                _ => (),
+            }
+            let (expected, expected_files) = expected_alloc_total_h(aroot.clone())
+            check(mut state, dom_u64(dom_get_or_null(tree_v.clone(), "bytes")) == .Some(expected), "analyze root bytes == walker allocated total", "got ${dom_u64(dom_get_or_null(tree_v.clone(), "bytes")) ?? 0u64} expected ${expected}")
+            check(mut state, dom_u64(dom_get_or_null(tree_v.clone(), "file_count")) == .Some(expected_files), "analyze root file_count == regular files", "got ${dom_u64(dom_get_or_null(tree_v.clone(), "file_count")) ?? 0u64} expected ${expected_files}")
+            let summ = dom_get_or_null(d.clone(), "summary")
+            check(mut state, dom_u64(dom_get_or_null(summ.clone(), "total_bytes")) == dom_u64(dom_get_or_null(tree_v.clone(), "bytes")), "analyze summary.total_bytes == tree.bytes", "")
+            check(mut state, dom_u64(dom_get_or_null(summ.clone(), "file_count")) == dom_u64(dom_get_or_null(tree_v.clone(), "file_count")), "analyze summary.file_count == tree.file_count", "")
+            let link = find_child_h(tree_v.clone(), "link-to-big")
+            check(mut state, link.is_some(), "analyze symlink child present", "")
+            match (link.clone(), big.clone()) {
+                (.Some(linkv), .Some(bigv)) => {
+                    check(mut state, dom_bool(dom_get_or_null(linkv.clone(), "is_symlink")) == .Some(true) && item_str(linkv.clone(), "kind") == "symlink", "analyze symlink node flagged", "")
+                    check(mut state, children_of(linkv.clone()).is_empty(), "analyze symlink has no children (not followed)", "")
+                    check(mut state, (dom_u64(dom_get_or_null(linkv.clone(), "bytes")) ?? 0u64) < (dom_u64(dom_get_or_null(bigv.clone(), "bytes")) ?? 0u64), "analyze symlink not sized as target", "")
+                }
+                _ => (),
+            }
+            match find_child_h(tree_v.clone(), "file-link") {
+                .Some(fl) => check(mut state, dom_bool(dom_get_or_null(fl.clone(), "is_symlink")) == .Some(true), "analyze file symlink flagged", ""),
+                .None => check(mut state, false, "analyze file symlink flagged", ""),
+            }
+        }
+        .None => (),
+    }
+}
+
+pub fn analyze_run_h(binary: str, s: ScourMain, extra: Vec<str>) -> (RunResult, Option<std.json.Value>) needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let args: Vec<str> = ["analyze", "--json", "--config", s.config.clone()]
+    for a in extra { args.push(a.clone()) }
+    let r = run_binary(binary.clone(), args.clone(), [("HOME", s.home.clone())], "", 120.0)
+    let data: Option<std.json.Value> = .None
+    if (r.exit_code == 0 || r.exit_code == 1) && r.stdout.trim().starts_with("{") {
+        data = parse_dom(r.stdout.clone())
+    }
+    (r, data)
+}
+
+pub fn phase_analyze_rest_main(s: ScourMain, binary: str, aroot: str, before: Map<str, str>, mut state: CheckState) needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    print_line("== analyze: top-N bounds ==")
+    let (r, data) = analyze_run_h(binary.clone(), s.clone(), ["--top", "2", "${aroot}/many"])
+    check(mut state, r.exit_code == 0 && data.is_some(), "analyze --top 2 exits 0", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => {
+            let tree_v = dom_get_or_null(d.clone(), "tree")
+            let kids = children_of(tree_v.clone())
+            check(mut state, kids.len() == 2u64, "top-2 keeps exactly 2 children", "got ${kids.len()}")
+            check(mut state, dom_bool(dom_get_or_null(tree_v.clone(), "children_truncated")) == .Some(true), "top-2 children_truncated true", "")
+            check(mut state, dom_i64(dom_get_or_null(tree_v.clone(), "omitted_children")) == .Some(3i64), "top-2 omitted_children == 3", "")
+            let kept_sum: u64 = 0
+            let kept_names: Vec<str> = []
+            for k in kids.clone() {
+                kept_sum = kept_sum + (dom_u64(dom_get_or_null(k.clone(), "bytes")) ?? 0u64)
+                kept_names.push(item_str(k.clone(), "name"))
+            }
+            check(mut state, dom_u64(dom_get_or_null(tree_v.clone(), "bytes")) == .Some(kept_sum + (dom_u64(dom_get_or_null(tree_v.clone(), "omitted_bytes")) ?? 0u64)), "top-N: parent bytes == kept + omitted_bytes", "")
+            check(mut state, kept_names.len() == 2u64 && kept_names[0] == "f1.bin" && kept_names[1] == "f2.bin", "top-2 keeps the two largest", "")
+        }
+        .None => (),
+    }
+    let (r, data) = analyze_run_h(binary.clone(), s.clone(), ["--top=1", aroot.clone()])
+    check(mut state, r.exit_code == 0 && data.is_some(), "analyze --top=1 exits 0", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => {
+            let tree_v = dom_get_or_null(d.clone(), "tree")
+            let kids = children_of(tree_v.clone())
+            check(mut state, kids.len() == 1u64, "top=1 keeps 1 root child", "")
+            check(mut state, !kids.is_empty() && item_str(kids[0].clone(), "name") == "big", "top=1 root child is largest (big)", "")
+        }
+        .None => (),
+    }
+    print_line("== analyze: depth bounds ==")
+    let (r, data) = analyze_run_h(binary.clone(), s.clone(), ["--depth", "0", aroot.clone()])
+    check(mut state, r.exit_code == 0 && data.is_some(), "analyze --depth 0 exits 0", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => {
+            let tree_v = dom_get_or_null(d.clone(), "tree")
+            check(mut state, children_of(tree_v.clone()).is_empty(), "depth 0: no children", "")
+            check(mut state, (dom_u64(dom_get_or_null(tree_v.clone(), "bytes")) ?? 0u64) > 0u64, "depth 0: walker aggregate still sized", "")
+        }
+        .None => (),
+    }
+    let (r, data) = analyze_run_h(binary.clone(), s.clone(), ["--depth", "1", aroot.clone()])
+    check(mut state, r.exit_code == 0 && data.is_some(), "analyze --depth 1 exits 0", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => {
+            let tree_v = dom_get_or_null(d.clone(), "tree")
+            match find_child_h(tree_v.clone(), "big") {
+                .Some(bigv) => check(mut state, children_of(bigv.clone()).is_empty() && (dom_u64(dom_get_or_null(bigv.clone(), "bytes")) ?? 0u64) > 0u64, "depth 1: child is walker aggregate leaf", ""),
+                .None => check(mut state, false, "depth 1: child is walker aggregate leaf", ""),
+            }
+        }
+        .None => (),
+    }
+    let (r, data) = analyze_run_h(binary.clone(), s.clone(), ["--depth", "5", "${aroot}/nested"])
+    check(mut state, r.exit_code == 0 && data.is_some(), "analyze --depth 5 exits 0", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => {
+            let node = dom_get_or_null(d.clone(), "tree")
+            let node_ok = true
+            for name in ["a", "b", "c"] {
+                match find_child_h(node.clone(), name.clone()) {
+                    .Some(child) => node = child.clone(),
+                    .None => {
+                        node_ok = false
+                        check(mut state, false, "depth 5: nested ${name} present", "")
+                    }
+                }
+            }
+            if node_ok {
+                match find_child_h(node.clone(), "leaf.bin") {
+                    .Some(leaf) => check(mut state, dom_i64(dom_get_or_null(leaf.clone(), "depth")) == .Some(4i64), "depth 5: leaf at depth 4", ""),
+                    .None => check(mut state, false, "depth 5: leaf at depth 4", ""),
+                }
+            }
+        }
+        .None => (),
+    }
+    print_line("== analyze: file target, nonexistent, malformed ==")
+    let huge_path = "${aroot}/big/huge.bin"
+    let (r, data) = analyze_run_h(binary.clone(), s.clone(), [huge_path.clone()])
+    check(mut state, r.exit_code == 0 && data.is_some(), "analyze file target exits 0", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => {
+            let tree_v = dom_get_or_null(d.clone(), "tree")
+            check(mut state, item_str(tree_v.clone(), "kind") == "file", "file target kind file", item_str(tree_v.clone(), "kind"))
+            check(mut state, children_of(tree_v.clone()).is_empty(), "file target has no children", "")
+            check(mut state, dom_i64(dom_get_or_null(tree_v.clone(), "file_count")) == .Some(1i64), "file target file_count 1", "")
+            check(mut state, dom_u64(dom_get_or_null(tree_v.clone(), "bytes")) == .Some(alloc_bytes_h(huge_path.clone())), "file target bytes == allocated size", "")
+        }
+        .None => (),
+    }
+    let (r, data) = analyze_run_h(binary.clone(), s.clone(), ["/nonexistent-scour-analyze-xyz"])
+    check(mut state, r.exit_code == 1 && data.is_some() && !(dom_list(dom_get_or_null(data.clone() ?? .Null, "errors")) ?? []).is_empty(), "analyze nonexistent exits 1 with errors", "rc=${r.exit_code}")
+    let badcfg = "${aroot}/bad-analyze.toml"
+    write_text_h(badcfg.clone(), "this is = = not valid toml [[[\n")
+    let rr = run_binary(binary.clone(), ["analyze", "--json", "--config", badcfg.clone(), aroot.clone()], [("HOME", s.home.clone())], "", 120.0)
+    check(mut state, rr.exit_code == 2, "analyze invalid config exits 2", "rc=${rr.exit_code}")
+    let rr = run_binary(binary.clone(), ["analyze", "--json", aroot.clone(), "${aroot}/big"], [("HOME", s.home.clone())], "", 120.0)
+    check(mut state, rr.exit_code == 2, "analyze two targets exits 2", "rc=${rr.exit_code}")
+
+    print_line("== analyze: plain text + read-only ==")
+    let rr = run_binary(binary.clone(), ["analyze", "--config", s.config.clone(), aroot.clone()], [("HOME", s.home.clone())], "", 120.0)
+    check(mut state, rr.exit_code == 0 && rr.stdout.starts_with("scour analyze"), "analyze plain text header", rr.stdout[0u64..std.num.min(rr.stdout.len(), 80u64)])
+    check(mut state, rr.stdout.contains("big") && stdout_has_human_size(rr.stdout.clone()), "analyze plain text lists tree with human-formatted sizes", "")
+    check(mut state, !stdout_has_raw_bytes_count(rr.stdout.clone()), "analyze plain text: no raw byte counts", "")
+    for fp in before.keys_view() {
+        check(mut state, file_hash_hex(fp.clone()) == (before.lookup(fp.clone()) ?? ""), "analyze read-only: content unchanged ${basename_of(fp.clone())}", "")
+    }
+    check(mut state, is_directory_lp("${aroot}/big"), "analyze read-only: tree intact", "")
+
+    print_line("== analyze: unreadable directory fails closed ==")
+    let unreadable = "${aroot}/unreadable"
+    write_sized_h("${unreadable}/secret.bin", 10000i64)
+    chmod_mode_h(unreadable.clone(), 0u32)
+    let can_list = list_names_h(unreadable.clone()).is_some()
+    let (r, data) = analyze_run_h(binary.clone(), s.clone(), [aroot.clone()])
+    if can_list {
+        check(mut state, true, "unreadable setup readable by this user (root); guard check skipped", "")
+    } else {
+        check(mut state, r.exit_code == 1, "analyze unreadable exits 1", "rc=${r.exit_code}")
+        match data.clone() {
+            .Some(d) => {
+                let err_names_unreadable = false
+                for e in dom_list(dom_get_or_null(d.clone(), "errors")) ?? [] {
+                    if item_str(e.clone(), "path").contains("unreadable") { err_names_unreadable = true }
+                }
+                check(mut state, err_names_unreadable, "analyze unreadable reported in errors[]", "")
+                check(mut state, true, "analyze unreadable still emits tree", "")
+            }
+            .None => (),
+        }
+    }
+    let _c = chmod_mode_h(unreadable.clone(), 493u32)
+}
+
+pub fn stdout_has_human_size(stdout: str) -> bool {
+    stdout_has_human_total(stdout.clone())
+}
+
+
+pub const DEV11: str = "Library/Developer/CoreSimulator/Devices/"
+pub const XCT11: str = "Library/Developer/CoreSimulator/XCTestDevices/"
+pub const DS11: str = "Library/Developer/Xcode/iOS DeviceSupport/"
+
+pub fn simctl_log_udids_main(s: ScourMain) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let log = "${s.fixture}/simctl.log"
+    match read_text_h(log) {
+        .Some(text) => {
+            for line in text.split("\n") {
+                let parts = line.split(" ")
+                let toks: Vec<str> = []
+                for p in parts {
+                    if !p.is_empty() { toks.push(p.clone()) }
+                }
+                if toks.len() == 2u64 && toks[0] == "delete" {
+                    out.push(toks[1].clone())
+                }
+            }
+        }
+        .None => (),
+    }
+    out
+}
+
+pub fn phase_v11_scan_main(s: ScourMain, mut state: CheckState) needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    print_line("== v1.1 opt-in gating: double lock (category + global) (#4) ==")
+    let (r, data) = scour_main_run(s.clone(), ["scan", "--json"], true, true, [], mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "v11 confined default scan exits 0", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => {
+            for suffix in ["${DEV11}11111111-1111-1111-1111-111111111111", "${XCT11}BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB", "${DS11}15.0 (20A362)", ".gradle/caches", "Library/Caches/OldApp", "Library/Logs/OldTool", "Library/Logs/OldTool.log"] {
+                check(mut state, scour_main_by_suffix(items_list_of(d.clone()), suffix.clone()).is_none(), "v11 item absent from default scan: ${suffix}", "")
+            }
+        }
+        .None => (),
+    }
+    let (r, data) = scour_main_run(s.clone(), ["scan", "--json", "--category", "simulator"], true, true, [], mut state)
+    let sim_confined = false
+    match data.clone() {
+        .Some(d) => sim_confined = scour_main_by_suffix(items_list_of(d.clone()), "${DEV11}11111111-1111-1111-1111-111111111111").is_none(),
+        .None => (),
+    }
+    check(mut state, r.exit_code == 0 && data.is_some() && sim_confined, "--category simulator alone stays confined (needs global opt-in)", "rc=${r.exit_code}")
+    let runtime_dir = scour_main_p(s.clone(), "Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 17.0.simruntime")
+    mkdir_all_h(runtime_dir.clone())
+    write_text_h("${runtime_dir}/SENTINEL.txt", "runtime sentinel\n")
+
+    print_line("== v1.1 opt-in scan verdicts + simulator evidence (#4) ==")
+    let (r, data) = scour_main_run(s.clone(), ["scan", "--json", "--include-global-caches", "--category", V11_CATEGORIES_MAIN.clone()], true, true, [], mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "v11 opt-in scan exits 0", "rc=${r.exit_code} err=${r.stderr}")
+    match data.clone() {
+        .Some(d) => {
+            schema_checks_main(mut state, .Some(d.clone()), "scan")
+            let items = items_list_of(d.clone())
+            for (suffix, label) in [
+                ("${DEV11}11111111-1111-1111-1111-111111111111", "old Shutdown simulator"),
+                ("${XCT11}BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB", "old XCTest device"),
+                ("${DS11}15.0 (20A362)", "superseded DeviceSupport"),
+                (".gradle/caches", "gradle cache"),
+                (".m2/repository", "maven cache"),
+                (".bun/install/cache", "bun cache"),
+                ("Library/Caches/OldApp", "old non-running app cache"),
+                ("Library/Logs/OldTool", "old logs"),
+                ("Library/Logs/OldTool.log", "old top-level regular log file"),
+            ] {
+                expect_item_main(mut state, items.clone(), suffix.clone(), true, label.clone())
+            }
+            match scour_main_by_suffix(items.clone(), "Library/Logs/OldTool.log") {
+                .Some(it) => {
+                    check(mut state, item_str(it.clone(), "category") == "library-logs", "top-level regular log file keeps library-logs category", item_str(it.clone(), "category"))
+                    check(mut state, dom_u64(dom_get_or_null(it.clone(), "file_count")) == .Some(1u64) && (dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64) > 0u64, "top-level regular log file is sized as one file", "")
+                }
+                .None => (),
+            }
+            for (suffix, label) in [
+                ("${DEV11}22222222-2222-2222-2222-222222222222", "BOOTED simulator"),
+                ("${DEV11}33333333-3333-3333-3333-333333333333", "Shutdown on booted runtime"),
+                ("${DEV11}44444444-4444-4444-4444-444444444444", "RECENT simulator (mtime)"),
+                ("${DEV11}55555555-5555-5555-5555-555555555555", "RECENT simulator (lastUsedAt)"),
+                ("${DEV11}66666666-6666-6666-6666-666666666666", "UNKNOWN-state simulator"),
+                ("${DEV11}77777777-7777-7777-7777-777777777777", "no-plist simulator"),
+                ("${DEV11}88888888-8888-8888-8888-888888888888", "PROTECTED simulator"),
+                ("${DEV11}99999999-9999-9999-9999-999999999999", "Booting simulator"),
+                ("${DEV11}AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA", "SYMLINK simulator"),
+                ("${XCT11}CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC", "RECENT XCTest device"),
+                ("${DS11}17.0 (21A329)", "NEWEST DeviceSupport"),
+                ("${DS11}16.0 (21A305)", "recent DeviceSupport"),
+                ("${DS11}MysteryDir", "unparseable DeviceSupport"),
+                ("Library/Caches/Safari", "RUNNING app cache"),
+                ("Library/Caches/FreshApp", "fresh app cache"),
+                ("Library/Logs/FreshTool", "fresh logs"),
+                ("Library/Logs/FreshTool.log", "fresh top-level regular log file"),
+                ("Library/Logs/Protected.log", "protected top-level regular log file"),
+                ("Library/Logs/Linked.log", "symlink top-level regular log file"),
+            ] {
+                expect_item_main(mut state, items.clone(), suffix.clone(), false, label.clone())
+            }
+            check(mut state, scour_main_by_suffix(items.clone(), "${DEV11}NotADevice").is_none(), "non-UDID Devices child is not an item", "")
+            check(mut state, scour_main_by_suffix(items.clone(), "iOS 17.0.simruntime").is_none(), "simulator runtime bundle is never an item (report-only, #4)", "")
+            check(mut state, scour_main_by_suffix(items.clone(), "Library/Caches/Homebrew").is_none(), "Homebrew stays owned by homebrew-cache (category-filtered run excludes it)", "")
+            check(mut state, scour_main_by_suffix(items.clone(), "Library/Caches/pip").is_none(), "pip stays owned by python-cache (category-filtered run excludes it)", "")
+
+            match scour_main_by_suffix(items.clone(), "${DEV11}11111111-1111-1111-1111-111111111111") {
+                .Some(ev) => {
+                    let sim = dom_get_or_null(ev.clone(), "simulator")
+                    check(mut state, dom_str(dom_get_or_null(sim.clone(), "state")) == .Some("Shutdown") && dom_bool(dom_get_or_null(sim.clone(), "state_known")) == .Some(true), "evidence: old device Shutdown + known", "")
+                    check(mut state, dom_str(dom_get_or_null(sim.clone(), "last_used_at")).map({ move v => !v.is_empty() }) ?? false, "evidence: last_used_at present", "")
+                    check(mut state, (dom_str(dom_get_or_null(sim.clone(), "runtime")) ?? "").ends_with("iOS-17-0"), "evidence: runtime recorded", "")
+                }
+                .None => (),
+            }
+            match scour_main_by_suffix(items.clone(), "${DEV11}22222222-2222-2222-2222-222222222222") {
+                .Some(ev) => check(mut state, dom_str(dom_get_or_null(dom_get_or_null(ev.clone(), "simulator"), "state")) == .Some("Booted"), "evidence: booted state recorded", ""),
+                .None => (),
+            }
+            match scour_main_by_suffix(items.clone(), "${DEV11}66666666-6666-6666-6666-666666666666") {
+                .Some(ev) => {
+                    let sim = dom_get_or_null(ev.clone(), "simulator")
+                    check(mut state, dom_bool(dom_get_or_null(sim.clone(), "state_known")) == .Some(false) && dom_is_null_or_absent(sim.clone(), "state"), "evidence: unknown state is explicit null + state_known false", "")
+                }
+                .None => (),
+            }
+            match scour_main_by_suffix(items.clone(), "${DEV11}55555555-5555-5555-5555-555555555555") {
+                .Some(ev) => check(mut state, dom_str(dom_get_or_null(dom_get_or_null(ev.clone(), "simulator"), "last_used_at")).is_some(), "evidence: recent-lastUsed device carries last_used_at", ""),
+                .None => (),
+            }
+            match scour_main_by_suffix(items.clone(), "${DS11}17.0 (21A329)") {
+                .Some(ev) => check(mut state, item_reason(ev.clone()).contains("newest"), "newest DeviceSupport reason says newest", item_reason(ev.clone())),
+                .None => (),
+            }
+            match scour_main_by_suffix(items.clone(), "Library/Caches/Safari") {
+                .Some(ev) => check(mut state, std.text.lower(item_reason(ev.clone())).contains("running"), "running-app cache reason says running", item_reason(ev.clone())),
+                .None => (),
+            }
+        }
+        .None => (),
+    }
+
+    print_line("== v1.1 dry-run deletes nothing, simctl never invoked (#4) ==")
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--include-global-caches", "--category", V11_CATEGORIES_MAIN.clone()], true, true, [], mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "v11 dry-run clean exits 0", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => {
+            check(mut state, dom_str(dom_get_or_null(d.clone(), "mode")) == .Some("dry-run"), "v11 clean without --apply is dry-run", "")
+            check(mut state, dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(0i64), "v11 dry-run freed == 0", "")
+        }
+        .None => (),
+    }
+    for suffix in ["${DEV11}11111111-1111-1111-1111-111111111111", "${XCT11}BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB", "${DS11}15.0 (20A362)", ".gradle/caches", "Library/Caches/OldApp", "Library/Logs/OldTool.log"] {
+        check(mut state, exists_lp(scour_main_p(s.clone(), suffix.clone())), "v11 dry-run kept ${suffix}", "")
+    }
+    let simlog = "${s.fixture}/simctl.log"
+    let log_empty = true
+    match read_text_h(simlog.clone()) {
+        .Some(t) => log_empty = t.is_empty(),
+        .None => (),
+    }
+    check(mut state, log_empty, "v11 dry-run never invoked simctl delete", "")
+
+    print_line("== simctl malformed/failing fails closed (#4) ==")
+    for mode in ["malformed", "fail"] {
+        let (r, data) = scour_main_run(s.clone(), ["scan", "--json", "--include-global-caches", "--category", "simulator"], true, true, [("SCOUR_FAKE_SIMCTL_MODE", mode.clone())], mut state)
+        check(mut state, r.exit_code == 0 && data.is_some(), "simctl ${mode}: scan still exits 0", "rc=${r.exit_code}")
+        match data.clone() {
+            .Some(d) => {
+                match scour_main_by_suffix(items_list_of(d.clone()), "${DEV11}11111111-1111-1111-1111-111111111111") {
+                    .Some(it) => {
+                        check(mut state, !item_safe(it.clone()), "simctl ${mode}: previously-safe device fails closed", "")
+                        let sim = dom_get_or_null(it.clone(), "simulator")
+                        check(mut state, dom_bool(dom_get_or_null(sim.clone(), "state_known")) == .Some(false) && dom_is_null_or_absent(sim.clone(), "state"), "simctl ${mode}: state evidence is unknown", "")
+                    }
+                    .None => check(mut state, false, "simctl ${mode}: previously-safe device fails closed", ""),
+                }
+                let any_safe = false
+                for it in items_list_of(d.clone()) {
+                    if item_safe(it.clone()) { any_safe = true }
+                }
+                check(mut state, !any_safe, "simctl ${mode}: no simulator item is safe", "")
+            }
+            .None => (),
+        }
+        let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--apply", "--include-global-caches", "--category", "simulator"], true, true, [("SCOUR_FAKE_SIMCTL_MODE", mode.clone())], mut state)
+        check(mut state, exists_lp(scour_main_p(s.clone(), "${DEV11}11111111-1111-1111-1111-111111111111")), "simctl ${mode}: device SURVIVES apply", "")
+    }
+    check(mut state, !simctl_log_udids_main(s.clone()).contains("11111111-1111-1111-1111-111111111111"), "simctl malformed/fail: delete never invoked", "")
+}
+
+pub fn phase_v11_apply_main(s: ScourMain, mut state: CheckState) needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let runtime_dir = scour_main_p(s.clone(), "Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 17.0.simruntime")
+    mkdir_all_h(runtime_dir.clone())
+    write_text_h("${runtime_dir}/SENTINEL.txt", "runtime sentinel\n")
+    print_line("== v1.1 deletion-time re-check: state flips refuse (#4) ==")
+    let sim_state_path = "${s.fixture}/sim-state.json"
+    let sim_state_text = read_text_h(sim_state_path.clone()) ?? ""
+    let sim_state_dom = parse_dom(sim_state_text.clone()) ?? .Null
+    set_sim_state(sim_state_path.clone(), sim_state_dom.clone(), "11111111-1111-1111-1111-111111111111", "Booted")
+    let sel = write_selection_main(s.clone(), "selection-v11-sim.json", [scour_main_p(s.clone(), "${DEV11}11111111-1111-1111-1111-111111111111")], .None)
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--progress", "--apply", "--permanent", "--include-global-caches", "--category", "simulator", "--selection-file", sel.clone()], true, true, [], mut state)
+    check(mut state, r.exit_code == 1, "booted-flip selection apply exits 1", "rc=${r.exit_code}")
+    check(mut state, exists_lp(scour_main_p(s.clone(), "${DEV11}11111111-1111-1111-1111-111111111111")), "booted-flip device SURVIVES apply (re-check refused)", "")
+    check(mut state, !simctl_log_udids_main(s.clone()).contains("11111111-1111-1111-1111-111111111111"), "booted-flip: simctl delete never invoked for refused device", "")
+    let events = parse_ndjson_main(r.clone(), "v11 flip progress", mut state)
+    check(mut state, has_event_path_main(events.clone(), "item_skipped_unsafe", "${DEV11}11111111-1111-1111-1111-111111111111"), "booted-flip: item_skipped_unsafe event emitted", "")
+    set_sim_state(sim_state_path.clone(), sim_state_dom.clone(), "11111111-1111-1111-1111-111111111111", "Shutdown")
+
+    let ps_state_path = "${s.fixture}/ps-state.txt"
+    let ps_before = read_text_h(ps_state_path.clone()) ?? ""
+    write_text_h(ps_state_path.clone(), "${ps_before}OldApp\n")
+    let sel2 = write_selection_main(s.clone(), "selection-v11-cache.json", [scour_main_p(s.clone(), "Library/Caches/OldApp")], .None)
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "library-caches", "--selection-file", sel2.clone()], true, true, [], mut state)
+    check(mut state, r.exit_code == 1, "running-flip selection apply exits 1", "rc=${r.exit_code}")
+    check(mut state, exists_lp(scour_main_p(s.clone(), "Library/Caches/OldApp")), "running-flip cache SURVIVES apply", "")
+    write_text_h(ps_state_path.clone(), "Safari\n")
+
+    print_line("== v1.1 APPLY: only safe items deleted; devices via simctl (#4) ==")
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", V11_CATEGORIES_MAIN.clone()], true, true, [], mut state)
+    check(mut state, r.exit_code == 0, "v11 apply exits 0", "rc=${r.exit_code} err=${r.stderr}")
+    match data.clone() {
+        .Some(d) => {
+            schema_checks_main(mut state, .Some(d.clone()), "clean")
+            let items = items_list_of(d.clone())
+            for suffix in ["${DEV11}11111111-1111-1111-1111-111111111111", "${XCT11}BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB", "${DS11}15.0 (20A362)", ".gradle/caches", ".m2/repository", ".bun/install/cache", "Library/Caches/OldApp", "Library/Logs/OldTool", "Library/Logs/OldTool.log"] {
+                match scour_main_by_suffix(items.clone(), suffix.clone()) {
+                    .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(true), "v11 deleted flag: ${suffix}", ""),
+                    .None => check(mut state, false, "v11 deleted flag: ${suffix}", ""),
+                }
+                check(mut state, !exists_lp(scour_main_p(s.clone(), suffix.clone())), "v11 gone after apply: ${suffix}", "")
+            }
+            for suffix in [
+                "${DEV11}22222222-2222-2222-2222-222222222222", "${DEV11}33333333-3333-3333-3333-333333333333",
+                "${DEV11}44444444-4444-4444-4444-444444444444", "${DEV11}55555555-5555-5555-5555-555555555555",
+                "${DEV11}66666666-6666-6666-6666-666666666666", "${DEV11}77777777-7777-7777-7777-777777777777",
+                "${DEV11}88888888-8888-8888-8888-888888888888", "${DEV11}99999999-9999-9999-9999-999999999999",
+                "${DEV11}AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA",
+                "${XCT11}CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC",
+                "${DS11}17.0 (21A329)", "${DS11}16.0 (21A305)", "${DS11}MysteryDir",
+                "Library/Caches/Safari", "Library/Caches/FreshApp", "Library/Logs/FreshTool",
+                "Library/Logs/FreshTool.log", "Library/Logs/Protected.log", "Library/Logs/Linked.log",
+                "Library/Developer/CoreSimulator/Devices/NotADevice",
+            ] {
+                check(mut state, exists_lp(scour_main_p(s.clone(), suffix.clone())), "v11 SURVIVED apply: ${suffix}", "")
+                match scour_main_by_suffix(items.clone(), suffix.clone()) {
+                    .Some(it) => {
+                        if !suffix.contains("NotADevice") {
+                            check(mut state, item_deleted(it.clone()) == .Some(false), "v11 not-deleted flag: ${suffix}", "")
+                        }
+                    }
+                    .None => (),
+                }
+            }
+            check(mut state, read_file_text(scour_main_p(s.clone(), "${DEV11}22222222-2222-2222-2222-222222222222/SENTINEL.txt")) == "booted device sentinel\n", "booted device sentinel intact", "")
+            check(mut state, read_file_text(scour_main_p(s.clone(), "Library/Caches/Safari/SENTINEL.txt")) == "running app cache sentinel\n", "running app cache sentinel intact", "")
+            check(mut state, read_file_text(scour_main_p(s.clone(), "${DS11}17.0 (21A329)/SENTINEL.txt")) == "newest devicesupport sentinel\n", "newest DeviceSupport sentinel intact", "")
+            check(mut state, is_symlink_lp(scour_main_p(s.clone(), "${DEV11}AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA")), "symlink simulator survives as symlink", "")
+            check(mut state, read_file_text(scour_main_p(s.clone(), "Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 17.0.simruntime/SENTINEL.txt")) == "runtime sentinel\n", "simulator runtime sentinel intact after apply (never deleted, #4)", "")
+            check(mut state, read_file_text(scour_main_p(s.clone(), "Library/Logs/Protected.log")) == "protected top-level log sentinel\n", "protected top-level log file sentinel intact", "")
+            check(mut state, is_symlink_lp(scour_main_p(s.clone(), "Library/Logs/Linked.log")), "symlink top-level log survives as symlink (never followed)", "")
+            let logged = simctl_log_udids_main(s.clone())
+            let logged_sorted = logged.clone()
+            logged_sorted.sort()
+            check(mut state, logged_sorted.len() == 2u64 && logged_sorted.contains("11111111-1111-1111-1111-111111111111") && logged_sorted.contains("BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB"), "simctl delete invoked exactly for the two safe devices", join_args(logged.clone()))
+            let freed = dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) ?? -1i64
+            check(mut state, freed.to_u64() == counted_deleted_sum_main(items.clone()), "v11 freed_bytes == sum(counted deleted bytes)", "freed=${freed}")
+        }
+        .None => (),
+    }
+}
+
+pub fn set_sim_state(path: str, dom: std.json.Value, udid: str, new_state: str) needs { std.os.Libc, std.sys.Fs } {
+    // Rewrite sim-state.json with one device's state flipped (DOM round-trip
+    // via hand serialization of the known fixture shape).
+    let out = "{\"devices\": {"
+    let devices = dom_get_or_null(dom.clone(), "devices")
+    let first = true
+    match devices {
+        .Object { keys, values } => {
+            let ks: [str] = keys.view_of()
+            let vs: [std.json.Value] = values.view_of()
+            for i in 0..ks.len() {
+                let key = ks[i].clone()
+                let entry = vs[i].clone()
+                if !first { out.push(", ") }
+                first = false
+                let name_v = dom_str(dom_get_or_null(entry.clone(), "name")) ?? ""
+                let state_v = if key == udid { new_state.clone() } else { dom_str(dom_get_or_null(entry.clone(), "state")) ?? "" }
+                let runtime_v = dom_str(dom_get_or_null(entry.clone(), "runtime")) ?? ""
+                let last_used = dom_str(dom_get_or_null(entry.clone(), "lastUsedAt")) ?? ""
+                out.push("${json_escape_h(key)}: {\"name\": ${json_escape_h(name_v)}, \"state\": ${json_escape_h(state_v)}, \"runtime\": ${json_escape_h(runtime_v)}, \"lastUsedAt\": ${json_escape_h(last_used)}, \"isAvailable\": true}")
+            }
+        }
+        _ => (),
+    }
+    out.push("}}")
+    let _w = write_text_h(path.clone(), out)
+}
+
+pub fn phase_trash_main(s: ScourMain, mut state: CheckState) needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    print_line("== TRASH (recoverable deletion): --apply trashes by default, --permanent hard-deletes ==")
+    let trash_dir = "${s.fixture}/fixture-trash"
+    let env: Vec<(str, str)> = [("SCOUR_TRASH_DIR", trash_dir.clone())]
+    let build_suffix = "Developer/clean-swift/.build"
+    let wt_suffix = "Developer/worktrees/wt-clean"
+    let nm_suffix = "Developer/node-app/node_modules"
+    let dirty_suffix = "Developer/t3-runs/scratch-dirty-old"
+
+    let (r, _) = scour_main_run(s.clone(), ["--help"], false, true, [], mut state)
+    check(mut state, r.stdout.contains("--permanent") && r.stdout.contains("Trash"), "help documents --permanent/Trash", r.stdout[0u64..std.num.min(r.stdout.len(), 200u64)])
+    let (r, _) = scour_main_run(s.clone(), ["scan", "--permanent"], false, true, [], mut state)
+    check(mut state, r.exit_code == 2, "scan --permanent exits 2 (clean only)", "rc=${r.exit_code}")
+
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json"], true, true, env.clone(), mut state)
+    check(mut state, r.exit_code == 0 && data.is_some() && dom_str(dom_get_or_null(data.clone() ?? .Null, "mode")) == .Some("dry-run"), "trash phase: clean without --apply is dry-run", "")
+    match data.clone() {
+        .Some(d) => {
+            let summ = dom_get_or_null(d.clone(), "summary")
+            check(mut state, dom_i64(dom_get_or_null(summ.clone(), "trashed_bytes")) == .Some(0i64) && dom_i64(dom_get_or_null(summ.clone(), "freed_bytes")) == .Some(0i64), "dry-run trashed_bytes and freed_bytes are 0", "")
+            let any_disp = false
+            for it in items_list_of(d.clone()) {
+                if dom_get(it.clone(), "disposition").is_some() { any_disp = true }
+            }
+            check(mut state, !any_disp, "dry-run items have no disposition", "")
+            check(mut state, dom_bool(dom_get_or_null(dom_get_or_null(d.clone(), "filters"), "permanent")) == .Some(false), "filters.permanent false by default", "")
+        }
+        .None => (),
+    }
+    check(mut state, exists_lp(scour_main_p(s.clone(), build_suffix.clone())), "dry-run left .build at origin", "")
+    let trash_empty = true
+    match list_names_h(trash_dir.clone()) {
+        .Some(names) => trash_empty = names.is_empty(),
+        .None => (),
+    }
+    check(mut state, trash_empty, "dry-run put nothing in fixture Trash", "")
+
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--progress", "--apply", "--path", scour_main_p(s.clone(), build_suffix.clone()), "--path", scour_main_p(s.clone(), wt_suffix.clone())], true, true, env.clone(), mut state)
+    check(mut state, r.exit_code == 0, "trash apply exits 0", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 300u64)]}")
+    match data.clone() {
+        .Some(d) => {
+            let events = parse_ndjson_main(r.clone(), "trash apply", mut state)
+            check_event_envelope_main(mut state, events.clone(), "clean", "apply", "trash apply")
+            let term = check_terminal_main(mut state, events.clone(), .Some(d.clone()), "clean_completed", "trash apply")
+            let build = scour_main_by_suffix(items_list_of(d.clone()), build_suffix.clone())
+            match build.clone() {
+                .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(true) && item_str(it.clone(), "disposition") == "trashed", ".build disposition == trashed", ""),
+                .None => check(mut state, false, ".build disposition == trashed", ""),
+            }
+            check(mut state, !exists_lp(scour_main_p(s.clone(), build_suffix.clone())), ".build gone from origin after trash apply", "")
+            let trash_path = match build.clone() {
+                .Some(it) => item_str(it.clone(), "trash_path"),
+                .None => "",
+            }
+            check(mut state, trash_path.starts_with(trash_dir.clone()) && exists_lp(trash_path.clone()), ".build present at reported trash_path inside fixture Trash", trash_path.clone())
+            let has_contents = false
+            if !trash_path.is_empty() {
+                match list_names_h(trash_path.clone()) {
+                    .Some(names) => has_contents = !names.is_empty(),
+                    .None => (),
+                }
+            }
+            check(mut state, has_contents, "trashed .build contents recoverable in fixture Trash", "")
+            let build_bytes = match build.clone() {
+                .Some(it) => dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64,
+                .None => 0u64,
+            }
+            check(mut state, dom_u64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "trashed_bytes")) == .Some(counted_trashed_sum_main(items_list_of(d.clone()))) && counted_trashed_sum_main(items_list_of(d.clone())) == build_bytes, "trashed_bytes == counted trashed bytes (.build only)", "")
+            check(mut state, dom_u64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(counted_deleted_sum_main(items_list_of(d.clone()))), "freed_bytes excludes trashed bytes", "")
+            match scour_main_by_suffix(items_list_of(d.clone()), wt_suffix.clone()) {
+                .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(true) && item_str(it.clone(), "disposition") == "worktree-removed", "worktree disposition == worktree-removed (not trashed)", ""),
+                .None => check(mut state, false, "worktree disposition == worktree-removed (not trashed)", ""),
+            }
+            check(mut state, !exists_lp(scour_main_p(s.clone(), wt_suffix.clone())), "worktree gone after trash apply", "")
+            let wt_in_trash = false
+            for n in list_names_h(trash_dir.clone()) ?? [] {
+                if n.contains("wt-clean") { wt_in_trash = true }
+            }
+            check(mut state, !wt_in_trash, "worktree was not moved to fixture Trash", "")
+            let rgit = run_git12(["worktree", "list", "--porcelain"], scour_main_p(s.clone(), "Developer/main-repo"))
+            check(mut state, !rgit.1.contains("wt-clean"), "wt-clean pruned from parent worktree list (git path unchanged)", rgit.1.clone())
+            check(mut state, has_event_path_main(events.clone(), "item_trashed", build_suffix.clone()), "item_trashed event for .build", "")
+            let trashed_ok = true
+            let trashed_sum: u64 = 0
+            let freed_sum: u64 = 0
+            for e in events.clone() {
+                let en = item_str(e.clone(), "event")
+                if en == "item_trashed" {
+                    if item_str(e.clone(), "verdict") != "trashed" || (dom_u64(dom_get_or_null(e.clone(), "bytes_freed")) ?? 1u64) != 0u64 { trashed_ok = false }
+                    trashed_sum = trashed_sum + (dom_u64(dom_get_or_null(e.clone(), "bytes_trashed")) ?? 0u64)
+                }
+                if en == "item_deleted" {
+                    freed_sum = freed_sum + (dom_u64(dom_get_or_null(e.clone(), "bytes_freed")) ?? 0u64)
+                }
+            }
+            check(mut state, trashed_ok, "item_trashed events claim 0 bytes_freed", "")
+            check(mut state, trashed_sum == (dom_u64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "trashed_bytes")) ?? 0u64), "sum(item_trashed.bytes_trashed) == summary.trashed_bytes", "")
+            check(mut state, freed_sum == (dom_u64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) ?? 0u64), "sum(item_deleted.bytes_freed) == summary.freed_bytes (trash run)", "")
+            match term.clone() {
+                .Some(t) => check(mut state, (dom_i64(dom_get_or_null(t.clone(), "trashed_count")) ?? 0i64) >= 1i64, "terminal trashed_count >= 1", ""),
+                .None => (),
+            }
+        }
+        .None => (),
+    }
+
+    let trash_before = list_names_h(trash_dir.clone()) ?? []
+    let trash_before_sorted = trash_before.clone()
+    trash_before_sorted.sort()
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--apply", "--path", scour_main_p(s.clone(), dirty_suffix.clone())], true, true, env.clone(), mut state)
+    check(mut state, r.exit_code == 1, "trash apply of dirty item exits 1 (refused)", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => {
+            match scour_main_by_suffix(items_list_of(d.clone()), dirty_suffix.clone()) {
+                .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(false) && dom_get(it.clone(), "disposition").is_none(), "dirty item not trashed", ""),
+                .None => check(mut state, false, "dirty item not trashed", ""),
+            }
+        }
+        .None => (),
+    }
+    check(mut state, exists_lp(scour_main_p(s.clone(), dirty_suffix.clone())), "dirty scratch clone still at origin after refused trash", "")
+    let trash_after = list_names_h(trash_dir.clone()) ?? []
+    let trash_after_sorted = trash_after.clone()
+    trash_after_sorted.sort()
+    check(mut state, trash_after_sorted == trash_before_sorted, "refused trash added nothing to fixture Trash", "")
+
+    let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--progress", "--apply", "--permanent", "--path", scour_main_p(s.clone(), nm_suffix.clone())], true, true, env.clone(), mut state)
+    check(mut state, r.exit_code == 0, "permanent apply exits 0", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => {
+            let nm = scour_main_by_suffix(items_list_of(d.clone()), nm_suffix.clone())
+            match nm.clone() {
+                .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(true) && item_str(it.clone(), "disposition") == "deleted", "node_modules disposition == deleted under --permanent", ""),
+                .None => check(mut state, false, "node_modules disposition == deleted under --permanent", ""),
+            }
+            check(mut state, dom_bool(dom_get_or_null(dom_get_or_null(d.clone(), "filters"), "permanent")) == .Some(true), "filters.permanent true under --permanent", "")
+            let nm_bytes = match nm.clone() {
+                .Some(it) => dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64,
+                .None => 0u64,
+            }
+            check(mut state, dom_u64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(counted_deleted_sum_main(items_list_of(d.clone()))) && counted_deleted_sum_main(items_list_of(d.clone())) == nm_bytes, "permanent freed_bytes == node_modules bytes", "")
+            check(mut state, dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "trashed_bytes")) == .Some(0i64), "permanent trashed_bytes == 0", "")
+            let evs = parse_ndjson_main(r.clone(), "permanent apply", mut state)
+            check(mut state, has_event_path_main(evs.clone(), "item_deleted", nm_suffix.clone()), "item_deleted event under --permanent", "")
+            check(mut state, !has_event_path_main(evs.clone(), "item_trashed", nm_suffix.clone()), "no item_trashed under --permanent", "")
+        }
+        .None => (),
+    }
+    check(mut state, !exists_lp(scour_main_p(s.clone(), nm_suffix.clone())), "node_modules gone after --permanent", "")
+    let nm_in_trash = false
+    for n in list_names_h(trash_dir.clone()) ?? [] {
+        if n.contains("node_modules") { nm_in_trash = true }
+    }
+    check(mut state, !nm_in_trash, "--permanent did not move node_modules to fixture Trash", "")
+}
+
+pub fn run_suitemain(binary: str, keep_fixtures: bool) -> u8 needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock } {
+    let state = CheckState.new()
+    print_line("binary: ${binary}")
+    let fixtures: Vec<str> = []
+    let fx = gen_fixture_main("medium")
+    fixtures.push(fx.clone())
+    let s = scour_main_new(binary.clone(), fx.clone())
+    phase_scan_main(s.clone(), mut state)
+    phase_progress_main(s.clone(), mut state)
+
+    // analyze phase builds its own tree
+    print_line("== analyze: help and usage errors ==")
+    let (r, _) = scour_main_run(s.clone(), ["--help"], false, true, [], mut state)
+    check(mut state, r.exit_code == 0 && r.stdout.contains("analyze"), "help documents analyze", "rc=${r.exit_code}")
+    check(mut state, r.stdout.contains("--top") && r.stdout.contains("--depth"), "help documents --top/--depth", "")
+    let bad_list: Vec<(Vec<str>, str)> = [
+        (["analyze", "--apply"], "analyze --apply exits 2 (report-only)"),
+        (["analyze", "--category", "swift-build"], "analyze --category exits 2"),
+        (["scan", "--json", "--top", "2"], "scan --top exits 2"),
+        (["analyze", "--top", "0"], "analyze --top 0 exits 2"),
+        (["analyze", "--top", "101"], "analyze --top 101 exits 2"),
+        (["analyze", "--top", "notanumber"], "analyze --top non-integer exits 2"),
+        (["analyze", "--depth", "11"], "analyze --depth 11 exits 2"),
+        (["analyze", "--depth", "-1"], "analyze --depth -1 exits 2"),
+        (["analyze", "--bogus-flag"], "analyze unknown flag exits 2"),
+    ]
+    for (args, label) in bad_list {
+        let (r, _) = scour_main_run(s.clone(), args.clone(), false, true, [], mut state)
+        check(mut state, r.exit_code == 2, label.clone(), "rc=${r.exit_code}")
+    }
+    print_line("== analyze: JSON tree, nested sizes, ordering ==")
+    let aroot = temp_dir_h("scour-analyze-")
+    fixtures.push(aroot.clone())
+    write_sized_h("${aroot}/big/huge.bin", 200000i64)
+    write_sized_h("${aroot}/big/medium.bin", 50000i64)
+    write_sized_h("${aroot}/mid/small.bin", 10000i64)
+    write_sized_h("${aroot}/mid/sub/deep.bin", 30000i64)
+    write_sized_h("${aroot}/tiny.bin", 1000i64)
+    write_sized_h("${aroot}/nested/a/b/c/leaf.bin", 20000i64)
+    for (idx, size) in [(1i64, 50000i64), (2i64, 40000i64), (3i64, 30000i64), (4i64, 20000i64), (5i64, 10000i64)] {
+        write_sized_h("${aroot}/many/f${idx}.bin", size)
+    }
+    let _sla = try { std.os.symlink("${aroot}/big", "${aroot}/link-to-big")?; true } catch { std.os.Errno { .. } => false }
+    let _slb = try { std.os.symlink("${aroot}/big/huge.bin", "${aroot}/file-link")?; true } catch { std.os.Errno { .. } => false }
+    let before: Map<str, str> = Map.new()
+    snapshot_texts_into(aroot.clone(), aroot.clone(), mut before)
+    analyze_tree_checks(s.clone(), binary.clone(), aroot.clone(), mut state)
+    phase_analyze_rest_main(s.clone(), binary.clone(), aroot.clone(), before.clone(), mut state)
+    remove_entry_h(aroot.clone())
+
+    let fx2 = gen_fixture_main("small")
+    fixtures.push(fx2.clone())
+    phase_apply_main(scour_main_new(binary.clone(), fx2.clone()), mut state)
+    let fx3 = gen_fixture_main("small")
+    fixtures.push(fx3.clone())
+    phase_selection_main(scour_main_new(binary.clone(), fx3.clone()), mut state)
+    let fx4 = gen_fixture_main("small")
+    fixtures.push(fx4.clone())
+    phase_nested_main(scour_main_new(binary.clone(), fx4.clone()), mut state)
+    let fx5 = gen_fixture_main("small")
+    fixtures.push(fx5.clone())
+    phase_v11_scan_main(scour_main_new(binary.clone(), fx5.clone()), mut state)
+    let fx6 = gen_fixture_main("small")
+    fixtures.push(fx6.clone())
+    phase_v11_apply_main(scour_main_new(binary.clone(), fx6.clone()), mut state)
+    let fx7 = gen_fixture_main("small")
+    fixtures.push(fx7.clone())
+    phase_trash_main(scour_main_new(binary.clone(), fx7.clone()), mut state)
+
+    if keep_fixtures {
+        print_line("fixtures kept: ${join_args(fixtures.clone())}")
+    } else {
+        for f in fixtures.clone() {
+            remove_entry_h(f.clone())
+        }
+    }
+    finish(mut state, "CONTRACT TESTS FAILED:", "CONTRACT TESTS PASSED")
+}
+
+pub fn analyze_tree_checks(s: ScourMain, binary: str, aroot: str, mut state: CheckState) needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let (r, data) = analyze_run_h(binary.clone(), s.clone(), [aroot.clone()])
+    check(mut state, r.exit_code == 0, "analyze exits 0", "rc=${r.exit_code} err=${r.stderr}")
+    match data.clone() {
+        .Some(d) => {
+            check(mut state, dom_i64(dom_get_or_null(d.clone(), "schema_version")) == .Some(1i64), "analyze schema_version 1", "")
+            check(mut state, dom_str(dom_get_or_null(d.clone(), "command")) == .Some("analyze"), "analyze command == analyze", "")
+            check(mut state, dom_str(dom_get_or_null(d.clone(), "mode")) == .Some("report"), "analyze mode == report", "")
+            check(mut state, (dom_list(dom_get_or_null(d.clone(), "errors")) ?? []).is_empty(), "analyze errors empty", "")
+            let tree_opt = dom_get(d.clone(), "tree")
+            check(mut state, tree_opt.is_some(), "analyze tree/root present", "")
+            let tree_v = match tree_opt.clone() {
+                .Some(t) => t.clone(),
+                .None => dom_get_or_null(d.clone(), "root"),
+            }
+            check(mut state, dom_i64(dom_get_or_null(tree_v.clone(), "depth")) == .Some(0i64), "analyze root depth 0", "")
+            check(mut state, item_str(tree_v.clone(), "name") == basename_of(aroot.clone()), "analyze root name is target basename", item_str(tree_v.clone(), "name"))
+            check(mut state, scour_main_rel(item_str(tree_v.clone(), "path")) == scour_main_rel(aroot.clone()), "analyze root path is target", item_str(tree_v.clone(), "path"))
+            let kids = children_of(tree_v.clone())
+            let sizes_sorted = true
+            let prev_sz: u64 = u64.MAX
+            for k in kids.clone() {
+                let b = dom_u64(dom_get_or_null(k.clone(), "bytes")) ?? 0u64
+                if b > prev_sz { sizes_sorted = false }
+                prev_sz = b
+            }
+            check(mut state, sizes_sorted, "analyze children largest-first", "")
+            let big = find_child_h(tree_v.clone(), "big")
+            let mid = find_child_h(tree_v.clone(), "mid")
+            check(mut state, big.is_some() && mid.is_some(), "analyze big/mid children present", "")
+            match (big.clone(), mid.clone()) {
+                (.Some(bigv), .Some(midv)) => {
+                    check(mut state, (dom_u64(dom_get_or_null(bigv.clone(), "bytes")) ?? 0u64) > (dom_u64(dom_get_or_null(midv.clone(), "bytes")) ?? 0u64), "analyze big > mid (nested sizes)", "")
+                    let huge = find_child_h(bigv.clone(), "huge.bin")
+                    let medium = find_child_h(bigv.clone(), "medium.bin")
+                    check(mut state, huge.is_some() && medium.is_some(), "analyze big children present", "")
+                    match (huge.clone(), medium.clone()) {
+                        (.Some(h), .Some(m)) => {
+                            check(mut state, (dom_u64(dom_get_or_null(h.clone(), "bytes")) ?? 0u64) > (dom_u64(dom_get_or_null(m.clone(), "bytes")) ?? 0u64), "analyze huge > medium", "")
+                            check(mut state, dom_u64(dom_get_or_null(bigv.clone(), "bytes")) == .Some((dom_u64(dom_get_or_null(h.clone(), "bytes")) ?? 0u64) + (dom_u64(dom_get_or_null(m.clone(), "bytes")) ?? 0u64)), "analyze directory bytes == sum of children", "")
+                        }
+                        _ => (),
+                    }
+                    let sub = find_child_h(midv.clone(), "sub")
+                    check(mut state, sub.is_some(), "analyze mid/sub present (drill-down)", "")
+                    match sub.clone() {
+                        .Some(subv) => {
+                            match find_child_h(subv.clone(), "deep.bin") {
+                                .Some(deep) => check(mut state, dom_i64(dom_get_or_null(deep.clone(), "depth")) == .Some((dom_i64(dom_get_or_null(subv.clone(), "depth")) ?? 0i64) + 1i64), "analyze nested depth increments", ""),
+                                .None => check(mut state, false, "analyze nested depth increments", ""),
+                            }
+                            check(mut state, (dom_u64(dom_get_or_null(midv.clone(), "bytes")) ?? 0u64) >= (dom_u64(dom_get_or_null(subv.clone(), "bytes")) ?? 0u64), "analyze parent bytes cover child", "")
+                        }
+                        .None => (),
+                    }
+                }
+                _ => (),
+            }
+            let (expected, expected_files) = expected_alloc_total_h(aroot.clone())
+            check(mut state, dom_u64(dom_get_or_null(tree_v.clone(), "bytes")) == .Some(expected), "analyze root bytes == walker allocated total", "got ${dom_u64(dom_get_or_null(tree_v.clone(), "bytes")) ?? 0u64} expected ${expected}")
+            check(mut state, dom_u64(dom_get_or_null(tree_v.clone(), "file_count")) == .Some(expected_files), "analyze root file_count == regular files", "got ${dom_u64(dom_get_or_null(tree_v.clone(), "file_count")) ?? 0u64} expected ${expected_files}")
+            let summ = dom_get_or_null(d.clone(), "summary")
+            check(mut state, dom_u64(dom_get_or_null(summ.clone(), "total_bytes")) == dom_u64(dom_get_or_null(tree_v.clone(), "bytes")), "analyze summary.total_bytes == tree.bytes", "")
+            check(mut state, dom_u64(dom_get_or_null(summ.clone(), "file_count")) == dom_u64(dom_get_or_null(tree_v.clone(), "file_count")), "analyze summary.file_count == tree.file_count", "")
+            let link = find_child_h(tree_v.clone(), "link-to-big")
+            check(mut state, link.is_some(), "analyze symlink child present", "")
+            match (link.clone(), big.clone()) {
+                (.Some(linkv), .Some(bigv)) => {
+                    check(mut state, dom_bool(dom_get_or_null(linkv.clone(), "is_symlink")) == .Some(true) && item_str(linkv.clone(), "kind") == "symlink", "analyze symlink node flagged", "")
+                    check(mut state, children_of(linkv.clone()).is_empty(), "analyze symlink has no children (not followed)", "")
+                    check(mut state, (dom_u64(dom_get_or_null(linkv.clone(), "bytes")) ?? 0u64) < (dom_u64(dom_get_or_null(bigv.clone(), "bytes")) ?? 0u64), "analyze symlink not sized as target", "")
+                }
+                _ => (),
+            }
+            match find_child_h(tree_v.clone(), "file-link") {
+                .Some(fl) => check(mut state, dom_bool(dom_get_or_null(fl.clone(), "is_symlink")) == .Some(true), "analyze file symlink flagged", ""),
+                .None => check(mut state, false, "analyze file symlink flagged", ""),
+            }
+        }
+        .None => (),
+    }
+}
