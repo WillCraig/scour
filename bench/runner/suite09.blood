@@ -383,7 +383,7 @@ pub fn run_suite09(binary: str, keep_fixtures: bool) -> u8 needs { std.sys.Proce
         } else {
             remove_entry_h(dir.clone())
         }
-        finish(mut state, "CONTRACT TESTS PASSED (09 status)")
+        finish(mut state, "CONTRACT TESTS FAILED:", "CONTRACT TESTS PASSED (09 status)")
     }
 }
 

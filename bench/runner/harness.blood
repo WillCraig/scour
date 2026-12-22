@@ -33,18 +33,17 @@ pub fn print_err_line(text: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(text.clone())
 }
 
-pub fn finish(mut s: CheckState, passed_banner: str) -> u8 needs { std.sys.Stdio } {
+pub fn finish(mut s: CheckState, failed_header: str, passed_line: str) -> u8 needs { std.sys.Stdio } {
     print_line("")
     print_line("${s.passes} passed, ${s.failures.len()} failed")
     if !s.failures.is_empty() {
-        print_err_line("CONTRACT TESTS FAILED:")
+        print_err_line(failed_header)
         for f in s.failures.clone() {
             print_err_line("  - ${f}")
         }
         return 1u8
     }
-    print_line(passed_banner)
-    print_line("CONTRACT TESTS PASSED")
+    print_line(passed_line)
     0u8
 }
 
@@ -504,4 +503,52 @@ pub fn parse_dom(text: str) -> Option<std.json.Value> {
 
 pub fn dom_get_or_null(obj: std.json.Value, key: str) -> std.json.Value {
     dom_get(obj, key) ?? .Null
+}
+
+pub struct Holder {
+    pub child: std.sys.IoChild,
+}
+
+pub fn spawn_holder(path: str) -> Option<Holder> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "/usr/bin/python3",
+        args: ["-c", "import sys, time\nf = open(sys.argv[1], 'rb')\nsys.stdout.write('ready\\n'); sys.stdout.flush()\ntime.sleep(30)\n", path.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0u64,
+    }
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { std.sys.IoError { .. } => return .None }
+    .Some(Holder { child })
+}
+
+pub fn holder_read_line(mut h: Holder) -> str needs { std.sys.Process, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    let got: u64 = 0
+    loop (round: u64 = 0) {
+        if round >= 50u64 { break round }
+        let n = try { h.child.read_stdout_within(mut buf, 100000000u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        got = got + n
+        let text = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+        if text.contains("ready") { break round }
+        if n == 0u64 {
+            std.time.sleep(std.time.millis(20i64))
+        }
+        continue(round + 1)
+    }
+    try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn holder_kill(move h: Holder) needs { std.sys.Process } {
+    // abort() consumes the child (SIGKILL + reap).
+    std.sys.IoChild.abort(move h.child)
+}
+
+
+pub fn dom_is_null_or_absent(obj: std.json.Value, key: str) -> bool {
+    match dom_get(obj, key) {
+        .None => true,
+        .Some(.Null) => true,
+        .Some(_) => false,
+    }
 }
