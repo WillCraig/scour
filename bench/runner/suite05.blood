@@ -1,0 +1,641 @@
+namespace scourtest
+
+// Contract tests for issue #5 — browser caches, Trash rules, installer
+// leftovers (port of bench/contract-tests-05-browser-trash-installers).
+
+pub struct Fixture05 {
+    pub binary: str,
+    pub dir: str,
+    pub home: str,
+    pub dev: str,
+    pub config: str,
+    pub files: Map<str, str>,
+}
+
+pub fn fx05_path(fx: Fixture05, rel: str) -> str {
+    "${fx.home}/${rel}"
+}
+
+pub fn fx05_build(binary: str) -> Fixture05 needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let dir = temp_dir_h("scour-05-fixture-")
+    let home = "${dir}/home"
+    let dev = "${home}/Developer"
+    mkdir_all_h(dev.clone())
+    let config = "${dir}/config.toml"
+    write_text_h(config.clone(), "roots = [\"~/Developer\"]\nprotected = [\"~/Desktop/protected.iso\"]\ninclude_global_caches = false\n")
+    let now = std.time.wall_ns() / 1000000000i64
+    let day: i64 = 86400i64
+    let old = now - 40i64 * day
+    let very_old = now - 60i64 * day
+    let recent = now - 5i64 * day
+    let fx = Fixture05 { binary: binary.clone(), dir: dir.clone(), home: home.clone(), dev: dev.clone(), config: config.clone(), files: Map.new() }
+    fx.files.insert("safari_history", write_bytes_h("${home}/Library/Safari/History.db", "safari-history", .Some(very_old)))
+    fx.files.insert("chrome_history", write_bytes_h("${home}/Library/Application Support/Google/Chrome/Default/History", "chrome-history", .Some(very_old)))
+    fx.files.insert("firefox_cookies", write_bytes_h("${home}/Library/Application Support/Firefox/Profiles/x/cookies.sqlite", "ff-cookies", .Some(very_old)))
+    for (rel, content) in [
+        ("Library/Caches/com.apple.Safari", "safari-cache"),
+        ("Library/Caches/com.apple.Safari.SafeBrowsing", "safari-sb"),
+        ("Library/Caches/Google/Chrome", "chrome-cache"),
+        ("Library/Caches/Firefox", "firefox-cache"),
+        ("Library/Caches/Arc", "arc-cache"),
+        ("Library/Caches/company.thebrowser.Browser", "arc-cache-2"),
+    ] {
+        let p = write_bytes_h("${home}/${rel}/cache.dat", content.clone(), .Some(old))
+        fx.files.insert("browser:${rel}", parent_of(p.clone()))
+    }
+    fx.files.insert("victim", write_bytes_h("${dev}/victim.txt", "victim-sentinel", .Some(very_old)))
+    fx.files.insert("trash_old", write_bytes_h("${home}/.Trash/old.bin", repeat_str("old-trash", 100i64), .Some(very_old)))
+    fx.files.insert("trash_olddir", "${home}/.Trash/olddir")
+    write_bytes_h("${home}/.Trash/olddir/nested.bin", repeat_str("nested", 100i64), .Some(very_old))
+    touch_tree_h("${home}/.Trash/olddir", very_old)
+    fx.files.insert("trash_recent", write_bytes_h("${home}/.Trash/recent.bin", "recent", .Some(recent)))
+    fx.files.insert("trash_unknown", write_bytes_h("${home}/.Trash/unknown.dat", "unknown", .Some(0i64)))
+    fx.files.insert("trash_link", "${home}/.Trash/link-to-outside")
+    let _sl = try { std.os.symlink(fx.files.lookup("victim") ?? "", "${home}/.Trash/link-to-outside")?; true } catch { std.os.Errno { .. } => false }
+    fx.files.insert("inst_old_dmg", write_bytes_h("${home}/Downloads/old.dmg", repeat_str("dmg", 2000i64), .Some(very_old)))
+    fx.files.insert("inst_old_pkg", write_bytes_h("${home}/Downloads/old.pkg", repeat_str("pkg", 2000i64), .Some(old)))
+    fx.files.insert("inst_recent_dmg", write_bytes_h("${home}/Downloads/recent.dmg", "recent", .Some(recent)))
+    fx.files.insert("inst_notes", write_bytes_h("${home}/Downloads/notes.txt", "notes", .Some(very_old)))
+    fx.files.insert("inst_folder_dmg", "${home}/Downloads/folder.dmg")
+    mkdir_all_h("${home}/Downloads/folder.dmg")
+    write_bytes_h("${home}/Downloads/folder.dmg/inside.bin", "inside", .Some(very_old))
+    touch_tree_h("${home}/Downloads/folder.dmg", very_old)
+    fx.files.insert("inst_link_iso", "${home}/Downloads/link.iso")
+    let _sl2 = try { std.os.symlink(fx.files.lookup("victim") ?? "", "${home}/Downloads/link.iso")?; true } catch { std.os.Errno { .. } => false }
+    fx.files.insert("inst_desktop_iso", write_bytes_h("${home}/Desktop/old.iso", repeat_str("iso", 2000i64), .Some(very_old)))
+    fx.files.insert("inst_protected", write_bytes_h("${home}/Desktop/protected.iso", "protected", .Some(very_old)))
+    fx.files.insert("inst_desktop_txt", write_bytes_h("${home}/Desktop/readme.txt", "readme", .Some(very_old)))
+    fx
+}
+
+pub fn fx05_run(fx: Fixture05, binary: str, args: Vec<str>, running: str, env_extra: Vec<(str, str)>, mut state: CheckState) -> (RunResult, Option<std.json.Value>) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let env: Vec<(str, str)> = [
+        ("HOME", fx.home.clone()),
+        ("SCOUR_FAKE_RUNNING_BROWSERS", running.clone()),
+        ("SCOUR_FAKE_TMUTIL_OUTPUT", ""),
+        ("SCOUR_TMUTIL", "/usr/bin/true"),
+    ]
+    for (k, v) in env_extra { env.push((k.clone(), v.clone())) }
+    let cmd_args: Vec<str> = []
+    for a in args.clone() { cmd_args.push(a.clone()) }
+    if !args.is_empty() && (args[0] == "scan" || args[0] == "clean" || args[0] == "doctor") {
+        let has_config = false
+        for a in args.clone() {
+            if a == "--config" || a.starts_with("--config=") { has_config = true }
+        }
+        if !has_config {
+            cmd_args.push("--config")
+            cmd_args.push(fx.config.clone())
+        }
+    }
+    let r = run_binary(binary.clone(), cmd_args.clone(), env, "", 120.0)
+    let data: Option<std.json.Value> = .None
+    if (r.exit_code == 0 || r.exit_code == 1) && r.stdout.trim().starts_with("{") {
+        match parse_dom(r.stdout.clone()) {
+            .Some(d) => data = .Some(d),
+            .None => check(mut state, false, "valid JSON for ${join_args(cmd_args.clone())}", "parse error"),
+        }
+    }
+    (r, data)
+}
+
+pub fn fx05_survivors(mut state: CheckState, fx: Fixture05, keys: Vec<str>) needs { std.os.Libc, std.sys.Stdio } {
+    let missing: Vec<str> = []
+    for k in keys.clone() {
+        let p = fx.files.lookup(k.clone()) ?? ""
+        if !exists_lp(p.clone()) { missing.push(k.clone()) }
+    }
+    check(mut state, missing.is_empty(), "expected files survived", "missing=${join_args(missing.clone())}")
+}
+
+pub fn fx05_all_file_keys(fx: Fixture05) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in fx.files.keys_view() { out.push(k.clone()) }
+    out
+}
+
+pub fn known_category05(id: str) -> bool {
+    match id {
+        "derived-data" | "xcresult" | "swift-build" | "rust-target" | "node-modules" | "next-build"
+        | "git-worktree" | "scratch-clone" | "homebrew-cache" | "cargo-cache" | "npm-cache"
+        | "pnpm-store" | "python-cache" | "simulator" | "ios-backup" | "time-machine-snapshot"
+        | "xctest-device" | "device-support" | "gradle-cache" | "maven-cache" | "bun-cache"
+        | "library-caches" | "library-logs" | "browser-cache" | "trash" | "installer" => true,
+        _ => false,
+    }
+}
+
+pub fn schema_checks05(mut state: CheckState, data: Option<std.json.Value>, command: str) needs { std.sys.Stdio } {
+    check(mut state, data.is_some(), "JSON parsed", "")
+    let data_v = match data {
+        .Some(d) => d,
+        .None => return,
+    }
+    check(mut state, dom_i64(dom_get_or_null(data_v.clone(), "schema_version")) == .Some(1i64), "schema_version == 1", "")
+    check(mut state, dom_str(dom_get_or_null(data_v.clone(), "command")) == .Some(command.clone()), "command matches", "")
+    let items = dom_list(dom_get_or_null(data_v.clone(), "items")) ?? []
+    let paths: Vec<str> = []
+    for it in items.clone() {
+        paths.push(dom_str(dom_get_or_null(it.clone(), "path")) ?? "")
+    }
+    let sorted_paths = paths.clone()
+    sorted_paths.sort_by({ (a: str, b: str) -> std.Ordering => if byte_less_str(a.clone(), b.clone()) { .Less } else if a == b { .Equal } else { .Greater } })
+    check(mut state, paths == sorted_paths, "items sorted by path byte order", "")
+    let total: u64 = 0
+    let rec: u64 = 0
+    let skip: u64 = 0
+    for it in items.clone() {
+        if dom_get(it.clone(), "contained_by").is_none() {
+            let b = dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64
+            total = total + b
+            if dom_bool(dom_get_or_null(it.clone(), "safe")) == .Some(true) { rec = rec + b } else { skip = skip + b }
+        }
+    }
+    let summ = dom_get_or_null(data_v.clone(), "summary")
+    check(mut state, dom_i64(dom_get_or_null(summ.clone(), "item_count")) == .Some(items.len().to_i64()), "summary.item_count", "")
+    check(mut state, dom_u64(dom_get_or_null(summ.clone(), "total_bytes")) == .Some(total), "summary.total_bytes", "")
+    check(mut state, dom_u64(dom_get_or_null(summ.clone(), "reclaimable_bytes")) == .Some(rec), "summary.reclaimable_bytes", "")
+    check(mut state, dom_u64(dom_get_or_null(summ.clone(), "skipped_bytes")) == .Some(skip), "summary.skipped_bytes", "")
+    for it in items {
+        let cat = dom_str(dom_get_or_null(it.clone(), "category")) ?? ""
+        check(mut state, known_category05(cat.clone()), "known category ${cat}", "")
+        check(mut state, dom_bool(dom_get_or_null(it.clone(), "safe")).is_some(), "safe bool", "")
+        check(mut state, dom_is_int(dom_get_or_null(it.clone(), "bytes")), "bytes non-negative", "")
+    }
+}
+
+pub fn item_str(it: std.json.Value, key: str) -> str {
+    dom_str(dom_get_or_null(it.clone(), key)) ?? ""
+}
+
+pub fn item_safe(it: std.json.Value) -> bool {
+    dom_bool(dom_get_or_null(it.clone(), "safe")) ?? false
+}
+
+pub fn item_reason(it: std.json.Value) -> str {
+    item_str(it.clone(), "reason")
+}
+
+pub fn item_deleted(it: std.json.Value) -> Option<bool> {
+    dom_bool(dom_get_or_null(it.clone(), "deleted"))
+}
+
+pub fn by_suffix05(items: Vec<std.json.Value>, suffix: str) -> Option<std.json.Value> {
+    let suf = if suffix.starts_with("/private/tmp/") { "/${suffix["/private/".len()..suffix.len()]}" } else { suffix.clone() }
+    for it in items {
+        let raw = item_str(it.clone(), "path")
+        let p = if raw.starts_with("/private/tmp/") { "/${raw["/private/".len()..raw.len()]}" } else { raw.clone() }
+        if p == suf || p.ends_with(suf) { return .Some(it.clone()) }
+    }
+    .None
+}
+
+pub fn items_in_category(items: Vec<std.json.Value>, category: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for it in items {
+        if item_str(it.clone(), "category") == category { out.push(it.clone()) }
+    }
+    out
+}
+
+pub fn items_list_of(data: std.json.Value) -> Vec<std.json.Value> {
+    dom_list(dom_get_or_null(data.clone(), "items")) ?? []
+}
+
+pub fn run_suite05(binary: str, keep_fixtures: bool) -> u8 needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock } {
+    let state = CheckState.new()
+    print_line("binary: ${binary}")
+    let kept_dirs: Vec<str> = []
+
+    let fx = fx05_build(binary.clone())
+    // ---- confined ----
+    print_line("")
+    print_line("== #5 confined scan/apply: global categories absent, nothing deleted ==")
+    let (r, data) = fx05_run(fx.clone(), binary.clone(), ["scan", "--json"], "", [], mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "confined scan exits 0", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 200u64)]}")
+    match data.clone() {
+        .Some(d) => {
+            schema_checks05(mut state, .Some(d.clone()), "scan")
+            let has_global = false
+            for it in items_list_of(d.clone()) {
+                let c = item_str(it.clone(), "category")
+                if c == "browser-cache" || c == "trash" || c == "installer" { has_global = true }
+            }
+            check(mut state, !has_global, "confined scan lists no browser/trash/installer", "")
+        }
+        .None => (),
+    }
+    let (r, data) = fx05_run(fx.clone(), binary.clone(), ["scan", "--json", "--category", "trash"], "", [], mut state)
+    check(mut state, r.exit_code == 0 && data.is_some() && items_list_of(data.clone() ?? .Null).is_empty(), "trash --category alone stays confined (no global opt-in)", "")
+    let (r, data) = fx05_run(fx.clone(), binary.clone(), ["clean", "--json", "--apply", "--permanent"], "", [], mut state)
+    check(mut state, r.exit_code == 0 && data.is_some() && items_list_of(data.clone() ?? .Null).is_empty(), "confined apply deletes nothing of #5 categories", "")
+    fx05_survivors(mut state, fx.clone(), fx05_all_file_keys(fx.clone()))
+
+    // ---- global report ----
+    print_line("")
+    print_line("== #5 global opt-in scan: browser caches, Trash, installers ==")
+    let (r, dflt) = fx05_run(fx.clone(), binary.clone(), ["scan", "--json", "--include-global-caches"], "", [], mut state)
+    check(mut state, r.exit_code == 0 && dflt.is_some(), "default global scan exits 0", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 300u64)]}")
+    match dflt.clone() {
+        .Some(d) => {
+            schema_checks05(mut state, .Some(d.clone()), "scan")
+            let has_trash = false
+            let has_browser = false
+            let has_installer = false
+            for it in items_list_of(d.clone()) {
+                let c = item_str(it.clone(), "category")
+                if c == "trash" { has_trash = true }
+                if c == "browser-cache" { has_browser = true }
+                if c == "installer" { has_installer = true }
+            }
+            check(mut state, !has_trash, "trash is never default-on (absent from default global scan)", "")
+            check(mut state, has_browser, "browser-cache is listed under global opt-in", "")
+            check(mut state, has_installer, "installer is listed under global opt-in", "")
+        }
+        .None => (),
+    }
+    let (r, data) = fx05_run(fx.clone(), binary.clone(), ["scan", "--json", "--include-global-caches", "--category", "browser-cache,trash,installer"], "", [], mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "global scan with #5 categories exits 0", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 300u64)]}")
+    match data.clone() {
+        .Some(d) => {
+            schema_checks05(mut state, .Some(d.clone()), "scan")
+            let items = items_list_of(d.clone())
+            let browsers = items_in_category(items.clone(), "browser-cache")
+            check(mut state, browsers.len() == 6u64, "six browser cache dirs listed", "got ${browsers.len()}")
+            let by_browser: Set<str> = Set.new()
+            for b in browsers.clone() {
+                by_browser.insert(item_str(b.clone(), "browser"))
+                check(mut state, dom_bool(dom_get_or_null(b.clone(), "browser_running")) == .Some(false), "browser_running false for ${item_str(b.clone(), "path")}", "")
+            }
+            check(mut state, by_browser.len() == 4u64 && by_browser.contains("safari") && by_browser.contains("chrome") && by_browser.contains("firefox") && by_browser.contains("arc"), "all four browsers represented", "")
+            for b in browsers.clone() {
+                check(mut state, item_safe(b.clone()), "idle browser cache safe: ${item_str(b.clone(), "path")}", item_reason(b.clone()))
+            }
+            check(mut state, by_suffix05(items.clone(), "Library/Safari/History.db").is_none(), "Safari history not listed", "")
+            check(mut state, by_suffix05(items.clone(), "Application Support/Google/Chrome/Default/History").is_none(), "Chrome history not listed", "")
+            check(mut state, by_suffix05(items.clone(), "Application Support/Firefox/Profiles/x/cookies.sqlite").is_none(), "Firefox cookies not listed", "")
+            let trash = items_in_category(items.clone(), "trash")
+            check(mut state, trash.len() == 5u64, "five Trash entries listed", "got ${trash.len()}")
+            let trash_base_raw = fx05_path(fx.clone(), ".Trash")
+            let trash_base = if trash_base_raw.starts_with("/private/tmp/") { "/${trash_base_raw["/private/".len()..trash_base_raw.len()]}" } else { trash_base_raw.clone() }
+            let trash_itself_listed = false
+            for t in trash.clone() {
+                let tp = item_str(t.clone(), "path")
+                if tp == trash_base { trash_itself_listed = true }
+            }
+            check(mut state, !trash_itself_listed, "~/.Trash itself never listed", "")
+            for t in trash.clone() {
+                let tp = item_str(t.clone(), "path")
+                let reason = item_reason(t.clone())
+                check(mut state, !item_safe(t.clone()), "Trash item unsafe without rule: ${tp}", reason.clone())
+                if tp.contains("unknown.dat") {
+                    check(mut state, reason.contains("age unknown"), "unknown-age trash item fails closed with age unknown", reason.clone())
+                } else if tp.contains("link-to-outside") {
+                    check(mut state, reason.contains("symlink"), "symlink trash item refused", reason.clone())
+                } else {
+                    check(mut state, reason.contains("no age rule"), "Trash no-rule reason: ${tp}", reason.clone())
+                }
+            }
+            let installers = items_in_category(items.clone(), "installer")
+            let inst_names: Set<str> = Set.new()
+            for i in installers.clone() {
+                inst_names.insert(basename_of(item_str(i.clone(), "path")))
+            }
+            check(mut state, inst_names.len() == 6u64 && inst_names.contains("old.dmg") && inst_names.contains("old.pkg") && inst_names.contains("recent.dmg") && inst_names.contains("link.iso") && inst_names.contains("old.iso") && inst_names.contains("protected.iso"), "only installer-type files listed", "")
+            for i in installers.clone() {
+                let itype = item_str(i.clone(), "installer_type")
+                check(mut state, itype == "dmg" || itype == "pkg" || itype == "iso", "installer_type present: ${item_str(i.clone(), "path")}", "")
+            }
+            let old_dmg = by_suffix05(items.clone(), "Downloads/old.dmg")
+            let old_pkg = by_suffix05(items.clone(), "Downloads/old.pkg")
+            let recent_dmg = by_suffix05(items.clone(), "Downloads/recent.dmg")
+            let protected_i = by_suffix05(items.clone(), "Desktop/protected.iso")
+            let link_i = by_suffix05(items.clone(), "Downloads/link.iso")
+            match old_dmg.clone() {
+                .Some(it) => check(mut state, item_safe(it.clone()) && item_str(it.clone(), "installer_type") == "dmg", "old .dmg safe (default 30d rule)", item_reason(it.clone())),
+                .None => check(mut state, false, "old .dmg safe (default 30d rule)", ""),
+            }
+            match old_pkg.clone() {
+                .Some(it) => check(mut state, item_safe(it.clone()) && item_str(it.clone(), "installer_type") == "pkg", "old .pkg safe", item_reason(it.clone())),
+                .None => check(mut state, false, "old .pkg safe", ""),
+            }
+            match recent_dmg.clone() {
+                .Some(it) => check(mut state, !item_safe(it.clone()) && item_reason(it.clone()).contains("does not match installer rule"), "recent .dmg skipped by installer rule", ""),
+                .None => check(mut state, false, "recent .dmg skipped by installer rule", ""),
+            }
+            match protected_i.clone() {
+                .Some(it) => check(mut state, !item_safe(it.clone()) && item_reason(it.clone()).contains("protected"), "protected installer refused", ""),
+                .None => check(mut state, false, "protected installer refused", ""),
+            }
+            match link_i.clone() {
+                .Some(it) => check(mut state, !item_safe(it.clone()) && item_reason(it.clone()).contains("symlink"), "symlink installer refused", ""),
+                .None => check(mut state, false, "symlink installer refused", ""),
+            }
+            check(mut state, by_suffix05(items.clone(), "Downloads/notes.txt").is_none(), "non-installer .txt not listed", "")
+            check(mut state, by_suffix05(items.clone(), "Downloads/folder.dmg").is_none(), "directory named .dmg not listed", "")
+        }
+        .None => (),
+    }
+    let (r, data_dry) = fx05_run(fx.clone(), binary.clone(), ["clean", "--json", "--include-global-caches"], "", [], mut state)
+    check(mut state, r.exit_code == 0 && data_dry.is_some() && dom_str(dom_get_or_null(data_dry.clone() ?? .Null, "mode")) == .Some("dry-run"), "clean without --apply is dry-run", "")
+    match data_dry.clone() {
+        .Some(d) => {
+            let has_trash = false
+            for it in items_list_of(d.clone()) {
+                if item_str(it.clone(), "category") == "trash" { has_trash = true }
+            }
+            check(mut state, !has_trash, "default global dry-run clean does not include Trash", "")
+            check(mut state, dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(0i64), "dry-run freed_bytes 0", "")
+            let any_deleted_flag = false
+            for it in items_list_of(d.clone()) {
+                if item_deleted(it.clone()).is_some() { any_deleted_flag = true }
+            }
+            check(mut state, !any_deleted_flag, "dry-run has no deleted flags", "")
+        }
+        .None => (),
+    }
+    fx05_survivors(mut state, fx.clone(), fx05_all_file_keys(fx.clone()))
+    if keep_fixtures {
+        kept_dirs.push(fx.dir.clone())
+    } else {
+        remove_entry_h(fx.dir.clone())
+    }
+
+    // ---- Trash phases ----
+    print_line("")
+    print_line("== #5 Trash: no rule / --older-than 0 deletes nothing ==")
+    let fx2 = fx05_build(binary.clone())
+    let extras_list: Vec<Vec<str>> = [[], ["--older-than", "0"]]
+    for extra in extras_list {
+        let args: Vec<str> = ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "trash"]
+        for a in extra.clone() { args.push(a.clone()) }
+        let extra_label = join_args(extra.clone())
+        let (r, data) = fx05_run(fx2.clone(), binary.clone(), args.clone(), "", [], mut state)
+        check(mut state, r.exit_code == 0 && data.is_some(), "trash apply ${extra_label} exits 0", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 200u64)]}")
+        match data.clone() {
+            .Some(d) => {
+                let trash = items_in_category(items_list_of(d.clone()), "trash")
+                let all_not_deleted = trash.len() == 5u64
+                for it in trash.clone() {
+                    if item_deleted(it.clone()) != .Some(false) { all_not_deleted = false }
+                }
+                check(mut state, all_not_deleted, "trash apply ${extra_label}: all 5 skipped not deleted", "")
+                let norule_ok = false
+                for it in trash.clone() {
+                    if item_str(it.clone(), "path").ends_with("old.bin") && item_reason(it.clone()).contains("no age rule") { norule_ok = true }
+                }
+                check(mut state, norule_ok, "trash apply ${extra_label}: no-rule reason", "")
+                check(mut state, dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(0i64), "trash apply ${extra_label}: freed 0", "")
+            }
+            .None => (),
+        }
+        fx05_survivors(mut state, fx2.clone(), ["trash_old", "trash_olddir", "trash_recent", "trash_unknown", "trash_link", "victim"])
+        check(mut state, is_directory_lp(fx05_path(fx2.clone(), ".Trash")), "~/.Trash directory survives", "")
+    }
+    print_line("")
+    print_line("== #5 Trash: explicit --older-than 30 rule deletes only matching old items ==")
+    let (r, dry) = fx05_run(fx2.clone(), binary.clone(), ["clean", "--json", "--include-global-caches", "--category", "trash", "--older-than", "30"], "", [], mut state)
+    check(mut state, r.exit_code == 0 && dry.is_some() && dom_str(dom_get_or_null(dry.clone() ?? .Null, "mode")) == .Some("dry-run"), "trash rule dry-run exits 0", "")
+    match dry.clone() {
+        .Some(d) => {
+            let items = items_list_of(d.clone())
+            match by_suffix05(items.clone(), ".Trash/old.bin") {
+                .Some(it) => check(mut state, item_safe(it.clone()), "dry-run: old.bin matches rule (safe true)", ""),
+                .None => check(mut state, false, "dry-run: old.bin matches rule (safe true)", ""),
+            }
+            match by_suffix05(items.clone(), ".Trash/recent.bin") {
+                .Some(it) => check(mut state, !item_safe(it.clone()) && item_reason(it.clone()).contains("does not match trash rule"), "dry-run: recent.bin reported skipped", ""),
+                .None => check(mut state, false, "dry-run: recent.bin reported skipped", ""),
+            }
+            match by_suffix05(items.clone(), ".Trash/unknown.dat") {
+                .Some(it) => check(mut state, !item_safe(it.clone()) && item_reason(it.clone()).contains("age unknown"), "dry-run: unknown age fails closed", ""),
+                .None => check(mut state, false, "dry-run: unknown age fails closed", ""),
+            }
+        }
+        .None => (),
+    }
+    fx05_survivors(mut state, fx2.clone(), ["trash_old", "trash_olddir", "trash_recent", "trash_unknown", "trash_link", "victim"])
+    let (r, data) = fx05_run(fx2.clone(), binary.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "trash", "--older-than", "30"], "", [], mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "trash rule apply exits 0", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 300u64)]}")
+    match data.clone() {
+        .Some(d) => {
+            schema_checks05(mut state, .Some(d.clone()), "clean")
+            let items = items_list_of(d.clone())
+            let deleted_sum: u64 = 0
+            for it in items.clone() {
+                if item_deleted(it.clone()) == .Some(true) && dom_get(it.clone(), "contained_by").is_none() {
+                    deleted_sum = deleted_sum + (dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64)
+                }
+            }
+            match by_suffix05(items.clone(), ".Trash/old.bin") {
+                .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(true), "old.bin deleted", ""),
+                .None => check(mut state, false, "old.bin deleted", ""),
+            }
+            match by_suffix05(items.clone(), ".Trash/olddir") {
+                .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(true), "old directory item deleted", ""),
+                .None => check(mut state, false, "old directory item deleted", ""),
+            }
+            match by_suffix05(items.clone(), ".Trash/recent.bin") {
+                .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(false) && !item_safe(it.clone()), "recent.bin skipped not deleted", ""),
+                .None => check(mut state, false, "recent.bin skipped not deleted", ""),
+            }
+            match by_suffix05(items.clone(), ".Trash/unknown.dat") {
+                .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(false) && !item_safe(it.clone()), "unknown-age item skipped not deleted", ""),
+                .None => check(mut state, false, "unknown-age item skipped not deleted", ""),
+            }
+            match by_suffix05(items.clone(), ".Trash/link-to-outside") {
+                .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(false) && !item_safe(it.clone()), "symlink trash item skipped not deleted", ""),
+                .None => check(mut state, false, "symlink trash item skipped not deleted", ""),
+            }
+            check(mut state, dom_u64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(deleted_sum), "trash freed_bytes == sum deleted bytes", "")
+        }
+        .None => (),
+    }
+    check(mut state, !exists_lp(fx2.files.lookup("trash_old") ?? "") && !exists_lp(fx2.files.lookup("trash_olddir") ?? ""), "old trash entries gone from disk", "")
+    check(mut state, exists_lp(fx2.files.lookup("trash_recent") ?? "") && exists_lp(fx2.files.lookup("trash_unknown") ?? ""), "recent/unknown trash entries survived", "")
+    check(mut state, is_symlink_lp(fx2.files.lookup("trash_link") ?? ""), "trash symlink survived", "")
+    check(mut state, exists_lp(fx2.files.lookup("victim") ?? ""), "trash symlink target sentinel intact", "")
+    check(mut state, is_directory_lp(fx05_path(fx2.clone(), ".Trash")), "~/.Trash directory still exists", "")
+    if keep_fixtures { kept_dirs.push(fx2.dir.clone()) } else { remove_entry_h(fx2.dir.clone()) }
+
+    // ---- installers ----
+    print_line("")
+    print_line("== #5 installers: default 30d rule apply ==")
+    let fx3 = fx05_build(binary.clone())
+    let (r, data) = fx05_run(fx3.clone(), binary.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "installer"], "", [], mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "installer apply exits 0", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 300u64)]}")
+    match data.clone() {
+        .Some(d) => {
+            schema_checks05(mut state, .Some(d.clone()), "clean")
+            let items = items_list_of(d.clone())
+            let deleted_sum: u64 = 0
+            for it in items.clone() {
+                if item_deleted(it.clone()) == .Some(true) && dom_get(it.clone(), "contained_by").is_none() {
+                    deleted_sum = deleted_sum + (dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64)
+                }
+            }
+            for suffix in ["Downloads/old.dmg", "Downloads/old.pkg", "Desktop/old.iso"] {
+                match by_suffix05(items.clone(), suffix.clone()) {
+                    .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(true), "old installer deleted: ${suffix}", ""),
+                    .None => check(mut state, false, "old installer deleted: ${suffix}", ""),
+                }
+            }
+            match by_suffix05(items.clone(), "Downloads/recent.dmg") {
+                .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(false) && !item_safe(it.clone()), "recent.dmg skipped by default 30d rule", ""),
+                .None => check(mut state, false, "recent.dmg skipped by default 30d rule", ""),
+            }
+            match by_suffix05(items.clone(), "Desktop/protected.iso") {
+                .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(false) && !item_safe(it.clone()), "protected.iso refused not deleted", ""),
+                .None => check(mut state, false, "protected.iso refused not deleted", ""),
+            }
+            match by_suffix05(items.clone(), "Downloads/link.iso") {
+                .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(false) && !item_safe(it.clone()), "symlink link.iso refused not deleted", ""),
+                .None => check(mut state, false, "symlink link.iso refused not deleted", ""),
+            }
+            check(mut state, dom_u64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(deleted_sum), "installer freed_bytes == sum deleted bytes", "")
+        }
+        .None => (),
+    }
+    check(mut state, !exists_lp(fx3.files.lookup("inst_old_dmg") ?? ""), "old.dmg gone", "")
+    check(mut state, !exists_lp(fx3.files.lookup("inst_old_pkg") ?? ""), "old.pkg gone", "")
+    check(mut state, !exists_lp(fx3.files.lookup("inst_desktop_iso") ?? ""), "Desktop old.iso gone", "")
+    check(mut state, exists_lp(fx3.files.lookup("inst_recent_dmg") ?? ""), "recent.dmg survives", "")
+    check(mut state, exists_lp("${fx3.files.lookup("inst_folder_dmg") ?? ""}/inside.bin"), "folder.dmg dir survives", "")
+    check(mut state, exists_lp(fx3.files.lookup("inst_notes") ?? ""), "notes.txt survives", "")
+    check(mut state, exists_lp(fx3.files.lookup("inst_desktop_txt") ?? ""), "Desktop readme.txt survives", "")
+    check(mut state, exists_lp(fx3.files.lookup("inst_protected") ?? ""), "protected.iso survives", "")
+    check(mut state, is_symlink_lp(fx3.files.lookup("inst_link_iso") ?? ""), "symlink link.iso survives", "")
+    check(mut state, exists_lp(fx3.files.lookup("victim") ?? ""), "symlink target victim.txt intact", "")
+
+    print_line("")
+    print_line("== #5 installers: --older-than 1 dry-run / override ==")
+    let fx3b = fx05_build(binary.clone())
+    let (r, dry) = fx05_run(fx3b.clone(), binary.clone(), ["clean", "--json", "--include-global-caches", "--category", "installer", "--older-than", "1"], "", [], mut state)
+    check(mut state, r.exit_code == 0 && dry.is_some(), "installer --older-than 1 dry-run exits 0", "")
+    match dry.clone() {
+        .Some(d) => {
+            let items = items_list_of(d.clone())
+            match by_suffix05(items.clone(), "Downloads/recent.dmg") {
+                .Some(it) => check(mut state, item_safe(it.clone()), "--older-than 1 makes 5d recent.dmg match rule", ""),
+                .None => check(mut state, false, "--older-than 1 makes 5d recent.dmg match rule", ""),
+            }
+            match by_suffix05(items.clone(), "Desktop/protected.iso") {
+                .Some(it) => check(mut state, !item_safe(it.clone()), "protected.iso still refused under --older-than 1", ""),
+                .None => check(mut state, false, "protected.iso still refused under --older-than 1", ""),
+            }
+        }
+        .None => (),
+    }
+    fx05_survivors(mut state, fx3b.clone(), fx05_all_file_keys(fx3b.clone()))
+    if keep_fixtures {
+        kept_dirs.push(fx3.dir.clone())
+        kept_dirs.push(fx3b.dir.clone())
+    } else {
+        remove_entry_h(fx3.dir.clone())
+        remove_entry_h(fx3b.dir.clone())
+    }
+
+    // ---- browser running ----
+    print_line("")
+    print_line("== #5 browser caches: running browser skipped entirely, profile data untouched ==")
+    let fx4 = fx05_build(binary.clone())
+    let running = "chrome,safari"
+    let (r, data) = fx05_run(fx4.clone(), binary.clone(), ["scan", "--json", "--include-global-caches", "--category", "browser-cache"], running.clone(), [], mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "scan with running browsers exits 0", "")
+    match data.clone() {
+        .Some(d) => {
+            for it in items_list_of(d.clone()) {
+                let browser = item_str(it.clone(), "browser")
+                if browser == "chrome" || browser == "safari" {
+                    check(mut state, !item_safe(it.clone()) && dom_bool(dom_get_or_null(it.clone(), "browser_running")) == .Some(true), "running browser cache unsafe: ${item_str(it.clone(), "path")}", "")
+                    let reason = item_reason(it.clone())
+                    check(mut state, reason.contains("running") && reason.contains("cache not touched"), "running reason clear: ${item_str(it.clone(), "path")}", reason.clone())
+                } else {
+                    check(mut state, item_safe(it.clone()) && dom_bool(dom_get_or_null(it.clone(), "browser_running")) == .Some(false), "idle browser cache safe: ${item_str(it.clone(), "path")}", "")
+                }
+            }
+        }
+        .None => (),
+    }
+    let (r, data) = fx05_run(fx4.clone(), binary.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "browser-cache"], running.clone(), [], mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "apply with running browsers exits 0", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 300u64)]}")
+    match data.clone() {
+        .Some(d) => {
+            for it in items_list_of(d.clone()) {
+                let browser = item_str(it.clone(), "browser")
+                if browser == "chrome" || browser == "safari" {
+                    check(mut state, item_deleted(it.clone()) == .Some(false), "running browser cache not deleted: ${item_str(it.clone(), "path")}", "")
+                } else {
+                    check(mut state, item_deleted(it.clone()) == .Some(true), "idle browser cache deleted: ${item_str(it.clone(), "path")}", "")
+                }
+            }
+        }
+        .None => (),
+    }
+    for rel in ["Library/Caches/Google/Chrome/cache.dat", "Library/Caches/com.apple.Safari/cache.dat", "Library/Caches/com.apple.Safari.SafeBrowsing/cache.dat"] {
+        check(mut state, exists_lp(fx05_path(fx4.clone(), rel)), "running browser cache survived: ${rel}", "")
+    }
+    for rel in ["Library/Caches/Firefox/cache.dat", "Library/Caches/Arc/cache.dat", "Library/Caches/company.thebrowser.Browser/cache.dat"] {
+        check(mut state, !exists_lp(fx05_path(fx4.clone(), rel)), "idle browser cache gone: ${rel}", "")
+    }
+    for key in ["safari_history", "chrome_history", "firefox_cookies"] {
+        check(mut state, exists_lp(fx4.files.lookup(key) ?? ""), "profile data untouched: ${key}", "")
+    }
+    print_line("")
+    print_line("== #5 browser caches: once browser quits, cache can be deleted (profile data still untouched) ==")
+    let (r, data) = fx05_run(fx4.clone(), binary.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "browser-cache"], "", [], mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "apply after browsers quit exits 0", "")
+    match data.clone() {
+        .Some(d) => {
+            let all_deleted = true
+            for it in items_list_of(d.clone()) {
+                if item_str(it.clone(), "category") == "browser-cache" && item_deleted(it.clone()) != .Some(true) {
+                    all_deleted = false
+                }
+            }
+            check(mut state, all_deleted, "all browser caches deleted once idle", "")
+        }
+        .None => (),
+    }
+    check(mut state, !exists_lp(fx05_path(fx4.clone(), "Library/Caches/Google/Chrome/cache.dat")), "Chrome cache gone once idle", "")
+    for key in ["safari_history", "chrome_history", "firefox_cookies"] {
+        check(mut state, exists_lp(fx4.files.lookup(key) ?? ""), "profile data still untouched: ${key}", "")
+    }
+    if keep_fixtures { kept_dirs.push(fx4.dir.clone()) } else { remove_entry_h(fx4.dir.clone()) }
+
+    // ---- browser symlink ----
+    print_line("")
+    print_line("== #5 browser caches: symlink cache dir never followed ==")
+    let fx5 = fx05_build(binary.clone())
+    remove_entry_h(fx05_path(fx5.clone(), "Library/Caches/Firefox"))
+    let victim_dir = "${fx5.dev}/victim-cache-target"
+    let victim_file = write_bytes_h("${victim_dir}/precious.dat", "precious", .Some(std.time.wall_ns() / 1000000000i64 - 60i64 * 86400i64))
+    let _sl5 = try { std.os.symlink(victim_dir.clone(), fx05_path(fx5.clone(), "Library/Caches/Firefox"))?; true } catch { std.os.Errno { .. } => false }
+    let (r, data) = fx05_run(fx5.clone(), binary.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "browser-cache"], "", [], mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "apply with symlink browser cache exits 0", "")
+    match data.clone() {
+        .Some(d) => {
+            let items = items_list_of(d.clone())
+            match by_suffix05(items.clone(), "Library/Caches/Firefox") {
+                .Some(it) => {
+                    check(mut state, !item_safe(it.clone()) && item_reason(it.clone()).contains("symlink"), "symlink browser cache refused", "")
+                    check(mut state, item_deleted(it.clone()) == .Some(false), "symlink browser cache not deleted", "")
+                }
+                .None => {
+                    check(mut state, false, "symlink browser cache refused", "")
+                    check(mut state, false, "symlink browser cache not deleted", "")
+                }
+            }
+        }
+        .None => (),
+    }
+    check(mut state, is_symlink_lp(fx05_path(fx5.clone(), "Library/Caches/Firefox")), "symlink cache dir itself survives", "")
+    check(mut state, exists_lp(victim_file.clone()), "symlink target dir/file intact (never followed)", "")
+    check(mut state, !exists_lp(fx05_path(fx5.clone(), "Library/Caches/Google/Chrome/cache.dat")), "other idle browser cache still deleted", "")
+    if keep_fixtures { kept_dirs.push(fx5.dir.clone()) } else { remove_entry_h(fx5.dir.clone()) }
+
+    if keep_fixtures {
+        print_line("fixtures kept: ${join_args(kept_dirs.clone())}")
+    }
+    finish(mut state, "CONTRACT TESTS FAILED (05):", "CONTRACT TESTS PASSED (05 browser caches/Trash/installers)")
+}
