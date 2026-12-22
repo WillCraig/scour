@@ -649,3 +649,24 @@ pub fn age_tree_old_h(root: str, when: i64) needs { std.os.Libc, std.sys.Fs } {
     }
     utime_nofollow_h(root.clone(), when)
 }
+
+pub fn chmod_mode_h(path: str, mode: u32) -> bool needs { std.os.Libc } {
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.os.open(path.clone(), std.os.O_RDONLY, 0u32)?) } catch { std.os.Errno { .. } => .None }
+    match fd_opt {
+        .Some(fd) => {
+            let raw = std.os.into_raw(move fd)
+            let ok = try { std.os.fchmod(raw, mode)?; true } catch { std.os.Errno { .. } => false }
+            std.os.close_quiet(std.os.from_raw(raw))
+            ok
+        }
+        .None => false,
+    }
+}
+
+pub fn stat_dev_h(path: str) -> u64 needs { std.os.Libc } {
+    let r: Option<std.sys.CStat> = try { .Some(std.os.lstat(path)?) } catch { std.os.Errno { .. } => .None }
+    match r {
+        .Some(st) => std.sys.stat_dev(st),
+        .None => 0u64,
+    }
+}

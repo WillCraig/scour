@@ -1,0 +1,589 @@
+namespace scourtest
+
+// Contract tests for issue #30 — mount guard + CoreDevice (port of
+// bench/contract-tests-11-mount-guard). Simulated device seams only.
+
+pub struct Fixture11 {
+    pub root_dir: str,
+    pub home: str,
+    pub config: str,
+    pub root: str,
+    pub core_device: str,
+    pub device_fs: str,
+}
+
+pub fn fx11_new() -> Fixture11 needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let root_dir = temp_dir_h("scour-mount-")
+    let home = "${root_dir}/home"
+    let config = "${root_dir}/config.toml"
+    mkdir_all_h(home.clone())
+    write_text_h(config.clone(), "roots = [\"~/Developer\"]\n")
+    Fixture11 {
+        root_dir: root_dir.clone(),
+        home: home.clone(),
+        config,
+        root: "${home}/Developer",
+        core_device: "${home}/Library/Developer/CoreDevice",
+        device_fs: "${home}/Library/Developer/CoreDevice/DeviceFS",
+    }
+}
+
+pub fn fx11_run(binary: str, fx: Fixture11, args: Vec<str>, overrides: Option<str>, recheck: Option<str>, expect_json: bool, mut state: CheckState) -> (RunResult, Option<std.json.Value>) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let env: Vec<(str, str)> = [
+        ("HOME", fx.home.clone()),
+        ("SCOUR_TMUTIL", "/usr/bin/true"),
+        ("SCOUR_FAKE_TMUTIL_OUTPUT", ""),
+    ]
+    match overrides {
+        .Some(o) => env.push(("SCOUR_FAKE_DEVICE_OVERRIDES", o.clone())),
+        .None => (),
+    }
+    match recheck.clone() {
+        .Some(rc) => env.push(("SCOUR_FAKE_DEVICE_RECHECK_OVERRIDES", rc.clone())),
+        .None => (),
+    }
+    let cmd_args: Vec<str> = []
+    for a in args.clone() { cmd_args.push(a.clone()) }
+    if !args.is_empty() && (args[0] == "scan" || args[0] == "clean" || args[0] == "optimize" || args[0] == "analyze") {
+        let has_config = false
+        for a in args.clone() {
+            if a == "--config" || a.starts_with("--config=") { has_config = true }
+        }
+        if !has_config {
+            cmd_args.push("--config")
+            cmd_args.push(fx.config.clone())
+        }
+    }
+    let r = run_binary(binary.clone(), cmd_args.clone(), env, "", 120.0)
+    let data: Option<std.json.Value> = .None
+    if expect_json && (r.exit_code == 0 || r.exit_code == 1) && r.stdout.trim().starts_with("{") {
+        match parse_dom(r.stdout.clone()) {
+            .Some(d) => data = .Some(d),
+            .None => check(mut state, false, "valid JSON for ${join_args(cmd_args.clone())}", "parse error"),
+        }
+    }
+    (r, data)
+}
+
+pub fn exclusions11(data: Option<std.json.Value>) -> Vec<std.json.Value> {
+    match data {
+        .Some(d) => dom_list(dom_get_or_null(d.clone(), "excluded_paths")) ?? [],
+        .None => [],
+    }
+}
+
+pub fn has_exclusion11(data: Option<std.json.Value>, suffix: str, must_contain: Vec<str>) -> bool {
+    for e in exclusions11(data) {
+        if item_str(e.clone(), "path").ends_with(suffix) {
+            let reason = std.text.lower(item_str(e.clone(), "reason"))
+            let all = true
+            for m in must_contain.clone() {
+                if !reason.contains(std.text.lower(m.clone())) { all = false }
+            }
+            if all { return true }
+        }
+    }
+    false
+}
+
+pub fn any_exclusion11(data: Option<std.json.Value>, suffix: str, must_contain: Vec<str>) -> bool {
+    for e in exclusions11(data) {
+        if item_str(e.clone(), "path").contains(suffix) {
+            let reason = std.text.lower(item_str(e.clone(), "reason"))
+            let all = true
+            for m in must_contain.clone() {
+                if !reason.contains(std.text.lower(m.clone())) { all = false }
+            }
+            if all { return true }
+        }
+    }
+    false
+}
+
+pub fn override_string11(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    let first = true
+    for (p, v) in pairs {
+        if !first { out.push(";") }
+        first = false
+        out.push("${p}=${v}")
+    }
+    out
+}
+
+pub fn write_big(path: str, ch: str, n: i64) -> str needs { std.os.Libc, std.sys.Fs } {
+    let content = ""
+    let i: i64 = 0
+    loop (i: i64 = 0) {
+        if i >= n { break i }
+        content.push(ch.clone())
+        continue(i + 1)
+    }
+    write_bytes_h(path.clone(), content.clone(), .None)
+    path.clone()
+}
+
+pub fn make_standard_fixture11() -> (Fixture11, str, str, str) needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let fx = fx11_new()
+    let old = std.time.wall_ns() / 1000000000i64 - 40i64 * 86400i64
+    let app = "${fx.root}/app"
+    write_bytes_h("${app}/Package.swift", "// swift-tools-version: 6.0\n", .None)
+    write_big("${app}/.build/obj/real.o", "r", 4096i64)
+    let mounted = "${fx.root}/mounted"
+    write_bytes_h("${mounted}/Package.swift", "// fake\n", .None)
+    write_big("${mounted}/.build/phantom.o", "m", 2097152i64)
+    let nested_mount = "${app}/.build/nested-mount"
+    write_big("${nested_mount}/phantom.o", "n", 2097152i64)
+    let unknown_sub = "${app}/.build/unknown-sub"
+    write_big("${unknown_sub}/phantom.o", "u", 2097152i64)
+    write_bytes_h("${fx.device_fs}/Phantom/Package.swift", "// phantom\n", .None)
+    write_big("${fx.device_fs}/Phantom/.build/Sentinel/phantom.bin", "p", 2097152i64)
+    let sealed = "${fx.device_fs}/Phantom/.build/Unreadable"
+    mkdir_all_h(sealed.clone())
+    write_big("${sealed}/hidden.bin", "h", 4096i64)
+    chmod_mode_h(sealed.clone(), 0u32)
+    age_tree_old_h(fx.home.clone(), old)
+    (fx, mounted, nested_mount, unknown_sub)
+}
+
+pub fn fx11_cleanup(fx: Fixture11) needs { std.os.Libc, std.sys.Fs } {
+    chmod_mode_h("${fx.device_fs}/Phantom/.build/Unreadable", 493u32)
+    chmod_mode_h("${fx.device_fs}/Phantom", 493u32)
+    let _rm = remove_entry_h(fx.root_dir.clone())
+}
+
+pub fn run_suite11(binary: str, production: Option<str>, keep_fixtures: bool) -> u8 needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock } {
+    let state = CheckState.new()
+    print_line("binary: ${binary}")
+    let kept: Vec<str> = []
+
+    // ---- scan mount boundary ----
+    print_line("== scan: simulated mount boundary in Discovery + walker sizing ==")
+    let (fx, mounted, nested_mount, unknown_sub) = make_standard_fixture11()
+    let root_dev = stat_dev_h(fx.root.clone())
+    let other = root_dev + 1000001u64
+    let ov = override_string11([(mounted.clone(), "${other}"), (nested_mount.clone(), "${other + 1u64}"), (unknown_sub.clone(), "unknown")])
+    let (r, data) = fx11_run(binary.clone(), fx.clone(), ["scan", "--json", "--root", fx.root.clone(), "--category", "swift-build"], .Some(ov.clone()), .None, true, mut state)
+    check(mut state, r.exit_code == 0, "mount-boundary scan exits 0", "rc=${r.exit_code} err=${r.stderr}")
+    check(mut state, data.is_some(), "mount-boundary scan JSON parsed", "")
+    match data.clone() {
+        .Some(d) => {
+            let items = items_list_of(d.clone())
+            check(mut state, items.len() == 1u64, "only the real project .build is a candidate", "")
+            let real_item: Option<std.json.Value> = .None
+            let has_mounted_item = false
+            let has_nested_item = false
+            for it in items.clone() {
+                let p = item_str(it.clone(), "path")
+                if p.ends_with("Developer/app/.build") { real_item = .Some(it.clone()) }
+                if p.contains("/mounted/") { has_mounted_item = true }
+                if p.contains("nested-mount") { has_nested_item = true }
+            }
+            check(mut state, real_item.is_some(), "real .build candidate present", "")
+            match real_item.clone() {
+                .Some(it) => {
+                    check(mut state, item_safe(it.clone()), "real old .build is safe", "")
+                    check(mut state, (dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64) < 512u64 * 1024u64, "walker excluded nested simulated mounts from item bytes", "bytes=${dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64}")
+                    check(mut state, (dom_u64(dom_get_or_null(it.clone(), "file_count")) ?? 0u64) < 10u64, "walker excluded nested simulated mounts from file_count", "")
+                }
+                .None => (),
+            }
+            check(mut state, !has_mounted_item, "child on different device was not discovered/descended", "")
+            check(mut state, !has_nested_item, "walker never turned nested mount into a candidate", "")
+            let summ = dom_get_or_null(d.clone(), "summary")
+            match real_item.clone() {
+                .Some(it) => {
+                    let ib = dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64
+                    check(mut state, dom_u64(dom_get_or_null(summ.clone(), "total_bytes")) == .Some(ib), "total_bytes excludes all simulated mounted/phantom bytes", "")
+                    check(mut state, dom_u64(dom_get_or_null(summ.clone(), "reclaimable_bytes")) == .Some(ib), "reclaimable_bytes excludes all simulated mounted/phantom bytes", "")
+                }
+                .None => (),
+            }
+            check(mut state, (dom_u64(dom_get_or_null(summ.clone(), "total_bytes")) ?? 999999999u64) < 512u64 * 1024u64, "total_bytes far below phantom/mounted big files", "")
+            check(mut state, has_exclusion11(.Some(d.clone()), "Developer/mounted", ["mounted filesystem boundary"]), "Discovery records excluded mount path with plain-language reason", "")
+            check(mut state, any_exclusion11(.Some(d.clone()), "nested-mount", ["mounted filesystem boundary"]), "walker records excluded nested mount path", "")
+            check(mut state, any_exclusion11(.Some(d.clone()), "unknown-sub", ["device identity could not be determined"]), "walker records unknown-device exclusion (fail-closed)", "")
+            check(mut state, (dom_list(dom_get_or_null(d.clone(), "errors")) ?? []).is_empty(), "excluded mounts are not errors", "")
+        }
+        .None => (),
+    }
+    print_line("== clean dry-run human output explains excluded paths ==")
+    let (r2, _) = fx11_run(binary.clone(), fx.clone(), ["clean", "--root", fx.root.clone(), "--category", "swift-build"], .Some(ov.clone()), .None, false, mut state)
+    check(mut state, r2.exit_code == 0, "clean dry-run (human) exits 0", "rc=${r2.exit_code}")
+    check(mut state, std.text.lower(r2.stdout.clone()).contains("excluded"), "human dry-run has excluded section", "")
+    check(mut state, r2.stdout.contains("mounted filesystem boundary"), "human dry-run explains mount exclusion", "")
+    check(mut state, r2.stdout.contains("device identity could not be determined"), "human dry-run explains unknown-device fail-closed exclusion", "")
+    check(mut state, std.text.lower(r2.stdout.clone()).contains("excluded") && r2.stdout.contains("not counted in totals"), "human dry-run says excluded paths are not counted in totals", "")
+    let (r3, data3) = fx11_run(binary.clone(), fx.clone(), ["clean", "--json", "--root", fx.root.clone(), "--category", "swift-build"], .Some(ov.clone()), .None, true, mut state)
+    check(mut state, r3.exit_code == 0 && data3.is_some() && dom_str(dom_get_or_null(data3.clone() ?? .Null, "mode")) == .Some("dry-run"), "clean --json dry-run reports excluded paths", "")
+    match data3.clone() {
+        .Some(d) => {
+            check(mut state, has_exclusion11(.Some(d.clone()), "Developer/mounted", ["mounted filesystem boundary"]) && any_exclusion11(.Some(d.clone()), "unknown-sub", ["device identity"]), "dry-run JSON carries excluded mount + unknown-device paths", "")
+            check(mut state, dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(0i64), "dry-run freed_bytes 0", "")
+        }
+        .None => (),
+    }
+    if keep_fixtures { kept.push(fx.root_dir.clone()) } else { fx11_cleanup(fx.clone()) }
+
+    // ---- CoreDevice ----
+    print_line("== CoreDevice never a candidate, even with mount detection forced failing ==")
+    let (fx, mounted, nested_mount, unknown_sub) = make_standard_fixture11()
+    let home_dev = stat_dev_h(fx.home.clone())
+    let phantom_sentinel = "${fx.device_fs}/Phantom/.build/Sentinel/phantom.bin"
+    let phantom_dir = "${fx.device_fs}/Phantom/.build/Sentinel"
+    let real_build = "${fx.root}/app/.build"
+    let root_dev2 = stat_dev_h(fx.root.clone())
+    let other2 = root_dev2 + 1000001u64
+    for (label, value) in [("mount-detection-agrees (same device id)", "${home_dev}"), ("device-identity-unknown", "unknown")] {
+        let ov = override_string11([(fx.core_device.clone(), value.clone()), (mounted.clone(), "${other2}"), (nested_mount.clone(), "${other2 + 1u64}"), (unknown_sub.clone(), "unknown")])
+        let (r, data) = fx11_run(binary.clone(), fx.clone(), ["scan", "--json", "--root", fx.home.clone(), "--category", "swift-build", "--include-global-caches"], .Some(ov.clone()), .None, true, mut state)
+        check(mut state, r.exit_code == 0, "CoreDevice scan exits 0 (${label})", "rc=${r.exit_code} err=${r.stderr}")
+        check(mut state, data.is_some(), "CoreDevice scan JSON parsed (${label})", "")
+        match data.clone() {
+            .Some(d) => {
+                let has_cd_item = false
+                for it in items_list_of(d.clone()) {
+                    let p = item_str(it.clone(), "path")
+                    if p.contains("CoreDevice") || p.contains("DeviceFS") { has_cd_item = true }
+                }
+                check(mut state, !has_cd_item, "CoreDevice/DeviceFS absent from candidates (${label})", "")
+                let cd_noted = false
+                for e in exclusions11(.Some(d.clone())) {
+                    if item_str(e.clone(), "path").contains("CoreDevice") { cd_noted = true }
+                }
+                check(mut state, cd_noted, "CoreDevice path noted as excluded (${label})", "")
+                check(mut state, any_exclusion11(.Some(d.clone()), "CoreDevice", ["paired-device mount", "not Mac disk", "excluded"]), "CoreDevice exclusion has plain-language reason (${label})", "")
+                let summ = dom_get_or_null(d.clone(), "summary")
+                check(mut state, (dom_u64(dom_get_or_null(summ.clone(), "total_bytes")) ?? 999999999u64) < 512u64 * 1024u64, "phantom CoreDevice bytes absent from total_bytes (${label})", "")
+                check(mut state, (dom_u64(dom_get_or_null(summ.clone(), "reclaimable_bytes")) ?? 999999999u64) < 512u64 * 1024u64, "phantom CoreDevice bytes absent from reclaimable_bytes (${label})", "")
+                check(mut state, (dom_list(dom_get_or_null(d.clone(), "errors")) ?? []).is_empty(), "DeviceFS unreadable nested tree was never walked (${label})", "")
+            }
+            .None => (),
+        }
+    }
+    print_line("== CoreDevice apply never deletes; explicit selection refused ==")
+    let ov_cd = override_string11([(fx.core_device.clone(), "${home_dev}"), (mounted.clone(), "${other2}"), (nested_mount.clone(), "${other2 + 1u64}"), (unknown_sub.clone(), "unknown")])
+    let (r_sel, d_sel) = fx11_run(binary.clone(), fx.clone(), ["clean", "--json", "--apply", "--permanent", "--root", fx.home.clone(), "--category", "swift-build", "--include-global-caches", "--path", "${phantom_dir}/phantom.o"], .Some(ov_cd.clone()), .None, true, mut state)
+    check(mut state, r_sel.exit_code == 1, "CoreDevice selection apply exits 1 (refused)", "rc=${r_sel.exit_code}")
+    check(mut state, exists_lp(phantom_sentinel.clone()), "CoreDevice phantom sentinel survives selection apply", "")
+    match d_sel.clone() {
+        .Some(d) => {
+            let refused_msg = false
+            for e in dom_list(dom_get_or_null(d.clone(), "errors")) ?? [] {
+                let m = item_str(e.clone(), "message")
+                if m.contains("not discovered as a candidate") || std.text.lower(m.clone()).contains("refused") { refused_msg = true }
+            }
+            check(mut state, refused_msg, "CoreDevice selection refused per-item", "")
+            let any_deleted_cd = false
+            for it in items_list_of(d.clone()) {
+                if item_deleted(it.clone()) == .Some(true) && item_str(it.clone(), "path").contains("CoreDevice") { any_deleted_cd = true }
+            }
+            check(mut state, !any_deleted_cd, "no CoreDevice item marked deleted", "")
+        }
+        .None => (),
+    }
+    let (r_apply, d_apply) = fx11_run(binary.clone(), fx.clone(), ["clean", "--json", "--apply", "--permanent", "--root", fx.home.clone(), "--category", "swift-build", "--include-global-caches"], .Some(ov_cd.clone()), .None, true, mut state)
+    check(mut state, r_apply.exit_code == 0, "legacy apply exits 0", "rc=${r_apply.exit_code} err=${r_apply.stderr}")
+    check(mut state, exists_lp(phantom_sentinel.clone()), "CoreDevice phantom sentinel survives legacy apply", "")
+    check(mut state, exists_lp(phantom_dir.clone()), "CoreDevice phantom directory survives legacy apply", "")
+    check(mut state, !exists_lp(real_build.clone()), "real fixture .build was deleted by legacy apply", "")
+    match d_apply.clone() {
+        .Some(d) => {
+            let has_cd_item = false
+            for it in items_list_of(d.clone()) {
+                if item_str(it.clone(), "path").contains("CoreDevice") { has_cd_item = true }
+            }
+            check(mut state, !has_cd_item, "CoreDevice absent from apply item list", "")
+            check(mut state, has_exclusion11(.Some(d.clone()), "CoreDevice", ["paired-device mount"]), "apply JSON notes CoreDevice excluded", "")
+        }
+        .None => (),
+    }
+    print_line("== CoreDevice / DeviceFS roots refused ==")
+    let (r_root, d_root) = fx11_run(binary.clone(), fx.clone(), ["scan", "--json", "--root", fx.device_fs.clone(), "--category", "swift-build"], .Some(ov_cd.clone()), .None, true, mut state)
+    check(mut state, r_root.exit_code == 1, "scan root on CoreDevice/DeviceFS refused exit 1", "rc=${r_root.exit_code}")
+    match d_root.clone() {
+        .Some(d) => {
+            let names_cd = false
+            for e in dom_list(dom_get_or_null(d.clone(), "errors")) ?? [] {
+                if item_str(e.clone(), "message").contains("CoreDevice") { names_cd = true }
+            }
+            check(mut state, names_cd, "DeviceFS root refusal reason names CoreDevice", "")
+            check(mut state, items_list_of(d.clone()).is_empty() && dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "total_bytes")) == .Some(0i64), "refused DeviceFS root yields no items/totals", "")
+        }
+        .None => (),
+    }
+    let (r_base, d_base) = fx11_run(binary.clone(), fx.clone(), ["scan", "--json", "--root", fx.core_device.clone(), "--category", "swift-build"], .Some(ov_cd.clone()), .None, true, mut state)
+    check(mut state, r_base.exit_code == 0, "CoreDevice base dry-run exits 0", "rc=${r_base.exit_code}")
+    match d_base.clone() {
+        .Some(d) => {
+            check(mut state, items_list_of(d.clone()).is_empty(), "CoreDevice base scan yields no candidates", "")
+            check(mut state, dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "total_bytes")) == .Some(0i64), "CoreDevice base total_bytes 0", "")
+            check(mut state, has_exclusion11(.Some(d.clone()), "CoreDevice/DeviceFS", ["paired-device mount"]), "CoreDevice base notes DeviceFS excluded with plain reason", "")
+        }
+        .None => (),
+    }
+    if keep_fixtures { kept.push(fx.root_dir.clone()) } else { fx11_cleanup(fx.clone()) }
+
+    // ---- foreign root ----
+    print_line("== root-on-foreign-mount refused by default (scan + analyze) ==")
+    let (fx, mounted, nested_mount, unknown_sub) = make_standard_fixture11()
+    let _ = (mounted, nested_mount, unknown_sub)
+    let root_dev3 = stat_dev_h(fx.root.clone())
+    let other3 = root_dev3 + 2000001u64
+    let ov_f = override_string11([(fx.root.clone(), "${other3}")])
+    let (r, data) = fx11_run(binary.clone(), fx.clone(), ["scan", "--json", "--root", fx.root.clone(), "--category", "swift-build"], .Some(ov_f.clone()), .None, true, mut state)
+    check(mut state, r.exit_code == 1, "foreign-mount root scan refused exit 1", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => {
+            check(mut state, items_list_of(d.clone()).is_empty(), "foreign-mount root scan yields no items", "")
+            let summ = dom_get_or_null(d.clone(), "summary")
+            check(mut state, dom_i64(dom_get_or_null(summ.clone(), "total_bytes")) == .Some(0i64) && dom_i64(dom_get_or_null(summ.clone(), "reclaimable_bytes")) == .Some(0i64), "foreign-mount root scan totals 0", "")
+            let msg_ok = false
+            for e in dom_list(dom_get_or_null(d.clone(), "errors")) ?? [] {
+                let m = item_str(e.clone(), "message")
+                if m.contains("foreign mount") && m.contains("refusing root") { msg_ok = true }
+            }
+            check(mut state, msg_ok, "foreign-mount root clear refusal reason", "")
+        }
+        .None => (),
+    }
+    let (r_h, _) = fx11_run(binary.clone(), fx.clone(), ["clean", "--root", fx.root.clone(), "--category", "swift-build"], .Some(ov_f.clone()), .None, false, mut state)
+    check(mut state, r_h.exit_code == 1 && std.text.lower("${r_h.stdout}${r_h.stderr}".clone()).contains("foreign mount"), "human output explains foreign-mount root refusal", "")
+    let ov_unknown = override_string11([(fx.root.clone(), "unknown")])
+    let (r_u, d_u) = fx11_run(binary.clone(), fx.clone(), ["scan", "--json", "--root", fx.root.clone(), "--category", "swift-build"], .Some(ov_unknown.clone()), .None, true, mut state)
+    check(mut state, r_u.exit_code == 1, "unknown-root-device scan refused exit 1", "rc=${r_u.exit_code}")
+    match d_u.clone() {
+        .Some(d) => {
+            let msg_ok = false
+            for e in dom_list(dom_get_or_null(d.clone(), "errors")) ?? [] {
+                if item_str(e.clone(), "message").contains("device identity could not be determined") { msg_ok = true }
+            }
+            check(mut state, msg_ok, "unknown-root-device refusal is fail-closed and clear", "")
+        }
+        .None => (),
+    }
+    let (r_a, d_a) = fx11_run(binary.clone(), fx.clone(), ["analyze", "--json", "--root", fx.root.clone()], .Some(ov_f.clone()), .None, true, mut state)
+    check(mut state, r_a.exit_code == 1, "foreign-mount analyze target refused exit 1", "rc=${r_a.exit_code}")
+    match d_a.clone() {
+        .Some(d) => {
+            check(mut state, dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "total_bytes")) == .Some(0i64), "refused analyze total_bytes 0", "")
+            let msg_ok = false
+            for e in dom_list(dom_get_or_null(d.clone(), "errors")) ?? [] {
+                let m = item_str(e.clone(), "message")
+                if m.contains("foreign mount") && m.contains("refusing analyze target") { msg_ok = true }
+            }
+            check(mut state, msg_ok, "analyze foreign-mount refusal reason clear", "")
+        }
+        .None => (),
+    }
+    if keep_fixtures { kept.push(fx.root_dir.clone()) } else { fx11_cleanup(fx.clone()) }
+
+    // ---- optimize ----
+    print_line("== optimize: fail-closed device boundary + deletion-time recheck ==")
+    let fx = fx11_new()
+    let home_dev4 = stat_dev_h(fx.home.clone())
+    let font_target = "${fx.home}/Library/Caches/com.apple.FontRegistry"
+    let font_file = "${font_target}/font.cache"
+    write_big(font_file.clone(), "f", 8192i64)
+    age_tree_old_h(fx.home.clone(), std.time.wall_ns() / 1000000000i64 - 40i64 * 86400i64)
+    let other4 = home_dev4 + 3000001u64
+    let ov_o = override_string11([(font_target.clone(), "${other4}")])
+    let (r, data) = fx11_run(binary.clone(), fx.clone(), ["optimize", "clear-font-caches", "--json"], .Some(ov_o.clone()), .None, true, mut state)
+    check(mut state, r.exit_code == 0, "optimize cross-device dry-run exits 0 (skipped target)", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => {
+            for t in dom_list(dom_get_or_null(d.clone(), "targets")) ?? [] {
+                if item_str(t.clone(), "path").ends_with("com.apple.FontRegistry") {
+                    check(mut state, dom_str(dom_get_or_null(t.clone(), "action")) == .Some("skipped") && dom_bool(dom_get_or_null(t.clone(), "safe")) == .Some(false), "optimize cross-device target skipped", "")
+                    let reason = item_str(t.clone(), "reason")
+                    check(mut state, reason.contains("crosses a mount point") || reason.contains("device identity"), "optimize cross-device refusal reason explicit", reason.clone())
+                }
+            }
+            check(mut state, dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(0i64), "optimize dry-run freed 0", "")
+        }
+        .None => (),
+    }
+    let ov_unknown_o = override_string11([(font_target.clone(), "unknown")])
+    let (r_u, d_u) = fx11_run(binary.clone(), fx.clone(), ["optimize", "clear-font-caches", "--json"], .Some(ov_unknown_o.clone()), .None, true, mut state)
+    match d_u.clone() {
+        .Some(d) => {
+            for t in dom_list(dom_get_or_null(d.clone(), "targets")) ?? [] {
+                if item_str(t.clone(), "path").ends_with("com.apple.FontRegistry") {
+                    check(mut state, r_u.exit_code == 0 && dom_str(dom_get_or_null(t.clone(), "action")) == .Some("skipped") && item_str(t.clone(), "reason").contains("device identity"), "optimize unknown-device target skipped fail-closed", "")
+                }
+            }
+        }
+        .None => (),
+    }
+    let (r_re, d_re) = fx11_run(binary.clone(), fx.clone(), ["optimize", "clear-font-caches", "--json", "--apply"], .None, .Some(ov_o.clone()), true, mut state)
+    check(mut state, r_re.exit_code == 1, "optimize deletion-time device flip exits 1", "rc=${r_re.exit_code}")
+    check(mut state, exists_lp(font_file.clone()), "optimize deletion-time device flip preserves target file", "")
+    match d_re.clone() {
+        .Some(d) => {
+            for t in dom_list(dom_get_or_null(d.clone(), "targets")) ?? [] {
+                if item_str(t.clone(), "path").ends_with("com.apple.FontRegistry") {
+                    check(mut state, dom_str(dom_get_or_null(t.clone(), "action")) == .Some("skipped") && dom_bool(dom_get_or_null(t.clone(), "deleted")) == .Some(false), "optimize deletion-time flip target skipped/not deleted", "")
+                    check(mut state, item_str(t.clone(), "reason").contains("re-check refused"), "optimize deletion-time refusal names re-check", "")
+                }
+            }
+            check(mut state, dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(0i64), "optimize flip freed 0", "")
+        }
+        .None => (),
+    }
+    if keep_fixtures { kept.push(fx.root_dir.clone()) } else { fx11_cleanup(fx.clone()) }
+
+    // ---- deletion recheck ----
+    print_line("== clean --apply: deletion-time device change / unknown identity refused ==")
+    let fx = fx11_new()
+    let item = "${fx.root}/old.xcresult"
+    let item_file = "${item}/result.bin"
+    write_big(item_file.clone(), "x", 16384i64)
+    age_tree_old_h(fx.home.clone(), std.time.wall_ns() / 1000000000i64 - 40i64 * 86400i64)
+    let (r, data) = fx11_run(binary.clone(), fx.clone(), ["scan", "--json", "--root", fx.root.clone(), "--category", "xcresult"], .None, .None, true, mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "baseline xcresult scan exits 0", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => {
+            let found_safe = false
+            for it in items_list_of(d.clone()) {
+                if item_str(it.clone(), "path") == item && item_safe(it.clone()) { found_safe = true }
+            }
+            check(mut state, found_safe, "baseline xcresult is safe", "")
+        }
+        .None => (),
+    }
+    let item_dev = stat_dev_h(item.clone())
+    let other5 = item_dev + 4000001u64
+    for (label, value) in [("different-device", "${other5}"), ("unknown-device", "unknown")] {
+        let re_ov = override_string11([(item.clone(), value.clone())])
+        let (ra, da) = fx11_run(binary.clone(), fx.clone(), ["clean", "--json", "--apply", "--permanent", "--root", fx.root.clone(), "--category", "xcresult", "--path", item.clone()], .None, .Some(re_ov.clone()), true, mut state)
+        check(mut state, ra.exit_code == 1, "deletion-time ${label} flip apply exits 1", "rc=${ra.exit_code}")
+        check(mut state, exists_lp(item_file.clone()), "deletion-time ${label} flip preserves item file", "")
+        match da.clone() {
+            .Some(d) => {
+                let not_deleted = false
+                for it in items_list_of(d.clone()) {
+                    if item_str(it.clone(), "path") == item && item_deleted(it.clone()) == .Some(false) { not_deleted = true }
+                }
+                check(mut state, not_deleted, "deletion-time ${label} flip marks item not deleted", "")
+                let msg_ok = false
+                for e in dom_list(dom_get_or_null(d.clone(), "errors")) ?? [] {
+                    let m = item_str(e.clone(), "message")
+                    if m.contains("skipped at deletion time") && (m.contains("mounted filesystem boundary") || m.contains("device identity")) { msg_ok = true }
+                }
+                check(mut state, msg_ok, "deletion-time ${label} flip reports device refusal", "")
+                check(mut state, dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(0i64), "deletion-time ${label} flip freed 0", "")
+            }
+            .None => (),
+        }
+    }
+    let (rb, db) = fx11_run(binary.clone(), fx.clone(), ["clean", "--json", "--apply", "--permanent", "--root", fx.root.clone(), "--category", "xcresult", "--path", item.clone()], .None, .None, true, mut state)
+    check(mut state, rb.exit_code == 0 && !exists_lp(item.clone()), "baseline apply deletes fixture xcresult when recheck passes", "rc=${rb.exit_code}")
+    let _ = db
+    if keep_fixtures { kept.push(fx.root_dir.clone()) } else { fx11_cleanup(fx.clone()) }
+
+    // ---- analyze ----
+    print_line("== analyze: mount boundary + CoreDevice exclusion reporting ==")
+    let fx = fx11_new()
+    let target = "${fx.home}/target"
+    write_big("${target}/real.bin", "r", 16384i64)
+    let mounted_a = "${target}/mounted"
+    write_big("${mounted_a}/big.bin", "m", 2097152i64)
+    let unknown_a = "${target}/unknown"
+    write_big("${unknown_a}/big2.bin", "u", 2097152i64)
+    write_big("${fx.device_fs}/Phantom/big.bin", "p", 2097152i64)
+    age_tree_old_h(fx.home.clone(), std.time.wall_ns() / 1000000000i64 - 40i64 * 86400i64)
+    let root_dev_a = stat_dev_h(target.clone())
+    let other_a = root_dev_a + 5000001u64
+    let ov_a = override_string11([(mounted_a.clone(), "${other_a}"), (unknown_a.clone(), "unknown")])
+    let (r, data) = fx11_run(binary.clone(), fx.clone(), ["analyze", "--json", "--root", target.clone(), "--top", "50", "--depth", "5"], .Some(ov_a.clone()), .None, true, mut state)
+    check(mut state, r.exit_code == 0, "analyze boundary tree exits 0", "rc=${r.exit_code} err=${r.stderr}")
+    match data.clone() {
+        .Some(d) => {
+            let summ = dom_get_or_null(d.clone(), "summary")
+            check(mut state, (dom_u64(dom_get_or_null(summ.clone(), "total_bytes")) ?? 999999999u64) < 512u64 * 1024u64, "analyze total_bytes excludes mounted + unknown-device files", "")
+            check(mut state, has_exclusion11(.Some(d.clone()), "target/mounted", ["mounted filesystem boundary"]), "analyze notes mounted child excluded", "")
+            check(mut state, has_exclusion11(.Some(d.clone()), "target/unknown", ["device identity could not be determined"]), "analyze notes unknown-device child excluded fail-closed", "")
+            check(mut state, (dom_list(dom_get_or_null(d.clone(), "errors")) ?? []).is_empty(), "analyze exclusions are not errors", "")
+        }
+        .None => (),
+    }
+    let (rh, _) = fx11_run(binary.clone(), fx.clone(), ["analyze", "--root", target.clone()], .Some(ov_a.clone()), .None, false, mut state)
+    check(mut state, rh.exit_code == 0 && rh.stdout.contains("excluded:") && rh.stdout.contains("mounted filesystem boundary"), "analyze human output explains excluded mount", "")
+    print_line("== analyze: CoreDevice excluded even when mount detection is forced to agree ==")
+    let home_dev_a = stat_dev_h(fx.home.clone())
+    let ovc = override_string11([(fx.core_device.clone(), "${home_dev_a}"), (mounted_a.clone(), "${other_a}"), (unknown_a.clone(), "unknown")])
+    let (rc, dc) = fx11_run(binary.clone(), fx.clone(), ["analyze", "--json", "--root", fx.home.clone(), "--top", "50", "--depth", "6"], .Some(ovc.clone()), .None, true, mut state)
+    check(mut state, rc.exit_code == 0, "analyze home with CoreDevice override exits 0", "rc=${rc.exit_code}")
+    match dc.clone() {
+        .Some(d) => {
+            check(mut state, (dom_u64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "total_bytes")) ?? 999999999u64) < 512u64 * 1024u64, "analyze home total_bytes excludes phantom CoreDevice big file", "")
+            check(mut state, any_exclusion11(.Some(d.clone()), "CoreDevice", ["paired-device mount", "not Mac disk", "excluded"]), "analyze notes CoreDevice excluded with plain-language reason", "")
+            check(mut state, (dom_list(dom_get_or_null(d.clone(), "errors")) ?? []).is_empty(), "analyze never descended into unreadable phantom tree", "")
+        }
+        .None => (),
+    }
+    let (rd, dd) = fx11_run(binary.clone(), fx.clone(), ["analyze", "--json", "--root", fx.device_fs.clone()], .Some(ovc.clone()), .None, true, mut state)
+    check(mut state, rd.exit_code == 1, "analyze target on CoreDevice/DeviceFS refused exit 1", "rc=${rd.exit_code}")
+    match dd.clone() {
+        .Some(d) => {
+            let names_cd = false
+            for e in dom_list(dom_get_or_null(d.clone(), "errors")) ?? [] {
+                if item_str(e.clone(), "message").contains("CoreDevice") { names_cd = true }
+            }
+            check(mut state, names_cd, "analyze DeviceFS refusal names CoreDevice", "")
+        }
+        .None => (),
+    }
+    let (rb, db) = fx11_run(binary.clone(), fx.clone(), ["analyze", "--json", "--root", fx.core_device.clone()], .Some(ovc.clone()), .None, true, mut state)
+    check(mut state, rb.exit_code == 0, "analyze CoreDevice base exits 0 (excluded note, no walk)", "rc=${rb.exit_code}")
+    match db.clone() {
+        .Some(d) => {
+            check(mut state, dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "total_bytes")) == .Some(0i64), "analyze CoreDevice base total_bytes 0", "")
+            check(mut state, any_exclusion11(.Some(d.clone()), "CoreDevice", ["paired-device mount"]), "analyze CoreDevice base notes exclusion", "")
+        }
+        .None => (),
+    }
+    if keep_fixtures { kept.push(fx.root_dir.clone()) } else { fx11_cleanup(fx.clone()) }
+
+    // ---- production probe ----
+    match production.clone() {
+        .Some(prod) => {
+            print_line("== production build ignores device seams (probe) ==")
+            print_line("production binary: ${prod}")
+            let fx = fx11_new()
+            let item = "${fx.root}/old.xcresult"
+            write_big("${item}/result.bin", "z", 8192i64)
+            age_tree_old_h(fx.home.clone(), std.time.wall_ns() / 1000000000i64 - 40i64 * 86400i64)
+            let root_dev_p = stat_dev_h(fx.root.clone())
+            let ov_p = override_string11([(fx.root.clone(), "${root_dev_p + 6000001u64}")])
+            let (rp, dp) = fx11_run(prod.clone(), fx.clone(), ["scan", "--json", "--root", fx.root.clone(), "--category", "xcresult"], .Some(ov_p.clone()), .None, true, mut state)
+            check(mut state, rp.exit_code == 0 && dp.is_some(), "production scan ignores foreign-root seam override", "rc=${rp.exit_code}")
+            match dp.clone() {
+                .Some(d) => {
+                    let found_safe = false
+                    for it in items_list_of(d.clone()) {
+                        if item_str(it.clone(), "path") == item && item_safe(it.clone()) { found_safe = true }
+                    }
+                    check(mut state, found_safe, "production scan still discovers fixture item", "")
+                    check(mut state, (dom_list(dom_get_or_null(d.clone(), "errors")) ?? []).is_empty(), "production scan has no seam-induced refusal", "")
+                }
+                .None => (),
+            }
+            let (rs, ds) = fx11_run(binary.clone(), fx.clone(), ["scan", "--json", "--root", fx.root.clone(), "--category", "xcresult"], .Some(ov_p.clone()), .None, true, mut state)
+            check(mut state, rs.exit_code == 1, "seam binary refuses same foreign-root override (control)", "rc=${rs.exit_code}")
+            let _ = ds
+            let item_dev_p = stat_dev_h(item.clone())
+            let re_p = override_string11([(item.clone(), "${item_dev_p + 6100001u64}")])
+            let (rap, dap) = fx11_run(prod.clone(), fx.clone(), ["clean", "--json", "--apply", "--permanent", "--root", fx.root.clone(), "--category", "xcresult", "--path", item.clone()], .None, .Some(re_p.clone()), true, mut state)
+            check(mut state, rap.exit_code == 0 && !exists_lp(item.clone()), "production apply ignores recheck seam and deletes fixture item", "rc=${rap.exit_code}")
+            let _ = dap
+            if keep_fixtures { kept.push(fx.root_dir.clone()) } else { fx11_cleanup(fx.clone()) }
+        }
+        .None => (),
+    }
+
+    if keep_fixtures {
+        print_line("fixtures kept: ${join_args(kept.clone())}")
+    }
+    finish(mut state, "MOUNT GUARD CONTRACT TESTS FAILED:", "MOUNT GUARD CONTRACT TESTS PASSED (simulated device-id boundaries)")
+}
