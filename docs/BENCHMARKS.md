@@ -195,3 +195,42 @@ the SPEC must be amended first:
 9. **Argument parsing** is hand-rolled (no ArgumentParser dependency) so the
    package builds offline with zero external dependencies; exit-code and
    unknown-flag/category semantics match SPEC.
+
+## Blood v2 head-to-head (2026-12-22, Phase 2)
+
+Blood 0.0.19 port in `implementations/blood/` (pure Blood, no C++ walker,
+`std.os.lstat` blocks accounting, sequential walk + sequential git
+prewarm). Same fixture, machine, and harness as above (Apple M1 Max,
+macOS 27.0.1, medium fixture regenerated 2026-12-22: 136,400 generated
+files). Warm cache, 10 runs, built-in timing loop (no hyperfine here):
+
+| Benchmark | Swift v1 (min/med/mean) | Blood v2 (min/med/mean) | Notes |
+|---|---|---|---|
+| `scour scan --json --include-global-caches` | 1057.7 / 1091.5 / 1089.3 ms | 1475.4 / 1667.6 / 1749.9 ms | Blood ~1.4× slower |
+| `scour --version` (cold start) | 9.1 / 9.6 / 9.6 ms | 6.8 / 7.3 / 7.3 ms | Blood faster |
+| `du -s` fixture home (baseline) | 294.9 / 301.1 / 301.3 ms | 288.9 / 299.1 / 308.4 ms | same machine state |
+| Peak RSS (one full scan) | 17,448,960 B (~16.6 MiB) | 5,619,712 B (~5.4 MiB) | Blood ~⅓ |
+| Release binary size | 879,016 B | 1,295,960 B | Blood larger (runtime+std) |
+
+Correctness before speed: the Blood binary passes **all 12 contract
+suites** (5,572 checks: main 3721, 05: 307, 06: 190, 07: 322, 08: 676,
+09: 137, 10: 178, 11: 105, 12: 81) against the same fixtures with the
+fixture-seams entry (`scour.Seams.Fixture`, the Blood equivalent of
+Swift's `-DSCOUR_TEST_SEAMS` gate; production ignores `SCOUR_*` env).
+
+Where Blood time goes: profiling with `SCOUR_GIT=/bin/true` showed git
+subprocess time is not the gap; the sequential `lstat` walker (vs the
+C++ `getattrlistbulk` + thread-pool walker) and sequential discovery
+dominate. Known next optimizations, in expected-value order:
+
+1. Parallel walker via `std.tasks` scoped forks (directory-stealing),
+   preserving deterministic output ordering (items are path-sorted;
+   error/excluded lists must be merged deterministically).
+2. `getattrlistbulk` via Blood FFI `extern service` if (1) is not enough.
+3. Parallel git prewarm via `std.sys.run_batch` (small win here;
+   matters more on repo-dense roots, and removes the `status`
+   400 ms-budget flake risk under load).
+
+Ergonomics: Blood engine is ~5,900 LOC of `.blood` in a single package
+with zero dependencies (`blood build --release`, no SwiftPM/C++ toolchain
+steps) vs Swift+C++ two-target build.
