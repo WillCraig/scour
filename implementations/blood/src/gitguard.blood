@@ -1,0 +1,122 @@
+namespace scour
+
+pub struct GitVerdict {
+    pub ok: bool,
+    pub reason: str,
+}
+
+pub struct TrackedVerdict {
+    pub clear: bool,
+    pub reason: str,
+}
+
+priv fn git_run(git: str, repo: str, tail: Vec<str>) -> CommandResult needs { std.sys.Process } {
+    let mut_args: Vec<str> = ["-C", repo.clone()]
+    for a in tail { mut_args.push(a.clone()) }
+    run_command(git, mut_args, 10.0)
+}
+
+priv fn trim_nonempty(s: str) -> bool {
+    !s.trim().is_empty()
+}
+
+/// Full repo-wide git guard (whole-checkout categories only): clean status
+/// (incl. untracked), no stash, has a remote, no unpushed commits.
+/// Any failure/timeout fails closed.
+pub fn git_evaluate(repo: str, git: Option<str>) -> GitVerdict needs { std.sys.Process } {
+    let git_str = match git {
+        .Some(g) => g,
+        .None => return GitVerdict { ok: false, reason: "git not available; failing closed" },
+    }
+    let status = git_run(git_str, repo, ["status", "--porcelain"])
+    if status.timed_out || status.exit_code != 0 {
+        return GitVerdict { ok: false, reason: "git status failed in ${repo}; failing closed" }
+    }
+    if trim_nonempty(status.stdout) {
+        return GitVerdict { ok: false, reason: "uncommitted or untracked changes in ${repo}" }
+    }
+    let stash = git_run(git_str, repo, ["stash", "list"])
+    if stash.timed_out || stash.exit_code != 0 {
+        return GitVerdict { ok: false, reason: "git stash list failed in ${repo}; failing closed" }
+    }
+    if trim_nonempty(stash.stdout) {
+        return GitVerdict { ok: false, reason: "stash entries exist in ${repo}" }
+    }
+    let remotes = git_run(git_str, repo, ["remote"])
+    if remotes.timed_out || remotes.exit_code != 0 {
+        return GitVerdict { ok: false, reason: "git remote failed in ${repo}; failing closed" }
+    }
+    if !trim_nonempty(remotes.stdout) {
+        return GitVerdict { ok: false, reason: "repository ${repo} has no remote; treated as unpushed" }
+    }
+    let unpushed = git_run(git_str, repo, ["rev-list", "--branches", "--not", "--remotes"])
+    if unpushed.timed_out || unpushed.exit_code != 0 {
+        return GitVerdict { ok: false, reason: "unpushed-commit check failed in ${repo}; failing closed" }
+    }
+    if trim_nonempty(unpushed.stdout) {
+        return GitVerdict { ok: false, reason: "unpushed commits in ${repo}" }
+    }
+    GitVerdict { ok: true, reason: "git state clean and pushed" }
+}
+
+/// Every enclosing repo root for `path` (dirs containing `.git`), nearest
+/// first, searching upward no higher than `home` (inclusive).
+pub fn enclosing_repos(path: str, home: str) -> Vec<str> needs { std.os.Libc } {
+    let repos: Vec<str> = []
+    let norm_home = ScourPaths.normalize(home)
+    let cur = ScourPaths.normalize(path)
+    loop (round: u64 = 0) {
+        if ScourPaths.exists("${cur}/.git") { repos.push(cur.clone()) }
+        if cur == norm_home || cur == "/" { break round }
+        let parent = ScourPaths.parent(cur)
+        if parent == cur { break round }
+        cur = parent
+        continue(round + 1)
+    }
+    repos
+}
+
+pub fn enclosing_repo(path: str, home: str) -> Option<str> needs { std.os.Libc } {
+    let repos = enclosing_repos(path, home)
+    if repos.is_empty() { .None } else { .Some(repos[0].clone()) }
+}
+
+pub fn git_check_tracked(repo: str, relative_path: str, git: Option<str>) -> TrackedVerdict needs { std.sys.Process } {
+    let git_str = match git {
+        .Some(g) => g,
+        .None => return TrackedVerdict { clear: false, reason: "git not available; cannot verify path is not git-tracked; failing closed" },
+    }
+    let mut_args: Vec<str> = ["-C", repo.clone(), "ls-files", "-z"]
+    if !relative_path.is_empty() {
+        mut_args.push("--")
+        mut_args.push(":(icase,literal)${relative_path}")
+    }
+    let result = run_command(git_str, mut_args, 10.0)
+    if result.timed_out || result.exit_code != 0 {
+        return TrackedVerdict { clear: false, reason: "git tracked-file check failed in ${repo}; failing closed" }
+    }
+    if !result.stdout.is_empty() {
+        return TrackedVerdict { clear: false, reason: "git-tracked files inside — not disposable (tracked in ${repo})" }
+    }
+    TrackedVerdict { clear: true, reason: "" }
+}
+
+pub fn git_check_untracked(repo: str, relative_path: str, git: Option<str>) -> TrackedVerdict needs { std.sys.Process } {
+    let git_str = match git {
+        .Some(g) => g,
+        .None => return TrackedVerdict { clear: false, reason: "git not available; cannot verify path contains no non-ignored untracked files; failing closed" },
+    }
+    let mut_args: Vec<str> = ["-C", repo.clone(), "status", "--porcelain=v1", "-z", "--untracked-files=all"]
+    if !relative_path.is_empty() {
+        mut_args.push("--")
+        mut_args.push(":(icase,literal)${relative_path}")
+    }
+    let result = run_command(git_str, mut_args, 10.0)
+    if result.timed_out || result.exit_code != 0 {
+        return TrackedVerdict { clear: false, reason: "git untracked-file check failed in ${repo}; failing closed" }
+    }
+    if !result.stdout.is_empty() {
+        return TrackedVerdict { clear: false, reason: "non-ignored untracked or modified files inside — not disposable (in ${repo})" }
+    }
+    TrackedVerdict { clear: true, reason: "" }
+}

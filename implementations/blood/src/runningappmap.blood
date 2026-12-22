@@ -1,0 +1,138 @@
+namespace scour
+
+// Shared process/argv matching for running-app refusal: enumerated
+// bundle-id/cache-name -> owner process tokens (verified 2026-12-19).
+// Exact keys take precedence over family prefixes. Unknown names get
+// the generic identity/token fallback in the caller, never this map.
+
+priv fn xcode_tokens() -> Vec<str> {
+    ["xcode", "xcodebuild", "xcbbuildservice", "swbbuildservice",
+     "sourcekitservice", "swift-frontend", "swiftc", "swift-build",
+     "swiftpm", "mcpbridge", "xctest", "debugserver"]
+}
+
+priv fn safari_tokens() -> Vec<str> {
+    ["safari", "webkit", "webcontent", "safariviewservice", "safebrowsing"]
+}
+
+priv fn chrome_tokens() -> Vec<str> {
+    ["google chrome", "chrome", "chromium", "chrome helper",
+     "chrome_crashpad", "googleupdater", "google software update"]
+}
+
+priv fn firefox_tokens() -> Vec<str> {
+    ["firefox", "firefoxdeveloperedition", "firefox nightly", "plugin-container"]
+}
+
+priv fn docker_tokens() -> Vec<str> {
+    ["docker", "docker desktop", "com.docker.", "vpnkit", "dockerd"]
+}
+
+priv fn jetbrains_tokens() -> Vec<str> {
+    ["jetbrains", "intellij", "idea", "pycharm", "webstorm", "goland",
+     "clion", "rider", "rubymine", "phpstorm", "datagrip",
+     "android studio", "fleet", "fsnotifier", "jcef_helper"]
+}
+
+priv fn toolbox_tokens() -> Vec<str> {
+    ["jetbrains toolbox", "jetbrains-toolbox", "jetbrains", "toolbox"]
+}
+
+priv fn simulator_tokens() -> Vec<str> {
+    ["simulator", "simulatortrampoline", "coresimulator",
+     "coresimulatorservice", "launchd_sim", "simctl"]
+}
+
+priv fn vscode_tokens() -> Vec<str> {
+    ["visual studio code", "code helper", "vscode", "code - insiders"]
+}
+
+/// Enumerated owner process tokens for a bundle id / cache directory
+/// name (lowercased match). Empty = unmapped (caller falls back).
+pub fn owner_tokens(name: str) -> Vec<str> {
+    let lower = std.text.lower(name)
+    match lower {
+        "com.apple.developertools" | "com.apple.dt.xcode"
+        | "com.apple.dt.xcode.itunessoftwareservice" | "com.apple.dt.xcodebuild"
+        | "com.apple.dt.xctest.tool" | "com.apple.dt.mcp-server"
+        | "com.apple.dt.mcpbridge" => return xcode_tokens(),
+        "com.apple.safari" | "com.apple.safari.safebrowsing" | "com.apple.webkit" => return safari_tokens(),
+        "com.google.chrome" | "com.google.chrome.canary" | "com.google.chrome.beta"
+        | "com.google.chrome.dev" | "com.google.chromium" | "org.chromium.chromium" => return chrome_tokens(),
+        "com.brave.browser" => return ["brave browser", "brave"],
+        "com.microsoft.edgemac" => return ["microsoft edge", "edge helper", "msedge"],
+        "com.vivaldi.vivaldi" => return ["vivaldi"],
+        "com.operasoftware.opera" => return ["opera"],
+        "company.thebrowser.browser" => return ["arc", "arc helper"],
+        "com.google.googleupdater" => return ["googleupdater", "google software update"],
+        "org.mozilla.firefox" | "org.mozilla.firefoxdeveloperedition"
+        | "org.mozilla.nightly" | "firefox" => return firefox_tokens(),
+        "com.docker.docker" | "docker desktop" | "docker-secrets-engine" => return docker_tokens(),
+        "jetbrains" => return jetbrains_tokens(),
+        "com.jetbrains.toolbox" => return toolbox_tokens(),
+        "com.apple.coresimulator" | "com.apple.iphonesimulator"
+        | "coresimulator" | "simulator" => return simulator_tokens(),
+        "com.microsoft.vscode" | "com.microsoft.vscodeinsiders" => return vscode_tokens(),
+        "com.todesktop.230313mzl4w4u92" | "cursor-compile-cache" => return ["cursor", "cursor helper"],
+        "com.tinyspeck.slackmacgap" => return ["slack", "slack helper"],
+        "com.anthropic.claudefordesktop" => return ["claude", "claude helper"],
+        "com.t3tools.t3code" => return ["t3 code", "t3 code (nightly)", "t3code"],
+        "com.electron.ollama" => return ["ollama", "ollama helper"],
+        "ai.opencode.desktop" => return ["opencode"],
+        "com.openai.codex" => return ["chatgpt"],
+        "com.anysphere.sand" => return ["grok bot", "grok bot helper"],
+        _ => (),
+    }
+    // Family prefixes (exact keys above take precedence).
+    if lower.starts_with("com.apple.developertools.") { return xcode_tokens() }
+    if lower.starts_with("com.apple.dt.xcode.") { return xcode_tokens() }
+    if lower.starts_with("com.apple.dt.") { return xcode_tokens() }
+    if lower.starts_with("com.apple.safari.") { return safari_tokens() }
+    if lower.starts_with("com.apple.webkit.") { return safari_tokens() }
+    if lower.starts_with("com.google.chrome.") { return chrome_tokens() }
+    if lower.starts_with("org.mozilla.firefox") { return firefox_tokens() }
+    if lower.starts_with("com.jetbrains.") { return jetbrains_tokens() }
+    if lower.starts_with("com.apple.coresimulator.") { return simulator_tokens() }
+    if lower.starts_with("com.docker.") { return docker_tokens() }
+    []
+}
+
+priv fn is_alnum_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+}
+
+/// True when `token` occurs in `line` (already lowercased) with
+/// alphanumeric boundaries at its alphanumeric ends.
+pub fn line_contains_token(line: str, token: str) -> bool {
+    if token.is_empty() { return false }
+    let lb: [u8] = line
+    let tb: [u8] = token
+    let require_before = is_alnum_byte(tb[0])
+    let require_after = is_alnum_byte(tb[tb.len() - 1])
+    let from: u64 = 0
+    loop (from: u64 = 0) {
+        let at = try { line.find_from(token, from)? } catch { std.NotFound {} => u64.MAX }
+        if at == u64.MAX { break false }
+        let end = at + tb.len()
+        let ok = true
+        if require_before && at > 0u64 && is_alnum_byte(lb[at - 1]) { ok = false }
+        if require_after && end < lb.len() && is_alnum_byte(lb[end]) { ok = false }
+        if ok { break true }
+        from = at + 1
+        continue(from)
+    }
+}
+
+test "owner tokens" {
+    assert owner_tokens("com.apple.DeveloperTools").contains("xcode")
+    assert owner_tokens("com.docker.docker").contains("docker")
+    assert owner_tokens("com.unknown.thing").is_empty()
+    assert owner_tokens("com.apple.dt.Something").contains("swiftc")
+}
+
+test "line contains token boundaries" {
+    assert line_contains_token("/applications/xcode.app/contents/macos/xcode", "xcode")
+    assert !line_contains_token("/usr/bin/xcodegen", "xcode")
+    assert line_contains_token("google chrome helper", "chrome")
+    assert !line_contains_token("chromium", "chrome")
+}

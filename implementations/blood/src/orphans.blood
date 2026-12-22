@@ -1,0 +1,443 @@
+namespace scour
+
+/// Orphan app leftovers (issue #6): NOT an uninstaller. Only direct
+/// children of five enumerated Library locations whose owning bundle id
+/// is provably absent from /Applications and ~/Applications. Fail-closed
+/// throughout; see SPEC.md.
+pub fn orphan_enumerated_bases(home: str) -> Vec<str> {
+    [
+        "${home}/Library/Application Support",
+        "${home}/Library/Caches",
+        "${home}/Library/Preferences",
+        "${home}/Library/Containers",
+        "${home}/Library/LaunchAgents",
+    ]
+}
+
+pub fn orphan_is_direct_child(path: str, home: str) -> bool {
+    let p = ScourPaths.normalize(path)
+    for base in orphan_enumerated_bases(home) {
+        if ScourPaths.parent(p) == ScourPaths.normalize(base) { return true }
+    }
+    false
+}
+
+pub fn orphan_is_bundle_id_shaped(name: str) -> bool {
+    if !name.contains(".") || name.contains(" ") { return false }
+    let parts = name.split(".")
+    if parts.len() < 2u64 { return false }
+    for part in parts {
+        if part.is_empty() { return false }
+        let bytes: [u8] = part
+        for b in bytes {
+            let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8
+            if !ok { return false }
+        }
+    }
+    let first = parts[0]
+    if first.len() < 2u64 { return false }
+    let fb: [u8] = first
+    for b in fb {
+        let alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if !alpha { return false }
+    }
+    true
+}
+
+pub struct OrphanInference {
+    pub is_bundle_id: bool,
+    pub raw_name: str,
+    pub bundle_id: Option<str>,
+    pub app_name: str,
+}
+
+pub fn orphan_inference(path: str, home: str) -> Option<OrphanInference> {
+    let p = ScourPaths.normalize(path)
+    if !orphan_is_direct_child(p, home) { return .None }
+    let parent = ScourPaths.parent(p)
+    let name = ScourPaths.basename(p)
+    if name.is_empty() || name.starts_with(".") { return .None }
+    let pref_parent = ScourPaths.normalize("${home}/Library/Preferences")
+    let launch_parent = ScourPaths.normalize("${home}/Library/LaunchAgents")
+    if parent == pref_parent || parent == launch_parent {
+        if std.text.lower(name).ends_with(".plist") {
+            name = name[0u64..name.len() - 6].clone()
+        }
+    }
+    if name.is_empty() || name.starts_with(".") { return .None }
+    if orphan_is_bundle_id_shaped(name) {
+        let parts = name.split(".")
+        let last = parts[parts.len() - 1].clone()
+        return .Some(OrphanInference { is_bundle_id: true, raw_name: name.clone(), bundle_id: .Some(name.clone()), app_name: last })
+    }
+    .Some(OrphanInference { is_bundle_id: false, raw_name: name.clone(), bundle_id: .None, app_name: name })
+}
+
+pub fn orphan_app_directories(home: str) -> Vec<str> needs { scour.Seams, std.sys.Env } {
+    match seam_env("SCOUR_TEST_APP_DIRS") {
+        .Some(raw) => {
+            let out: Vec<str> = []
+            for part in raw.split(":") {
+                out.push(ScourPaths.normalize(part))
+            }
+            out
+        }
+        .None => ["/Applications", "${home}/Applications"],
+    }
+}
+
+pub fn orphan_running_override() -> Option<Vec<str>> needs { scour.Seams, std.sys.Env } {
+    let raw = match seam_env("SCOUR_FAKE_RUNNING_APPS") {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let t = std.text.lower(part.trim())
+        if !t.is_empty() { out.push(t) }
+    }
+    .Some(out)
+}
+
+pub fn orphan_normalize_name(s: str) -> str {
+    std.text.lower(s.trim())
+}
+
+pub fn orphan_compact_name(s: str) -> str {
+    let lower = std.text.lower(s)
+    let bytes: [u8] = lower
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn orphan_names_related(a: str, b: str) -> bool {
+    let ca = orphan_compact_name(a)
+    let cb = orphan_compact_name(b)
+    if ca.len() < 3u64 || cb.len() < 3u64 { return false }
+    if ca == cb { return true }
+    if ca.contains(cb) || cb.contains(ca) { return true }
+    let ta = split_name_tokens(a)
+    let tb = split_name_tokens(b)
+    for t in ta {
+        if t.len() >= 3u64 && tb.contains(t) { return true }
+    }
+    false
+}
+
+priv fn split_name_tokens(s: str) -> Vec<str> {
+    let lower = std.text.lower(s)
+    let bytes: [u8] = lower
+    let out: Vec<str> = []
+    let start: u64 = u64.MAX
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let sep = b == 32u8 || b == 45u8 || b == 95u8 || b == 46u8
+        if sep {
+            if start != u64.MAX {
+                out.push(lower[start..i].clone())
+                start = u64.MAX
+            }
+        } else if start == u64.MAX {
+            start = i
+        }
+    }
+    if start != u64.MAX { out.push(lower[start..bytes.len()].clone()) }
+    out
+}
+
+pub fn orphan_bundle_ids_related(a: str, b: str) -> bool {
+    let la = std.text.lower(a)
+    let lb = std.text.lower(b)
+    if la == lb { return true }
+    la.starts_with("${lb}.") || lb.starts_with("${la}.")
+}
+
+pub struct OrphanAppInfo {
+    pub bundle_id: Option<str>,
+    pub display_name: str,
+    pub names: Set<str>,
+}
+
+pub struct OrphanInventory {
+    pub apps: Vec<OrphanAppInfo>,
+    pub running_ids: Set<str>,
+    pub running_name_list: Vec<str>,
+    pub running_names: Set<str>,
+    pub complete: bool,
+    pub incomplete_reason: Option<str>,
+    pub saw_app_directory: bool,
+}
+
+pub fn orphan_build_inventory(home: str, mut running: RunningAppsProvider) -> OrphanInventory needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Process, scour.ScourProc } {
+    let inv = OrphanInventory {
+        apps: [],
+        running_ids: Set.new(),
+        running_name_list: [],
+        running_names: Set.new(),
+        complete: true,
+        incomplete_reason: .None,
+        saw_app_directory: false,
+    }
+    for dir in orphan_app_directories(home) {
+        let st_mode = ScourPaths.mode_of(dir)
+        if st_mode == 0u16 { continue }
+        if (st_mode & S_IFMT) != S_IFDIR {
+            inv.complete = false
+            inv.incomplete_reason = .Some("app directory ${dir} is not a regular directory")
+            continue
+        }
+        if ScourPaths.is_symlink(dir) {
+            inv.complete = false
+            inv.incomplete_reason = .Some("app directory ${dir} is a symlink")
+            continue
+        }
+        inv.saw_app_directory = true
+        // Stack of (path, depth); never descend into .app bundles.
+        let stack_paths: Vec<str> = [dir.clone()]
+        let stack_depths: Vec<i64> = [0]
+        loop (round: u64 = 0) {
+            if stack_paths.is_empty() { break round }
+            let current = stack_paths.pop() ?? ""
+            let depth = stack_depths.pop() ?? 0i64
+            let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(current)?) } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            let entries = match entries_opt {
+                .Some(e) => e,
+                .None => {
+                    inv.complete = false
+                    inv.incomplete_reason = .Some("cannot read app directory ${current}")
+                    continue(round + 1)
+                }
+            }
+            for entry in entries {
+                let name = entry.name.clone()
+                if name.starts_with(".") { continue }
+                let child = "${current}/${name}"
+                let cmode = ScourPaths.mode_of(child)
+                if cmode == 0u16 {
+                    inv.complete = false
+                    inv.incomplete_reason = .Some("cannot stat app directory entry ${child}")
+                    continue
+                }
+                let kind_bits = cmode & S_IFMT
+                if std.text.lower(name).ends_with(".app") {
+                    let base = name[0u64..name.len() - 4].clone()
+                    let info = OrphanAppInfo {
+                        bundle_id: .None,
+                        display_name: base.clone(),
+                        names: Set.new(),
+                    }
+                    info.names.insert(orphan_normalize_name(base))
+                    if kind_bits == S_IFLNK {
+                        inv.complete = false
+                        inv.incomplete_reason = .Some("app bundle ${child} is a symlink; metadata not read")
+                        inv.apps.push(info)
+                        continue
+                    }
+                    if kind_bits != S_IFDIR { continue }
+                    let plist_path = "${child}/Contents/Info.plist"
+                    if ScourPaths.is_symlink(plist_path) {
+                        inv.complete = false
+                        inv.incomplete_reason = .Some("app Info.plist ${plist_path} is a symlink; metadata not read")
+                        inv.apps.push(info)
+                        continue
+                    }
+                    let ok = false
+                    match plist_dict(plist_path) {
+                        .Some(dict) => {
+                            ok = true
+                            match plist_str(dict, "CFBundleIdentifier") {
+                                .Some(bid) => {
+                                    if !bid.trim().is_empty() { info.bundle_id = .Some(bid) }
+                                }
+                                .None => (),
+                            }
+                            for key in ["CFBundleName", "CFBundleDisplayName", "CFBundleExecutable"] {
+                                match plist_str(dict, key) {
+                                    .Some(sv) => {
+                                        if !sv.trim().is_empty() {
+                                            info.names.insert(orphan_normalize_name(sv.clone()))
+                                            if key == "CFBundleName" || key == "CFBundleDisplayName" {
+                                                info.display_name = sv.trim().clone()
+                                            }
+                                        }
+                                    }
+                                    .None => (),
+                                }
+                            }
+                        }
+                        .None => (),
+                    }
+                    if !ok {
+                        inv.complete = false
+                        inv.incomplete_reason = .Some("unreadable or malformed Info.plist at ${plist_path}")
+                    }
+                    inv.apps.push(info)
+                    continue
+                }
+                if kind_bits == S_IFDIR && depth < 3 {
+                    stack_paths.push(child.clone())
+                    stack_depths.push(depth + 1)
+                }
+            }
+            continue(round + 1)
+        }
+    }
+
+    match orphan_running_override() {
+        .Some(tokens) => {
+            for token in tokens {
+                let t = orphan_normalize_name(token)
+                if t.is_empty() { continue }
+                if t.contains(".") {
+                    inv.running_ids.insert(t)
+                } else {
+                    inv.running_names.insert(t.clone())
+                    inv.running_name_list.push(token.clone())
+                }
+            }
+        }
+        .None => {
+            // Production: derive running names from the ps table
+            // (identity names). Bundle ids are not available from ps;
+            // a running app is virtually always also installed (and so
+            // refused by the inventory checks). Fixture builds use the
+            // SCOUR_FAKE_RUNNING_APPS seam above with exact semantics.
+            RunningAppsProvider.load(mut running)
+            for proc in running.processes {
+                for n in proc.identity_names {
+                    let t = orphan_normalize_name(n)
+                    if !t.is_empty() {
+                        inv.running_names.insert(t.clone())
+                        inv.running_name_list.push(n.clone())
+                    }
+                }
+            }
+        }
+    }
+    inv
+}
+
+pub struct OrphanVerdict {
+    pub deletable: bool,
+    pub reason: str,
+}
+
+pub fn orphan_evaluate(path: str, home: str, inv: OrphanInventory) -> OrphanVerdict {
+    let p = ScourPaths.normalize(path)
+    if !orphan_is_direct_child(p, home) {
+        return OrphanVerdict { deletable: false, reason: "not a direct child of an enumerated orphan location (Application Support, Caches, Preferences, Containers, LaunchAgents)" }
+    }
+    let inf = match orphan_inference(p, home) {
+        .Some(i) => i,
+        .None => return OrphanVerdict { deletable: false, reason: "ambiguous ownership: hidden or unparseable item name; failing closed" },
+    }
+    match inf.bundle_id {
+        .Some(bid) => {
+            let lb = std.text.lower(bid)
+            if lb == "com.apple" || lb.starts_with("com.apple.") {
+                return OrphanVerdict { deletable: false, reason: "system/Apple-owned data (${bid}) is protected and never treated as an orphan candidate" }
+            }
+        }
+        .None => (),
+    }
+    if !inv.complete {
+        let why = inv.incomplete_reason ?? "unknown app inventory error"
+        return OrphanVerdict { deletable: false, reason: "app inventory incomplete (${why}); failing closed — cannot establish owning app absence" }
+    }
+    if !inv.saw_app_directory {
+        return OrphanVerdict { deletable: false, reason: "no readable app directory found (/Applications or ~/Applications); failing closed — cannot establish owning app absence" }
+    }
+    match inf.bundle_id {
+        .Some(bid) => {
+            for rid in inv.running_ids.items_view() {
+                let rid_s = rid.clone()
+                if orphan_bundle_ids_related(bid, rid_s) {
+                    return OrphanVerdict { deletable: false, reason: "owning app bundle id ${rid_s} appears to be running; refusing — leftover not touched" }
+                }
+            }
+            if inv.running_names.contains(orphan_normalize_name(inf.app_name)) {
+                return OrphanVerdict { deletable: false, reason: "owning app '${inf.app_name}' appears to be running; refusing — leftover not touched" }
+            }
+            for rn in inv.running_name_list {
+                if orphan_names_related(inf.app_name, rn) {
+                    return OrphanVerdict { deletable: false, reason: "ambiguous: inferred owner '${inf.app_name}' resembles running app '${rn}'; refusing" }
+                }
+            }
+        }
+        .None => {
+            let n = orphan_normalize_name(inf.raw_name)
+            if inv.running_names.contains(n) {
+                return OrphanVerdict { deletable: false, reason: "owning app '${inf.raw_name}' appears to be running; refusing — leftover not touched" }
+            }
+            for rn in inv.running_name_list {
+                if orphan_names_related(inf.raw_name, rn) {
+                    return OrphanVerdict { deletable: false, reason: "ambiguous: name '${inf.raw_name}' resembles running app '${rn}'; refusing" }
+                }
+            }
+        }
+    }
+    if inf.is_bundle_id {
+        let bid = match inf.bundle_id {
+            .Some(b) => b,
+            .None => return OrphanVerdict { deletable: false, reason: "ambiguous ownership: missing bundle id; failing closed" },
+        }
+        let lower_bid = std.text.lower(bid)
+        for app in inv.apps {
+            match app.bundle_id {
+                .Some(ib) => {
+                    if std.text.lower(ib) == lower_bid {
+                        return OrphanVerdict { deletable: false, reason: "owning app ${ib} is installed in /Applications or ~/Applications; installed app data is protected" }
+                    }
+                }
+                .None => (),
+            }
+        }
+        for app in inv.apps {
+            match app.bundle_id {
+                .Some(ib) => {
+                    if orphan_bundle_ids_related(bid, ib) {
+                        return OrphanVerdict { deletable: false, reason: "ambiguous: related to installed app bundle id ${ib}; failing closed" }
+                    }
+                }
+                .None => (),
+            }
+        }
+        let app_name_norm = orphan_normalize_name(inf.app_name)
+        for app in inv.apps {
+            if app.names.contains(app_name_norm) {
+                return OrphanVerdict { deletable: false, reason: "ambiguous: inferred owner name '${inf.app_name}' matches installed app '${app.display_name}'; failing closed" }
+            }
+            let related = false
+            for n in app.names.items_view() {
+                if orphan_names_related(inf.app_name, n) { related = true }
+            }
+            if related {
+                return OrphanVerdict { deletable: false, reason: "ambiguous: inferred owner '${inf.app_name}' resembles installed app '${app.display_name}'; failing closed" }
+            }
+        }
+        return OrphanVerdict { deletable: true, reason: "orphan leftover: owning app '${inf.app_name}' (${bid}) is absent from /Applications and ~/Applications (match basis: bundle-id)" }
+    }
+    let n = orphan_normalize_name(inf.raw_name)
+    for app in inv.apps {
+        if app.names.contains(n) {
+            return OrphanVerdict { deletable: false, reason: "owning app '${inf.raw_name}' is installed in /Applications or ~/Applications; installed app data is protected" }
+        }
+    }
+    for app in inv.apps {
+        let related = false
+        for nm in app.names.items_view() {
+            if orphan_names_related(inf.raw_name, nm) { related = true }
+        }
+        if related {
+            return OrphanVerdict { deletable: false, reason: "ambiguous: name '${inf.raw_name}' resembles installed app '${app.display_name}'; failing closed" }
+        }
+    }
+    OrphanVerdict { deletable: false, reason: "ambiguous ownership: bare app-name item '${inf.raw_name}' has no bundle-id correspondence and cannot be proven to belong to an absent app; failing closed" }
+}

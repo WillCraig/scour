@@ -1,0 +1,218 @@
+namespace scour
+
+// MARK: iOS backup metadata (report-only, issue #8)
+
+pub fn ios_backup_root(home: str) -> str {
+    "${home}/Library/Application Support/MobileSync/Backup"
+}
+
+/// Returns (deviceName, deviceNameKnown, backupDateRFC3339, backupDateKnown, error?)
+/// Never guesses: unreadable plist or missing keys stay unknown.
+pub fn ios_parse_info_plist(backup_path: str) -> (Option<str>, bool, Option<str>, bool, Option<str>) needs { std.sys.Process, std.os.Libc } {
+    if ScourPaths.is_symlink(backup_path) {
+        return (.None, false, .None, false, .Some("symlink backup; metadata not read"))
+    }
+    let plist_path = "${backup_path}/Info.plist"
+    if ScourPaths.is_symlink(plist_path) {
+        return (.None, false, .None, false, .Some("symlinked Info.plist not read"))
+    }
+    let dict = match plist_dict(plist_path) {
+        .Some(d) => d,
+        .None => return (.None, false, .None, false, .Some("Info.plist not readable")),
+    }
+    let device_name: Option<str> = .None
+    let device_known = false
+    for key in ["Device Name", "Display Name", "Target Name", "DeviceName"] {
+        match plist_str(dict, key) {
+            .Some(v) => {
+                if !v.trim().is_empty() {
+                    device_name = .Some(v)
+                    device_known = true
+                    break
+                }
+            }
+            .None => (),
+        }
+    }
+    let backup_date: Option<str> = .None
+    let backup_known = false
+    for key in ["Last Backup Date", "LastBackupDate", "Backup Date", "Date"] {
+        match dict.lookup(key) {
+            .Some(.Str { value }) => {
+                match parse_plist_date(value.clone()) {
+                    .Some(epoch) => {
+                        backup_date = .Some(rfc3339_of_epoch_sec(epoch))
+                        backup_known = true
+                    }
+                    .None => {
+                        backup_date = .None
+                        backup_known = false
+                    }
+                }
+                break
+            }
+            .Some(_) => continue,
+            .None => continue,
+        }
+    }
+    (device_name, device_known, backup_date, backup_known, .None)
+}
+
+// MARK: Time Machine local snapshots (report-only, issue #8)
+
+pub struct TmSnapshot {
+    pub name: str,
+    pub path: str,
+    pub epoch: Option<i64>,
+    pub date_known: bool,
+    pub date_rfc: Option<str>,
+    pub age_days: i64,
+}
+
+pub fn tm_synthetic_path(name: str) -> str {
+    "/TimeMachineSnapshots/${name}"
+}
+
+pub fn find_tmutil() -> Option<str> needs { scour.Seams, std.sys.Env, std.os.Libc } {
+    let e1 = seam_env("SCOUR_TMUTIL") ?? ""
+    if !e1.is_empty() { return .Some(e1) }
+    let e2 = seam_env("SCOUR_FAKE_TMUTIL") ?? ""
+    if !e2.is_empty() { return .Some(e2) }
+    for c in ["/usr/bin/tmutil", "/System/Library/PrivateFrameworks/TMHelper.framework/Helpers/tmutil"] {
+        if is_executable_file(c) { return .Some(c.clone()) }
+    }
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let p = "${dir}/tmutil"
+        if is_executable_file(p) { return .Some(p) }
+    }
+    .None
+}
+
+pub fn tm_list_snapshots(tmutil: str) -> (Vec<str>, Option<str>) needs { std.sys.Process } {
+    let result = run_command(tmutil, ["listlocalsnapshots", "/"], 8.0)
+    if result.timed_out {
+        return ([], .Some("tmutil listlocalsnapshots timed out"))
+    }
+    if result.exit_code != 0 {
+        if result.stdout.trim().is_empty() {
+            return ([], .None)
+        }
+        return ([], .Some("tmutil listlocalsnapshots failed (exit ${result.exit_code}): ${result.stdout.trim()}"))
+    }
+    let names: Vec<str> = []
+    for line in result.stdout.split("\n") {
+        let trimmed = line.trim().clone()
+        if trimmed.is_empty() { continue }
+        if trimmed.starts_with("Snapshots for") { continue }
+        if trimmed.starts_with("com.apple.TimeMachine.") {
+            names.push(trimmed.clone())
+        } else if trimmed.contains("com.apple.TimeMachine") {
+            for tok in trimmed.split(" ") {
+                if tok.starts_with("com.apple.TimeMachine") {
+                    names.push(tok.clone())
+                }
+            }
+        }
+    }
+    (names, .None)
+}
+
+/// Parse "com.apple.TimeMachine.YYYY-MM-DD-HHMMSS..." to (epoch, known, rfc3339).
+pub fn tm_parse_date(name: str) -> (Option<i64>, bool, Option<str>) {
+    let prefix_at = try { name.find("com.apple.TimeMachine.")? } catch { std.NotFound {} => return (.None, false, .None) }
+    let rest = name[prefix_at + "com.apple.TimeMachine.".len()..name.len()].clone()
+    let date_part = rest.split(".")[0].clone()
+    match tm_parse_datetime(date_part) {
+        .Some(epoch) => (epoch_pair(epoch)),
+        .None => (.None, false, .None),
+    }
+}
+
+priv fn epoch_pair(epoch: i64) -> (Option<i64>, bool, Option<str>) {
+    (.Some(epoch), true, .Some(rfc3339_of_epoch_sec(epoch)))
+}
+
+priv fn tm_parse_datetime(s: str) -> Option<i64> {
+    // yyyy-MM-dd-HHMMSS
+    let bytes: [u8] = s
+    if bytes.len() >= 17u64 && bytes[4] == 45u8 && bytes[7] == 45u8 && bytes[10] == 45u8 {
+        let y = digits_range(s, 0u64, 4u64)
+        let mo = digits_range(s, 5u64, 7u64)
+        let d = digits_range(s, 8u64, 10u64)
+        let hh = digits_range(s, 11u64, 13u64)
+        let mi = digits_range(s, 13u64, 15u64)
+        let ss = digits_range(s, 15u64, 17u64)
+        match (y, mo, d, hh, mi, ss) {
+            (.Some(yy), .Some(mm), .Some(dd), .Some(h), .Some(mn), .Some(se)) => {
+                return .Some(days_from_civil(yy, mm, dd) * 86400i64 + h * 3600 + mn * 60 + se)
+            }
+            _ => (),
+        }
+    }
+    // yyyy-MM-dd-HH-mm-ss
+    let parts = s.split("-")
+    if parts.len() == 6u64 {
+        let vals: Vec<Option<i64>> = [
+            parse_digits(parts[0]), parse_digits(parts[1]), parse_digits(parts[2]),
+            parse_digits(parts[3]), parse_digits(parts[4]), parse_digits(parts[5]),
+        ]
+        match (vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]) {
+            (.Some(y), .Some(mo), .Some(d), .Some(h), .Some(mi), .Some(se)) => {
+                return .Some(days_from_civil(y, mo, d) * 86400i64 + h * 3600 + mi * 60 + se)
+            }
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn digits_range(s: str, a: u64, b: u64) -> Option<i64> {
+    parse_digits(s[a..b].clone())
+}
+
+pub fn tm_make_snapshot(name: str, now_sec: i64) -> TmSnapshot {
+    let (epoch, known, rfc) = tm_parse_date(name)
+    let age: i64 = match epoch {
+        .Some(e) => {
+            let sec = now_sec - e
+            if sec < 0 { 0i64 } else { sec / 86400i64 }
+        }
+        .None => -1i64,
+    }
+    TmSnapshot {
+        name: name.clone(),
+        path: tm_synthetic_path(name),
+        epoch,
+        date_known: known,
+        date_rfc: rfc,
+        age_days: age,
+    }
+}
+
+/// Fixture seam: SCOUR_FAKE_TMUTIL_OUTPUT newline-separated snapshot names.
+pub fn tm_fixture_snapshots() -> Option<Vec<TmSnapshot>> needs { scour.Seams, std.sys.Env, std.sys.Clock } {
+    let fake = match seam_env("SCOUR_FAKE_TMUTIL_OUTPUT") {
+        .Some(f) => f,
+        .None => return .None,
+    }
+    let now = now_epoch_sec()
+    let out: Vec<TmSnapshot> = []
+    for line in fake.split("\n") {
+        let name = line.trim().clone()
+        if name.is_empty() || !name.starts_with("com.apple.TimeMachine") { continue }
+        let snap = tm_make_snapshot(name.clone(), now)
+        if snap.age_days < 0 { snap.age_days = 0 }
+        out.push(snap)
+    }
+    .Some(out)
+}
+
+test "tm date parse" {
+    let (epoch, known, _) = tm_parse_date("com.apple.TimeMachine.2023-10-12-100000.local")
+    assert known
+    assert epoch == .Some(1697104800i64)
+    let (_, known2, _) = tm_parse_date("something-else")
+    assert !known2
+}

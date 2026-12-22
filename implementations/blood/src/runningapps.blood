@@ -1,0 +1,417 @@
+namespace scour
+
+@derive(std.Eq)
+pub struct RunningProcess {
+    pub pid: Option<i64>,
+    pub ppid: Option<i64>,
+    pub command: str,
+    pub identity_names: Vec<str>,
+    pub script_names: Vec<str>,
+}
+
+pub struct AppCheck {
+    pub known: bool,
+    pub running: bool,
+}
+
+/// Running-app detection for per-app Library caches. The snapshot loads
+/// once per provider (fresh instances at deletion time). Any failure to
+/// obtain `ps` output marks the check unknown (callers fail closed).
+/// Own PID and the ancestor chain up to launchd are excluded.
+pub struct RunningAppsProvider {
+    pub loaded: bool,
+    pub known: bool,
+    pub processes: Vec<RunningProcess>,
+}
+
+pub fn RunningAppsProvider.new() -> RunningAppsProvider {
+    RunningAppsProvider { loaded: false, known: false, processes: [] }
+}
+
+pub fn RunningAppsProvider.load(mut p: RunningAppsProvider) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.Process, scour.ScourProc } {
+    if p.loaded { return }
+    p.loaded = true
+    let seam_ps = seam_env("SCOUR_PS") ?? ""
+    let exe = if seam_ps.is_empty() { "/bin/ps" } else { seam_ps }
+    let result = run_command(exe, ["-axo", "pid=,ppid=,command="], 10.0)
+    if result.timed_out || result.exit_code != 0 { return }
+    p.known = true
+    let parsed: Vec<RunningProcess> = []
+    for line in result.stdout.split("\n") {
+        match parse_ps_line(line) {
+            .Some(proc) => parsed.push(proc),
+            .None => (),
+        }
+    }
+    let parent_by_pid: Map<i64, i64> = Map.new()
+    for proc in parsed {
+        match (proc.pid, proc.ppid) {
+            (.Some(pid), .Some(ppid)) => parent_by_pid.insert(pid, ppid),
+            _ => (),
+        }
+    }
+    // Exclude our own PID and the ancestor chain up to launchd (cap 64).
+    let excluded: Set<i64> = Set.new()
+    let my_pid = std.os.current_pid().to_i64()
+    let cur = my_pid
+    loop (round: u64 = 0) {
+        if round >= 64u64 { break round }
+        if cur <= 0 || !excluded.insert(cur) { break round }
+        let parent: Option<i64> = match parent_by_pid.lookup(cur) {
+            .Some(pp) => .Some(pp),
+            .None => {
+                if cur == my_pid { .Some(parent_pid().to_i64()) } else { .None }
+            }
+        }
+        let next = match parent {
+            .Some(n) => n,
+            .None => break round,
+        }
+        if next <= 0 || next == cur { break round }
+        cur = next
+        continue(round + 1)
+    }
+    let kept: Vec<RunningProcess> = []
+    for proc in move parsed {
+        let keep = match proc.pid {
+            .Some(pid) => !excluded.contains(pid),
+            .None => true,
+        }
+        if keep { kept.push(proc) }
+    }
+    p.processes = kept
+}
+
+/// Conservative match, narrowed so argv arguments cannot self-match:
+/// mapped names use enumerated tokens over the command line; unknown
+/// names match only process identity (executable basename, `.app`
+/// bundle name, interpreter script name).
+pub fn RunningAppsProvider.check(mut p: RunningAppsProvider, app_name: str) -> AppCheck needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.Process, scour.ScourProc } {
+    RunningAppsProvider.load(mut p)
+    if !p.known { return AppCheck { known: false, running: false } }
+    let lower = std.text.lower(app_name)
+    let mapped = owner_tokens(app_name)
+    if !mapped.is_empty() {
+        for proc in p.processes {
+            for token in mapped {
+                if line_contains_token(proc.command, token) {
+                    return AppCheck { known: true, running: true }
+                }
+            }
+        }
+    }
+    let stop: Vec<str> = ["com", "apple", "org", "net", "app", "cache"]
+    let tokens: Vec<str> = []
+    for tok in split_alnum(lower) {
+        if tok.len() >= 4u64 && !stop.contains(tok) {
+            tokens.push(tok.clone())
+        }
+    }
+    for proc in p.processes {
+        for name in proc.identity_names {
+            if line_contains_token(name, lower) { return AppCheck { known: true, running: true } }
+            for token in tokens {
+                if line_contains_token(name, token) { return AppCheck { known: true, running: true } }
+            }
+        }
+        for name in proc.script_names {
+            if name == lower || tokens.contains(name) { return AppCheck { known: true, running: true } }
+        }
+    }
+    AppCheck { known: true, running: false }
+}
+
+/// Mapping-only variant (browser caches): exact bundle id or mapped
+/// tokens, no broad fallback.
+pub fn RunningAppsProvider.check_mapped(mut p: RunningAppsProvider, name: str) -> AppCheck needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.Process, scour.ScourProc } {
+    RunningAppsProvider.load(mut p)
+    if !p.known { return AppCheck { known: false, running: false } }
+    let lower = std.text.lower(name)
+    for proc in p.processes {
+        if proc.command.contains(lower) { return AppCheck { known: true, running: true } }
+    }
+    for proc in p.processes {
+        for token in owner_tokens(name) {
+            if line_contains_token(proc.command, token) { return AppCheck { known: true, running: true } }
+        }
+    }
+    AppCheck { known: true, running: false }
+}
+
+pub fn split_alnum(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = s
+    let start: u64 = u64.MAX
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let alnum = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b >= 128u8
+        if alnum {
+            if start == u64.MAX { start = i }
+        } else if start != u64.MAX {
+            out.push(s[start..i].clone())
+            start = u64.MAX
+        }
+    }
+    if start != u64.MAX { out.push(s[start..bytes.len()].clone()) }
+    out
+}
+
+pub fn parse_ps_line(raw: str) -> Option<RunningProcess> {
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() { return .None }
+    // Split into at most 3 whitespace fields: pid, ppid, rest.
+    let fields = split_first_fields(trimmed, 3u64)
+    let pid: Option<i64> = .None
+    let ppid: Option<i64> = .None
+    let command = trimmed.clone()
+    if fields.len() >= 2u64 {
+        let p0 = try { std.num.parse_i64(fields[0])? } catch { std.Malformed { .. } | std.Overflow { .. } => std.i64.MIN }
+        let p1 = try { std.num.parse_i64(fields[1])? } catch { std.Malformed { .. } | std.Overflow { .. } => std.i64.MIN }
+        if p0 != std.i64.MIN && p1 != std.i64.MIN {
+            pid = .Some(p0)
+            ppid = .Some(p1)
+            command = if fields.len() > 2u64 { fields[2].clone() } else { "" }
+        }
+    }
+    let lower = std.text.lower(command)
+    let (identity, scripts) = identity_names(lower)
+    .Some(RunningProcess { pid, ppid, command: lower, identity_names: identity, script_names: scripts })
+}
+
+priv fn split_first_fields(s: str, max_fields: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = s
+    let i: u64 = 0
+    loop (i: u64 = 0) {
+        i = skip_ws_bytes(bytes, i)
+        if i >= bytes.len() { break out }
+        if out.len() >= max_fields - 1 {
+            out.push(s[i..bytes.len()].clone())
+            break out
+        }
+        // consume one field
+        let field = loop (k: u64 = i) {
+            if k >= bytes.len() { break k }
+            let b = bytes[k]
+            if b == 32u8 || b == 9u8 { break k }
+            continue(k + 1)
+        }
+        out.push(s[i..field].clone())
+        i = field
+        continue(i)
+    }
+}
+
+priv fn strip_quotes(s: str) -> str {
+    if s.len() >= 2u64 {
+        let first = s[0u64..1u64].clone()
+        let last = s[s.len() - 1..s.len()].clone()
+        if (first == "\"" && last == "\"") || (first == "'" && last == "'") {
+            return s[1u64..s.len() - 1].clone()
+        }
+    }
+    s.clone()
+}
+
+priv fn legacy_basename(s: str) -> str {
+    let t = s.clone()
+    loop (r: u64 = 0) {
+        if t.starts_with("/") && t.len() > 1u64 {
+            t = t[1u64..t.len()].clone()
+            continue(r + 1)
+        }
+        break r
+    }
+    loop (r: u64 = 0) {
+        if t.ends_with("/") && t.len() > 1u64 {
+            t = t[0u64..t.len() - 1].clone()
+            continue(r + 1)
+        }
+        break r
+    }
+    if t.is_empty() { return "/" }
+    ScourPaths.basename(t)
+}
+
+priv fn plausible_bundle_prefix(prefix: str) -> bool {
+    if !prefix.starts_with("/") { return false }
+    if prefix.contains("\"") || prefix.contains("'") { return false }
+    let bytes: [u8] = prefix
+    for i in 0..bytes.len() {
+        let ch = bytes[i]
+        if ch == 32u8 || ch == 9u8 {
+            let j = i + 1
+            loop (j: u64 = i + 1) {
+                if j >= bytes.len() { break j }
+                let c = bytes[j]
+                if c == 47u8 || c == 34u8 || c == 39u8 { return false }
+                continue(j + 1)
+            }
+        }
+    }
+    true
+}
+
+pub fn identity_names(lower: str) -> (Vec<str>, Vec<str>) {
+    let identity: Vec<str> = []
+    let scripts: Vec<str> = []
+    let tokens = split_ws(lower)
+    let first_raw = if tokens.is_empty() { "" } else { tokens[0].clone() }
+    let argv0 = strip_quotes(first_raw)
+    if !argv0.is_empty() {
+        add_identity(mut identity, legacy_basename(argv0))
+    }
+    if lower.starts_with("/") {
+        let search: u64 = 0
+        loop (round: u64 = 0) {
+            let at = try { lower.find_from(".app", search)? } catch { std.NotFound {} => u64.MAX }
+            if at == u64.MAX { break round }
+            let after = at + 4u64
+            let lb: [u8] = lower
+            let boundary = after == lb.len() || lb[after] == 47u8 || lb[after] == 32u8 || lb[after] == 9u8
+            if boundary {
+                let prefix = "${lower[0u64..at]}.app"
+                if plausible_bundle_prefix(prefix) {
+                    add_identity(mut identity, legacy_basename(lower[0u64..at].clone()))
+                    break round
+                }
+            }
+            search = at + 1
+            continue(round + 1)
+        }
+    }
+    if !argv0.is_empty() {
+        match interpreter_script_name(lower, argv0) {
+            .Some(script) => {
+                let name = legacy_basename(script)
+                if !name.is_empty() && name != "/" {
+                    if !scripts.contains(name) { scripts.push(name.clone()) }
+                    let stem = path_stem(name)
+                    if !stem.is_empty() && !scripts.contains(stem) { scripts.push(stem) }
+                }
+            }
+            .None => (),
+        }
+    }
+    (identity, scripts)
+}
+
+priv fn add_identity(mut identity: Vec<str>, s: str) {
+    if !s.is_empty() && s != "/" && !identity.contains(s) {
+        identity.push(s.clone())
+    }
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = s
+    let i: u64 = 0
+    loop (i: u64 = 0) {
+        i = skip_ws_bytes(bytes, i)
+        if i >= bytes.len() { break out }
+        let field_end = loop (k: u64 = i) {
+            if k >= bytes.len() { break k }
+            let b = bytes[k]
+            if b == 32u8 || b == 9u8 { break k }
+            continue(k + 1)
+        }
+        out.push(s[i..field_end].clone())
+        i = field_end
+        continue(i)
+    }
+}
+
+priv fn skip_ws_bytes(bytes: [u8], start: u64) -> u64 {
+    loop (k: u64 = start) {
+        if k >= bytes.len() { break k }
+        let b = bytes[k]
+        if b == 32u8 || b == 9u8 { continue(k + 1) }
+        break k
+    }
+}
+
+priv fn path_stem(name: str) -> str {
+    // NSString deletingPathExtension equivalent for simple names.
+    let bytes: [u8] = name
+    let dot: u64 = u64.MAX
+    for i in 0..bytes.len() {
+        if bytes[i] == 46u8 { dot = i }
+    }
+    if dot == u64.MAX || dot == 0u64 { name.clone() } else { name[0u64..dot].clone() }
+}
+
+/// (code-token flags, value-option flags) for interpreter families.
+priv fn interpreter_family(base: str) -> Option<(Vec<str>, Vec<str>)> {
+    match base {
+        "sh" | "bash" | "zsh" | "dash" | "fish" => .Some((["-c"], ["-o"])),
+        "python" | "python2" | "python3" => .Some((["-c"], ["-m", "-W", "-X", "-Q"])),
+        "node" | "nodejs" | "bun" => .Some((["-e", "--eval", "-p", "--print"], ["-r", "--require", "--import", "--loader"])),
+        "ruby" => .Some((["-e", "-E", "-p", "-n"], ["-I", "-r", "-M"])),
+        "perl" => .Some((["-e", "-E", "-p", "-n"], ["-I", "-M", "-m"])),
+        "php" => .Some((["-r"], ["-c", "-d", "-z"])),
+        "java" => .Some(([], ["-cp", "-classpath", "--class-path", "-p", "--module-path"])),
+        "swift" => .Some(([], [])),
+        "osascript" => .Some((["-e"], [])),
+        _ => {
+            if base.starts_with("python") {
+                .Some((["-c"], ["-m", "-W", "-X", "-Q"]))
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn interpreter_script_name(command: str, argv0: str) -> Option<str> {
+    let base = legacy_basename(strip_quotes(argv0))
+    let (code_flags, value_flags) = match interpreter_family(base) {
+        .Some(f) => f,
+        .None => return .None,
+    }
+    let tokens = split_ws(command)
+    if tokens.len() <= 1u64 { return .None }
+    let is_shell = base == "sh" || base == "bash" || base == "zsh" || base == "dash" || base == "fish"
+    let i: u64 = 1
+    loop (i: u64 = 1) {
+        if i >= tokens.len() { break .None }
+        let t = strip_quotes(tokens[i].clone())
+        if t.is_empty() { i = i + 1; continue(i + 1) }
+        if t == "-" { break .None }
+        if t == "--" {
+            if i + 1 < tokens.len() { break .Some(strip_quotes(tokens[i + 1].clone())) }
+            break .None
+        }
+        if code_flags.contains(t) { break .None }
+        if is_shell && t.starts_with("-") && !t.starts_with("--") {
+            let rest = t[1u64..t.len()].clone()
+            if rest.contains("c") { break .None }
+        }
+        if t.starts_with("-") {
+            if !t.contains("=") && value_flags.contains(t) {
+                if base.starts_with("python") && t == "-m" && i + 1 < tokens.len() {
+                    break .Some(strip_quotes(tokens[i + 1].clone()))
+                }
+                i = i + 2
+                continue(i)
+            }
+            i = i + 1
+            continue(i)
+        }
+        break .Some(t)
+    }
+}
+
+test "ps line parse" {
+    match parse_ps_line("123 1 /Applications/Foo.app/Contents/MacOS/Foo --flag") {
+        .Some(p) => {
+            assert p.pid == .Some(123i64)
+            assert p.identity_names.contains("foo")
+        }
+        .None => assert false,
+    }
+    match parse_ps_line("/usr/bin/python3 deno run") {
+        .Some(legacy) => assert legacy.script_names.contains("deno"),
+        .None => assert false,
+    }
+    assert parse_ps_line("   ") == .None
+}

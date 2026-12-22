@@ -1,0 +1,154 @@
+namespace scour
+
+/// Plist reading via `/usr/bin/plutil -convert json` + `std.json` DOM.
+/// Swift used PropertyListSerialization in-process; plutil handles both
+/// XML (fixtures, MobileSync backups) and binary (real .app Info.plist)
+/// uniformly. Returns None on any failure (callers fail soft/closed
+/// exactly where Swift's `try?` returned nil).
+pub fn plist_dict(path: str) -> Option<Map<str, std.json.Value>> needs { std.sys.Process, std.os.Libc } {
+    if ScourPaths.lstat(path).is_none() { return .None }
+    let r = run_command("/usr/bin/plutil", ["-convert", "json", "-o", "-", path.clone()], 10.0)
+    if r.timed_out || r.exit_code != 0 { return .None }
+    let dom = try { std.json.decode_value_bytes(r.stdout, 128u64)? } catch { std.json.Bad { .. } => return .None }
+    match dom {
+        .Object { keys, values } => {
+            let m: Map<str, std.json.Value> = Map.new()
+            let ks: [str] = keys.view_of()
+            let vs: [std.json.Value] = values.view_of()
+            for i in 0..ks.len() {
+                m.insert(ks[i].clone(), vs[i].clone())
+            }
+            .Some(m)
+        }
+        _ => .None,
+    }
+}
+
+pub fn plist_str(m: Map<str, std.json.Value>, key: str) -> Option<str> {
+    match m.lookup(key) {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+/// Parse a plist date-ish string to epoch seconds. Accepts RFC3339 and
+/// the legacy fallback shapes Swift tried ("yyyy-MM-dd HH:mm:ss Z",
+/// "yyyy-MM-dd'T'HH:mm:ssZ", bare "yyyy-MM-dd").
+pub fn parse_plist_date(s: str) -> Option<i64> {
+    let parsed: Option<i64> = try { .Some(std.time.parse_rfc3339(s)?.ns / 1000000000i64) } catch { std.Malformed { .. } => .None }
+    match parsed {
+        .Some(v) => .Some(v),
+        .None => parse_plist_date_fallback(s),
+    }
+}
+
+priv fn parse_plist_date_fallback(s: str) -> Option<i64> {
+    // "yyyy-MM-dd" bare date.
+    let parts = s.split("-")
+    if parts.len() == 3 && !s.contains(" ") && !s.contains("T") {
+        let y = parse_digits(parts[0])
+        let mo = parse_digits(parts[1])
+        let d = parse_digits(parts[2])
+        let result: Option<i64> = match (y, mo, d) {
+            (.Some(yy), .Some(mm), .Some(dd)) => {
+                if mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31 {
+                    let days = days_from_civil(yy, mm, dd)
+                    return .Some(days * 86400i64)
+                }
+                .None
+            }
+            _ => .None,
+        }
+        result
+    }
+    // "yyyy-MM-dd HH:mm:ss ±HHMM" / with T separator and Z/offset tail.
+    parse_datetime_parts(s)
+}
+
+priv fn parse_digits(s: str) -> Option<i64> {
+    if s.is_empty() { return .None }
+    let bts: [u8] = s
+    for b in bts {
+        if b < 48u8 || b > 57u8 { return .None }
+    }
+    try { .Some(std.num.parse_i64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    // Howard Hinnant's days_from_civil (proleptic Gregorian, epoch 1970-01-01).
+    let y = if m <= 2 { y_in - 1 } else { y_in }
+    let era = if y >= 0 { y } else { y - 399 } / 400
+    let yoe: i64 = y - era * 400
+    let doy: i64 = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn parse_datetime_parts(s: str) -> Option<i64> {
+    // Split date and time at ' ' or 'T'.
+    let sep: u64 = u64.MAX
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        if bytes[i] == 32u8 || bytes[i] == 84u8 { sep = i; break }
+    }
+    if sep == u64.MAX { return .None }
+    let date_part = s[0u64..sep].clone()
+    let rest = s[sep + 1..s.len()].clone()
+    // Strip trailing Z or ±HHMM / ±HH:MM offset.
+    let offset_sec: i64 = 0
+    if rest.ends_with("Z") {
+        rest = rest[0u64..rest.len() - 1].clone()
+    } else {
+        // Find '+'/'-' after the time's last ':'.
+        let rb: [u8] = rest
+        let sign_at: u64 = u64.MAX
+        for i in 0..rb.len() {
+            if rb[i] == 43u8 || rb[i] == 45u8 { sign_at = i }
+        }
+        if sign_at != u64.MAX {
+            let off = rest[sign_at + 1..rest.len()].clone()
+            let off_clean = off.replace(":", "")
+            let hours: Option<i64> = if off_clean.len() >= 2u64 { parse_digits(off_clean[0u64..2u64].clone()) } else { .None }
+            let mins: Option<i64> = if off_clean.len() >= 4u64 { parse_digits(off_clean[2u64..4u64].clone()) } else { .Some(0i64) }
+            match (hours, mins) {
+                (.Some(h), .Some(mm)) => {
+                    offset_sec = h * 3600 + mm * 60
+                    if rb[sign_at] == 45u8 { offset_sec = -offset_sec }
+                }
+                _ => return .None,
+            }
+            rest = rest[0u64..sign_at].trim().clone()
+        }
+    }
+    let dparts = date_part.split("-")
+    if dparts.len() != 3 { return .None }
+    let tparts = rest.split(":")
+    if tparts.len() != 3 { return .None }
+    // Seconds may carry a fraction.
+    let sec_str = tparts[2].split(".")[0].clone()
+    let parsed_all = (
+        parse_digits(dparts[0]), parse_digits(dparts[1]), parse_digits(dparts[2]),
+        parse_digits(tparts[0]), parse_digits(tparts[1]), parse_digits(sec_str),
+    )
+    match parsed_all {
+        (.Some(y), .Some(mo), .Some(d), .Some(hh), .Some(mi), .Some(ss)) => {
+            .Some(days_from_civil(y, mo, d) * 86400i64 + hh * 3600 + mi * 60 + ss - offset_sec)
+        }
+        _ => .None,
+    }
+}
+
+pub fn plist_date_epoch(m: Map<str, std.json.Value>, key: str) -> Option<i64> {
+    match plist_str(m, key) {
+        .Some(s) => parse_plist_date(s),
+        .None => .None,
+    }
+}
+
+test "plist date fallback" {
+    assert parse_plist_date("2026-01-02T03:04:05Z") == .Some(1767323045i64)
+    assert parse_plist_date("2026-01-02") == .Some(1767312000i64)
+    assert parse_plist_date("2026-01-02 03:04:05 +0000") == .Some(1767323045i64)
+    assert parse_plist_date("garbage") == .None
+}
+
