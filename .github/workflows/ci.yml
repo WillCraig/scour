@@ -62,18 +62,37 @@ jobs:
           test -x "$bin"
           echo "bin=$bin" >> "$GITHUB_OUTPUT"
 
-      - name: Contract tests (fixtures only)
+      - name: Install Blood (for the contract-test runner)
+        run: |
+          set -euo pipefail
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood toolchain install 0.0.19
+          blood toolchain default 0.0.19
+
+      - name: Build contract-test runner (Blood)
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          (cd bench/runner && blood build --release -o "$RUNNER_TEMP/scourtest")
+
+      - name: Build Swift production engine (seam-ignore probe)
+        run: |
+          set -euo pipefail
+          swift build -c release --package-path implementations/swift-cpp
+          cp "$(swift build -c release --package-path implementations/swift-cpp --show-bin-path)/scour" "$RUNNER_TEMP/scour-swift-prod"
+
+      - name: Contract tests (fixtures only, Blood runner vs Swift engine)
         env:
           SCOUR_BIN: ${{ steps.engine.outputs.bin }}
         run: |
           set -euo pipefail
-          ./bench/contract-tests
-          shopt -s nullglob
-          for test_script in bench/contract-tests-*; do
-            if [ -x "$test_script" ]; then
-              "$test_script"
-            fi
+          for suite in main 05 06 07 08 09 10; do
+            "$RUNNER_TEMP/scourtest" "$suite"
           done
+          "$RUNNER_TEMP/scourtest" 11 --production-binary "$RUNNER_TEMP/scour-swift-prod"
+          "$RUNNER_TEMP/scourtest" 12 --production-binary "$RUNNER_TEMP/scour-swift-prod"
 
       - name: Build menu bar app
         run: swift build --package-path apps/scour-menubar
@@ -116,15 +135,21 @@ jobs:
           "$RUNNER_TEMP/scour-blood" --version
           test -x "$RUNNER_TEMP/scour-blood-fixture"
 
+      - name: Build contract-test runner (Blood) + menu bar app
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          (cd bench/runner && blood check && blood test)
+          (cd bench/runner && blood build --release -o "$RUNNER_TEMP/scourtest")
+          (cd apps/scour-menubar-blood && blood check && blood test && blood build --release -o "$RUNNER_TEMP/scour-menubar-blood")
+
       - name: Contract tests against Blood engine (fixtures only)
         env:
           SCOUR_BIN: ${{ runner.temp }}/scour-blood-fixture
         run: |
           set -euo pipefail
-          ./bench/contract-tests
-          shopt -s nullglob
-          for test_script in bench/contract-tests-*; do
-            if [ -x "$test_script" ]; then
-              "$test_script"
-            fi
+          for suite in main 05 06 07 08 09 10; do
+            "$RUNNER_TEMP/scourtest" "$suite"
           done
+          "$RUNNER_TEMP/scourtest" 11 --production-binary "$RUNNER_TEMP/scour-blood"
+          "$RUNNER_TEMP/scourtest" 12 --production-binary "$RUNNER_TEMP/scour-blood"
