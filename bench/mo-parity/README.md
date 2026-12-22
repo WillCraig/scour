@@ -1,5 +1,17 @@
 # mo ↔ scour dry-run parity harness
 
+> **Retired 2026-12-22 during the Blood conversion.** The harness code
+> (`mo_parity.py`, its fixture tests, and synthetic samples) was removed
+> when the repo became entirely Blood/Swift-free; the recorded Phase 2
+> scorecard in [REPORT.md](REPORT.md) is preserved below as the historical
+> result. The collector was a one-off research tool (not shipped, not in
+> CI): it ran `mo clean/purge/installer --dry-run` back-to-back with
+> `scour clean --json` and rendered the redacted comparison. To re-run a
+> future comparison, restore the harness from git history
+> (`git log -- bench/mo-parity`) and re-port, or recreate it against the
+> Blood engine's unchanged `schema_version: 1` JSON.
+
+
 Will's head-to-head test: run **Mole (`mo`) dry-runs first**, then **scour
 dry-run immediately after** on the same machine state, parse both outputs, and
 produce a redacted markdown scorecard explaining every difference.
