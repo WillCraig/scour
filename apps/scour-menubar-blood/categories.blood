@@ -1,0 +1,231 @@
+namespace scourmb
+
+// Presentation catalog mirroring docs/SPEC.md category ids and opt-in
+// rules. The engine remains the authority on discovery and verdicts.
+
+pub const TRASH_ID: str = "trash"
+
+pub fn catalog_default_ids() -> Vec<str> {
+    ["derived-data", "xcresult", "swift-build", "rust-target", "node-modules", "next-build",
+     "git-worktree", "scratch-clone", "homebrew-cache", "cargo-cache", "npm-cache", "pnpm-store",
+     "python-cache", "ios-backup", "time-machine-snapshot", "browser-cache", "installer"]
+}
+
+pub fn catalog_v11_ids() -> Vec<str> {
+    ["simulator", "xctest-device", "device-support", "gradle-cache",
+     "maven-cache", "bun-cache", "library-caches", "library-logs"]
+}
+
+pub fn catalog_explicit_opt_in_ids() -> Vec<str> {
+    let ids = catalog_v11_ids()
+    ids.push("orphan-leftover")
+    ids
+}
+
+pub fn catalog_report_only_ids() -> Vec<str> {
+    ["ios-backup", "time-machine-snapshot"]
+}
+
+pub fn catalog_all_ids() -> Vec<str> {
+    [
+        "derived-data", "xcresult", "swift-build", "rust-target", "node-modules", "next-build",
+        "git-worktree", "scratch-clone", "homebrew-cache", "cargo-cache", "npm-cache", "pnpm-store",
+        "python-cache", "simulator", "xctest-device", "device-support", "gradle-cache",
+        "maven-cache", "bun-cache", "library-caches", "library-logs", "orphan-leftover",
+        "browser-cache", "trash", "installer", "ios-backup", "time-machine-snapshot",
+    ]
+}
+
+pub fn catalog_label(id: str) -> str {
+    match id {
+        "derived-data" => "DerivedData",
+        "xcresult" => "Xcode result bundles",
+        "swift-build" => "SwiftPM build directories",
+        "rust-target" => "Rust target directories",
+        "node-modules" => "node_modules",
+        "next-build" => "Next.js build output",
+        "git-worktree" => "Stale git worktrees",
+        "scratch-clone" => "Scratch clones",
+        "homebrew-cache" => "Homebrew cache",
+        "cargo-cache" => "Cargo cache",
+        "npm-cache" => "npm cache",
+        "pnpm-store" => "pnpm store (prune-only)",
+        "python-cache" => "Python caches",
+        "simulator" => "Simulators (Shutdown only)",
+        "xctest-device" => "XCTest devices",
+        "device-support" => "iOS DeviceSupport",
+        "gradle-cache" => "Gradle caches",
+        "maven-cache" => "Maven repository cache",
+        "bun-cache" => "Bun install cache",
+        "library-caches" => "Per-app Library caches",
+        "library-logs" => "Per-app Library logs",
+        "orphan-leftover" => "Orphan app leftovers (not an uninstaller)",
+        "browser-cache" => "Browser caches",
+        "trash" => "Trash (explicit age rule required)",
+        "installer" => "Installer leftovers (.dmg/.pkg/.iso)",
+        "ios-backup" => "iOS device backups (report-only)",
+        "time-machine-snapshot" => "Time Machine local snapshots (report-only)",
+        _ => id.clone(),
+    }
+}
+
+pub fn catalog_is_report_only(id: str) -> bool {
+    id == "ios-backup" || id == "time-machine-snapshot"
+}
+
+pub fn catalog_is_global(id: str) -> bool {
+    match id {
+        "derived-data" | "homebrew-cache" | "cargo-cache" | "npm-cache" | "pnpm-store" | "python-cache"
+        | "ios-backup" | "time-machine-snapshot" | "simulator" | "xctest-device" | "device-support"
+        | "gradle-cache" | "maven-cache" | "bun-cache" | "library-caches" | "library-logs"
+        | "browser-cache" | "trash" | "installer" | "orphan-leftover" => true,
+        _ => false,
+    }
+}
+
+pub fn catalog_requires_explicit(id: str) -> bool {
+    catalog_v11_ids().contains(id) || id == "orphan-leftover" || id == "trash"
+}
+
+/// Menu-bar scan preferences mirroring CLI opt-ins. Everything defaults
+/// off; Trash needs an explicit toggle AND a positive age rule.
+pub struct ScanPreferences {
+    pub include_global_caches: bool,
+    pub enabled_opt_in: Set<str>,
+    pub trash_enabled: bool,
+    pub trash_age_days: Option<i64>,
+}
+
+pub fn ScanPreferences.new() -> ScanPreferences {
+    ScanPreferences {
+        include_global_caches: false,
+        enabled_opt_in: Set.new(),
+        trash_enabled: false,
+        trash_age_days: .None,
+    }
+}
+
+pub fn prefs_active_opt_ins(prefs: ScanPreferences) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in catalog_explicit_opt_in_ids() {
+        if prefs.enabled_opt_in.contains(id) { out.push(id.clone()) }
+    }
+    out
+}
+
+pub fn prefs_uses_explicit_list(prefs: ScanPreferences) -> bool {
+    !prefs_active_opt_ins(prefs).is_empty() || prefs.trash_enabled
+}
+
+pub fn prefs_validation_error(prefs: ScanPreferences) -> Option<str> {
+    if !prefs.trash_enabled { return .None }
+    match prefs.trash_age_days {
+        .Some(days) if days > 0 => .None,
+        _ => .Some("Trash is off by default and has no default age rule. Enter a positive age rule (> 0 days) to pass --older-than N; never blind-empty Trash."),
+    }
+}
+
+pub fn prefs_enabled_category_ids(prefs: ScanPreferences) -> Vec<str> {
+    let ids = catalog_default_ids()
+    for id in prefs_active_opt_ins(prefs) { ids.push(id.clone()) }
+    match (prefs.trash_enabled, prefs.trash_age_days) {
+        (true, .Some(d)) if d > 0 => ids.push(TRASH_ID.clone()),
+        _ => (),
+    }
+    ids
+}
+
+/// CLI arguments for scan/clean (single source so scan, preview, and
+/// apply always use identical category/scope/age rules).
+pub fn prefs_engine_arguments(prefs: ScanPreferences) -> Vec<str> {
+    let args: Vec<str> = []
+    if prefs_uses_explicit_list(prefs) {
+        args.push("--category")
+        let joined = ""
+        let first = true
+        for id in prefs_enabled_category_ids(prefs) {
+            if !first { joined.push(",") }
+            first = false
+            joined.push(id)
+        }
+        args.push(joined)
+    }
+    match (prefs.trash_enabled, prefs.trash_age_days) {
+        (true, .Some(d)) if d > 0 => {
+            args.push("--older-than")
+            args.push("${d}")
+        }
+        _ => (),
+    }
+    if prefs.include_global_caches {
+        args.push("--include-global-caches")
+    }
+    args
+}
+
+pub fn prefs_discovery_requirement_met(prefs: ScanPreferences, id: str) -> bool {
+    if catalog_requires_explicit(id) {
+        if id == TRASH_ID {
+            if !prefs.trash_enabled || prefs_validation_error(prefs).is_some() { return false }
+        } else if !prefs.enabled_opt_in.contains(id) {
+            return false
+        }
+    }
+    if catalog_is_global(id) && !prefs.include_global_caches {
+        return false
+    }
+    true
+}
+
+pub struct CategoryUsage {
+    pub id: str,
+    pub has_scan_data: bool,
+    pub item_count: i64,
+    pub bytes: u64,
+    pub safe_item_count: i64,
+    pub safe_bytes: u64,
+}
+
+pub fn category_usages(result: Option<ScanResult>) -> Vec<CategoryUsage> {
+    let out: Vec<CategoryUsage> = []
+    let has = result.is_some()
+    for id in catalog_all_ids() {
+        let count: i64 = 0
+        let byt: u64 = 0
+        let safe_count: i64 = 0
+        let safe_bytes: u64 = 0
+        match result.clone() {
+            .Some(r) => {
+                match r.summary.by_category.lookup(id.clone()) {
+                    .Some(e) => {
+                        count = e.0
+                        byt = e.1
+                    }
+                    .None => (),
+                }
+                for it in r.items.clone() {
+                    if it.category == id && it.contained_by.is_none() {
+                        if it.safe && !scan_item_is_report_only(it.clone()) {
+                            safe_count = safe_count + 1
+                            safe_bytes = safe_bytes + it.bytes
+                        }
+                    }
+                }
+            }
+            .None => (),
+        }
+        out.push(CategoryUsage { id: id.clone(), has_scan_data: has, item_count: count, bytes: byt, safe_item_count: safe_count, safe_bytes })
+    }
+    out
+}
+
+test "preferences trash gate" {
+    let prefs = ScanPreferences.new()
+    assert prefs_validation_error(prefs).is_none()
+    let prefs2 = ScanPreferences { include_global_caches: false, enabled_opt_in: Set.new(), trash_enabled: true, trash_age_days: .None }
+    assert prefs_validation_error(prefs2).is_some()
+    let prefs3 = ScanPreferences { include_global_caches: false, enabled_opt_in: Set.new(), trash_enabled: true, trash_age_days: .Some(30i64) }
+    assert prefs_validation_error(prefs3).is_none()
+    assert prefs_enabled_category_ids(prefs3).contains("trash")
+    assert !prefs_enabled_category_ids(prefs).contains("trash")
+}

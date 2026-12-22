@@ -1,0 +1,72 @@
+namespace scourmb
+
+// Deterministic byte formatting (1024-based, one decimal at most,
+// KB/MB/GB labels like the Swift app). Locale-independent.
+pub fn format_bytes(value: u64) -> str {
+    if value < 1024u64 { return "${value} B" }
+    let units = ["KB", "MB", "GB", "TB", "PB"]
+    let cur = value.to_f64()
+    let unit = "B"
+    for u in units {
+        cur = cur / 1024.0
+        unit = u
+        if cur < 1024.0 { break }
+    }
+    let text = std.text.fmt_f64_fixed(cur, 1u64)
+    let trimmed = if text.ends_with(".0") { text[0u64..text.len() - 2].clone() } else { text }
+    "${trimmed} ${unit}"
+}
+
+pub fn format_age(days: i64) -> str {
+    if days < 0 { "age unknown" }
+    else if days == 0 { "today" }
+    else if days == 1 { "1d ago" }
+    else { "${days}d ago" }
+}
+
+/// Free bytes on the boot volume via `df -k /` (display stat only).
+pub fn disk_free_bytes() -> Option<u64> needs { std.sys.Process } {
+    let r = run_engine_raw("/bin/df", ["-k", "/"], 5.0)
+    match r {
+        .Some(out) => {
+            if out.timed_out || out.exit_code != 0 { return .None }
+            let lines = out.stdout.split("\n")
+            if lines.len() < 2u64 { return .None }
+            let fields = split_ws_pub(lines[1])
+            if fields.len() < 4u64 { return .None }
+            let avail_kib = try { std.num.parse_u64(fields[3])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+            .Some(avail_kib * 1024u64)
+        }
+        .None => .None,
+    }
+}
+
+pub fn split_ws_pub(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in s.split(" ") {
+        if !part.is_empty() { out.push(part.clone()) }
+    }
+    // df columns are single-space separated in -k output after the
+    // filesystem column; also collapse any tabs.
+    out
+}
+
+pub fn now_rfc3339() -> str needs { std.sys.Clock } {
+    let sec = std.time.wall_ns() / 1000000000i64
+    std.time.format_rfc3339(std.time.Timestamp { ns: sec * 1000000000i64 })
+}
+
+/// Filename-safe timestamp (colons → dashes), like Swift scourTimestamp.
+pub fn now_timestamp() -> str needs { std.sys.Clock } {
+    let s = now_rfc3339()
+    s.replace(":", "-")
+}
+
+test "format bytes" {
+    assert format_bytes(0u64) == "0 B"
+    assert format_bytes(1024u64) == "1 KB"
+    assert format_bytes(1536u64) == "1.5 KB"
+    assert format_age(-1i64) == "age unknown"
+    assert format_age(0i64) == "today"
+    assert format_age(3i64) == "3d ago"
+}

@@ -1,0 +1,330 @@
+namespace scourmb
+
+// App-local storage under `~/Library/Application Support/ScourMenuBar`:
+// append-only JSONL audit log, last-scan summary, selection artifacts,
+// and the engine-path override (plain text file; the Swift app used
+// UserDefaults — deviation documented in the conversion plan).
+pub struct AppPaths {
+    pub support_dir: str,
+}
+
+pub fn AppPaths.default_support_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { "/tmp" } else { "${home}/Library/Application Support/ScourMenuBar" }
+}
+
+pub fn paths_audit_file(p: AppPaths) -> str {
+    "${p.support_dir}/audit.jsonl"
+}
+
+pub fn paths_last_scan_file(p: AppPaths) -> str {
+    "${p.support_dir}/last-scan.json"
+}
+
+pub fn paths_selections_dir(p: AppPaths) -> str {
+    "${p.support_dir}/selections"
+}
+
+pub fn paths_override_file(p: AppPaths) -> str {
+    "${p.support_dir}/engine-override.txt"
+}
+
+pub fn ensure_dir(path: str) -> bool needs { std.os.Libc } {
+    try { std.os.mkdir_all(path)?; true } catch { std.os.Errno { .. } => false }
+}
+
+pub fn read_text_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+}
+
+pub fn write_text_file(path: str, text: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let parent = parent_dir(path)
+    if !ensure_dir(parent) { return false }
+    try { std.sys.write_text(path, text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn parent_dir(path: str) -> str {
+    let parts = path.split("/")
+    let last = path.len()
+    for i in 0..parts.len() {
+        let _ = i
+    }
+    // find last '/'
+    let bytes: [u8] = path
+    let idx: u64 = u64.MAX
+    for i in 0..bytes.len() {
+        if bytes[i] == 47u8 { idx = i }
+    }
+    if idx == u64.MAX || idx == 0u64 { "/" } else { path[0u64..idx].clone() }
+}
+
+pub fn json_escape_mb(s: str) -> str {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34u8)
+    for b in bytes {
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b < 32u8 {
+            out.push_str("\\u")
+            out.push_str(std.text.fmt_hex_u64(b.to_u64(), 4u64))
+        } else { out.push_byte(b) }
+    }
+    out.push_byte(34u8)
+    try { out.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+pub fn opt_str_json(v: Option<str>) -> str {
+    match v {
+        .Some(s) => json_escape_mb(s.clone()),
+        .None => "null",
+    }
+}
+
+pub struct AuditItem {
+    pub path: str,
+    pub category: Option<str>,
+    pub bytes: u64,
+    pub bytes_freed: u64,
+    pub verdict: str,
+    pub reason: Option<str>,
+}
+
+pub fn audit_item_json(item: AuditItem) -> str {
+    let s = "{\"bytes\":${item.bytes},\"bytes_freed\":${item.bytes_freed}"
+    match item.category.clone() {
+        .Some(c) => s.push(",\"category\":${json_escape_mb(c)}"),
+        .None => (),
+    }
+    s.push(",\"path\":${json_escape_mb(item.path.clone())}")
+    match item.reason.clone() {
+        .Some(r) => s.push(",\"reason\":${json_escape_mb(r)}"),
+        .None => (),
+    }
+    s.push(",\"verdict\":${json_escape_mb(item.verdict.clone())}}")
+    s
+}
+
+pub struct AuditEntry {
+    pub id: str,
+    pub timestamp: str,
+    pub partial: bool,
+    pub freed_bytes: u64,
+    pub deleted: Vec<AuditItem>,
+    pub failed: Vec<AuditItem>,
+    pub skipped: Vec<AuditItem>,
+}
+
+pub fn audit_entry_json(entry: AuditEntry) -> str {
+    let s = "{\"deleted\":["
+    let first = true
+    for it in entry.deleted.clone() {
+        if !first { s.push(",") }
+        first = false
+        s.push(audit_item_json(it))
+    }
+    s.push("],\"failed\":[")
+    first = true
+    for it in entry.failed.clone() {
+        if !first { s.push(",") }
+        first = false
+        s.push(audit_item_json(it))
+    }
+    s.push("],\"freed_bytes\":${entry.freed_bytes},\"id\":${json_escape_mb(entry.id.clone())},\"partial\":${if entry.partial { "true" } else { "false" }},\"skipped\":[")
+    first = true
+    for it in entry.skipped.clone() {
+        if !first { s.push(",") }
+        first = false
+        s.push(audit_item_json(it))
+    }
+    s.push("],\"timestamp\":${json_escape_mb(entry.timestamp.clone())}}")
+    s
+}
+
+pub fn parse_audit_item(v: std.json.Value) -> Option<AuditItem> {
+    .Some(AuditItem {
+        path: dom_str(dom_get(v.clone(), "path") ?? .Null) ?? "",
+        category: dom_str(dom_get(v.clone(), "category") ?? .Null),
+        bytes: dom_u64(dom_get(v.clone(), "bytes") ?? .Null) ?? 0u64,
+        bytes_freed: dom_u64(dom_get(v.clone(), "bytes_freed") ?? .Null) ?? 0u64,
+        verdict: dom_str(dom_get(v.clone(), "verdict") ?? .Null) ?? "",
+        reason: dom_str(dom_get(v.clone(), "reason") ?? .Null),
+    })
+}
+
+pub fn parse_audit_entry(text: str) -> Option<AuditEntry> {
+    let dom = parse_json_dom(text) ?? return .None
+    let deleted: Vec<AuditItem> = []
+    let failed: Vec<AuditItem> = []
+    let skipped: Vec<AuditItem> = []
+    match dom_list(dom_get(dom.clone(), "deleted") ?? .Null) {
+        .Some(list) => {
+            for el in list {
+                match parse_audit_item(el) {
+                    .Some(it) => deleted.push(it),
+                    .None => (),
+                }
+            }
+        }
+        .None => (),
+    }
+    match dom_list(dom_get(dom.clone(), "failed") ?? .Null) {
+        .Some(list) => {
+            for el in list {
+                match parse_audit_item(el) {
+                    .Some(it) => failed.push(it),
+                    .None => (),
+                }
+            }
+        }
+        .None => (),
+    }
+    match dom_list(dom_get(dom.clone(), "skipped") ?? .Null) {
+        .Some(list) => {
+            for el in list {
+                match parse_audit_item(el) {
+                    .Some(it) => skipped.push(it),
+                    .None => (),
+                }
+            }
+        }
+        .None => (),
+    }
+    .Some(AuditEntry {
+        id: dom_str(dom_get(dom.clone(), "id") ?? .Null) ?? "",
+        timestamp: dom_str(dom_get(dom.clone(), "timestamp") ?? .Null) ?? "",
+        partial: dom_bool(dom_get(dom.clone(), "partial") ?? .Null) ?? false,
+        freed_bytes: dom_u64(dom_get(dom.clone(), "freed_bytes") ?? .Null) ?? 0u64,
+        deleted,
+        failed,
+        skipped,
+    })
+}
+
+pub fn audit_load_entries(paths: AppPaths) -> Vec<AuditEntry> needs { std.sys.Fs } {
+    let out: Vec<AuditEntry> = []
+    match read_text_file(paths_audit_file(paths)) {
+        .Some(text) => {
+            for line in text.split("\n") {
+                if line.is_empty() { continue }
+                match parse_audit_entry(line.clone()) {
+                    .Some(e) => out.push(e),
+                    .None => (),
+                }
+            }
+        }
+        .None => (),
+    }
+    out
+}
+
+pub fn audit_append(paths: AppPaths, entry: AuditEntry) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if !ensure_dir(paths.support_dir.clone()) { return false }
+    let file = paths_audit_file(paths)
+    let line = "${audit_entry_json(entry)}\n"
+    let existing: Option<str> = try { .Some(std.sys.Fs.read_text(file.clone())?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+    match existing {
+        .Some(prev) => write_text_file(file, "${prev}${line}"),
+        .None => write_text_file(file, line),
+    }
+}
+
+pub fn selection_file_json(paths_spec: Vec<str>, categories_spec: Option<Vec<str>>) -> str {
+    let s = "{\n  \"paths\": ["
+    let first = true
+    for p in paths_spec {
+        if !first { s.push(", ") }
+        first = false
+        s.push(json_escape_mb(p.clone()))
+    }
+    s.push("]")
+    match categories_spec {
+        .Some(cats) => {
+            s.push(",\n  \"categories\": [")
+            let fc = true
+            for c in cats {
+                if !fc { s.push(", ") }
+                fc = false
+                s.push(json_escape_mb(c.clone()))
+            }
+            s.push("]")
+        }
+        .None => (),
+    }
+    s.push(",\n  \"schema_version\": 1\n}\n")
+    s
+}
+
+pub fn write_selection_file(paths: AppPaths, spec_paths: Vec<str>, spec_categories: Option<Vec<str>>, timestamp: str, unique_suffix: str) -> Option<str> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let dir = paths_selections_dir(paths)
+    if !ensure_dir(dir.clone()) { return .None }
+    let file = "${dir}/selection-${timestamp}-${unique_suffix}.json"
+    if write_text_file(file.clone(), selection_file_json(spec_paths, spec_categories)) {
+        .Some(file)
+    } else {
+        .None
+    }
+}
+
+pub struct LastScanRecord {
+    pub generated_at: str,
+    pub item_count: i64,
+    pub total_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub skipped_bytes: u64,
+}
+
+pub fn last_scan_from_result(result: ScanResult) -> LastScanRecord {
+    LastScanRecord {
+        generated_at: result.generated_at.clone() ?? "",
+        item_count: result.summary.item_count,
+        total_bytes: result.summary.total_bytes,
+        reclaimable_bytes: result.summary.reclaimable_bytes,
+        skipped_bytes: result.summary.skipped_bytes,
+    }
+}
+
+pub fn last_scan_load(paths: AppPaths) -> Option<LastScanRecord> needs { std.sys.Fs } {
+    let text = read_text_file(paths_last_scan_file(paths)) ?? return .None
+    let dom = parse_json_dom(text) ?? return .None
+    .Some(LastScanRecord {
+        generated_at: dom_str(dom_get(dom.clone(), "generated_at") ?? .Null) ?? "",
+        item_count: dom_i64(dom_get(dom.clone(), "item_count") ?? .Null) ?? 0i64,
+        total_bytes: dom_u64(dom_get(dom.clone(), "total_bytes") ?? .Null) ?? 0u64,
+        reclaimable_bytes: dom_u64(dom_get(dom.clone(), "reclaimable_bytes") ?? .Null) ?? 0u64,
+        skipped_bytes: dom_u64(dom_get(dom.clone(), "skipped_bytes") ?? .Null) ?? 0u64,
+    })
+}
+
+pub fn last_scan_save(paths: AppPaths, record: LastScanRecord) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let text = "{\"generated_at\":${json_escape_mb(record.generated_at.clone())},\"item_count\":${record.item_count},\"reclaimable_bytes\":${record.reclaimable_bytes},\"skipped_bytes\":${record.skipped_bytes},\"total_bytes\":${record.total_bytes}}\n"
+    write_text_file(paths_last_scan_file(paths), text)
+}
+
+pub fn make_unique_id() -> str needs { std.sys.Clock } {
+    // Hex from wall-clock + pid-ish mixing (uniqueness within a run is
+    // sufficient for audit ids / selection filenames).
+    let t: u64 = std.time.wall_ns().to_u64()
+    let x = t ^ (t << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    std.text.fmt_hex_u64(x & 0xffffffffffffffffu64, 16u64)
+}
+
+test "audit roundtrip" {
+    let e = AuditEntry {
+        id: "abc", timestamp: "2026-01-01T00:00:00Z", partial: false, freed_bytes: 10u64,
+        deleted: [AuditItem { path: "/x", category: .Some("swift-build"), bytes: 10u64, bytes_freed: 10u64, verdict: "deleted", reason: .None }],
+        failed: [], skipped: [],
+    }
+    match parse_audit_entry(audit_entry_json(e)) {
+        .Some(back) => {
+            assert back.id == "abc"
+            assert back.deleted.len() == 1u64
+        }
+        .None => assert false,
+    }
+}

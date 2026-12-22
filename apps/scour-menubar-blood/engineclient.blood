@@ -1,0 +1,191 @@
+namespace scourmb
+
+pub struct EngineRunOutput {
+    pub exit_code: i64,
+    pub stdout: str,
+    pub stderr: str,
+    pub timed_out: bool,
+}
+
+pub fn run_engine_raw(binary: str, args: Vec<str>, timeout_seconds: f64) -> Option<EngineRunOutput> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: binary.clone(),
+        args: args.clone(),
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: (timeout_seconds * 1000000000.0).to_u64(),
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return .Some(EngineRunOutput { exit_code: -1, stdout: "", stderr: "", timed_out: true }),
+        std.sys.IoError { .. } => return .None,
+    }
+    let code: i64 = match out.status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        _ => -1i64,
+    }
+    .Some(EngineRunOutput { exit_code: code, stdout: out.stdout.clone(), stderr: out.stderr.clone(), timed_out: out.timed_out })
+}
+
+pub fn is_executable_file(path: str) -> bool needs { std.os.Libc } {
+    let st: Option<std.sys.CStat> = try { .Some(std.os.lstat(path)?) } catch { std.os.Errno { .. } => .None }
+    match st {
+        .Some(s) => (std.sys.stat_mode(s) & 0o111u16) != 0u16,
+        .None => false,
+    }
+}
+
+/// Engine discovery: override → bundled candidates → search dirs.
+pub fn engine_locate(override_path: Option<str>, bundled: Vec<str>, search_dirs: Vec<str>) -> Option<str> needs { std.os.Libc } {
+    let candidates: Vec<str> = []
+    match override_path.clone() {
+        .Some(o) => {
+            if !o.is_empty() { candidates.push(o.clone()) }
+        }
+        .None => (),
+    }
+    for c in bundled { candidates.push(c.clone()) }
+    for d in search_dirs {
+        if d.is_empty() { continue }
+        candidates.push(if d.ends_with("/") { "${d}scour" } else { "${d}/scour" })
+    }
+    for c in candidates {
+        if is_executable_file(c.clone()) { return .Some(c.clone()) }
+    }
+    .None
+}
+
+pub fn bundled_candidates(bundle_path: str) -> Vec<str> {
+    [
+        "${bundle_path}/Contents/Helpers/scour",
+        "${bundle_path}/Contents/MacOS/scour",
+        "${bundle_path}/scour",
+    ]
+}
+
+pub fn default_search_dirs(env_path: Option<str>, home: str) -> Vec<str> {
+    let dirs: Vec<str> = []
+    match env_path.clone() {
+        .Some(p) => {
+            for part in p.split(":") { dirs.push(part.clone()) }
+        }
+        .None => (),
+    }
+    for d in ["/opt/homebrew/bin", "/usr/local/bin", "${home}/.local/bin", "${home}/bin"] {
+        dirs.push(d.clone())
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for d in dirs {
+        if seen.insert(d.clone()) { out.push(d.clone()) }
+    }
+    out
+}
+
+@derive(std.Eq, std.Copy)
+pub enum EngineAvailabilityKind {
+    Ready,
+    Missing,
+    Incompatible,
+}
+
+pub struct EngineAvailability {
+    pub kind: EngineAvailabilityKind,
+    pub path: str,
+    pub version: str,
+    pub reason: str,
+}
+
+pub struct EngineClient {
+    pub binary: str,
+}
+
+pub fn EngineClient.run(self_: EngineClient, args: Vec<str>, timeout_seconds: f64) -> EngineRunOutput needs { std.sys.Process } {
+    match run_engine_raw(self_.binary.clone(), args, timeout_seconds) {
+        .Some(o) => {
+            if o.timed_out {
+                EngineRunOutput { exit_code: -1, stdout: o.stdout.clone(), stderr: o.stderr.clone(), timed_out: true }
+            } else {
+                o
+            }
+        }
+        .None => EngineRunOutput { exit_code: -1, stdout: "", stderr: "", timed_out: false },
+    }
+}
+
+pub fn EngineClient.probe_version(self_: EngineClient) -> Option<str> needs { std.sys.Process } {
+    let out = EngineClient.run(self_, ["--version"], 10.0)
+    let text = out.stdout.trim().clone()
+    if !text.starts_with("scour ") { return .None }
+    let v = text["scour ".len()..text.len()].trim().clone()
+    if v.is_empty() { .None } else { .Some(v) }
+}
+
+pub fn EngineClient.probe_help_v12(self_: EngineClient) -> bool needs { std.sys.Process } {
+    let out = EngineClient.run(self_, ["--help"], 10.0)
+    out.stdout.contains("--progress") && out.stdout.contains("--selection-file")
+}
+
+pub fn EngineClient.doctor(self_: EngineClient) -> Option<DoctorResult> needs { std.sys.Process } {
+    let out = EngineClient.run(self_, ["doctor", "--json"], 30.0)
+    if out.exit_code != 0 && out.exit_code != 1 { return .None }
+    parse_doctor_result(out.stdout)
+}
+
+pub fn EngineClient.scan(self_: EngineClient, options_args: Vec<str>) -> Option<ScanResult> needs { std.sys.Process } {
+    let args: Vec<str> = ["scan", "--json", "--progress"]
+    for a in options_args { args.push(a.clone()) }
+    let out = EngineClient.run(self_, args, 0.0)
+    if out.exit_code != 0 && out.exit_code != 1 { return .None }
+    parse_scan_result(out.stdout)
+}
+
+pub fn EngineClient.clean_dry_run(self_: EngineClient, selection_file: Option<str>, options_args: Vec<str>) -> Option<ScanResult> needs { std.sys.Process } {
+    let args: Vec<str> = ["clean", "--json", "--progress"]
+    for a in options_args { args.push(a.clone()) }
+    match selection_file {
+        .Some(sf) => {
+            args.push("--selection-file")
+            args.push(sf.clone())
+        }
+        .None => (),
+    }
+    let out = EngineClient.run(self_, args, 0.0)
+    if out.exit_code != 0 && out.exit_code != 1 { return .None }
+    parse_scan_result(out.stdout)
+}
+
+pub struct CleanApplyOutcome {
+    pub result: Option<ScanResult>,
+    pub events: Vec<ProgressEvent>,
+    pub exit_code: i64,
+}
+
+pub fn EngineClient.clean_apply(self_: EngineClient, selection_file: str, options_args: Vec<str>) -> CleanApplyOutcome needs { std.sys.Process } {
+    let args: Vec<str> = ["clean", "--json", "--progress", "--apply"]
+    for a in options_args { args.push(a.clone()) }
+    args.push("--selection-file")
+    args.push(selection_file.clone())
+    let out = EngineClient.run(self_, args, 0.0)
+    let result: Option<ScanResult> = if out.exit_code == 0 || out.exit_code == 1 {
+        parse_scan_result(out.stdout.clone())
+    } else {
+        Option.None
+    }
+    CleanApplyOutcome { result, events: parse_progress_lines(out.stderr.clone()), exit_code: out.exit_code }
+}
+
+pub fn engine_gate_check(binary: str) -> EngineAvailability needs { std.sys.Process } {
+    let client = EngineClient { binary: binary.clone() }
+    let version = match EngineClient.probe_version(client.clone()) {
+        .Some(v) => v,
+        .None => return EngineAvailability { kind: .Incompatible, path: binary.clone(), version: "", reason: "“${binary}” did not report a scour version." },
+    }
+    if !EngineClient.probe_help_v12(client.clone()) {
+        return EngineAvailability { kind: .Incompatible, path: binary.clone(), version: version.clone(), reason: "scour at ${binary} predates the v1.2 --progress/--selection-file contract. Rebuild or update the engine (schema_version 1 is not enough)." }
+    }
+    match EngineClient.doctor(client.clone()) {
+        .Some(_) => EngineAvailability { kind: .Ready, path: binary.clone(), version, reason: "" },
+        .None => EngineAvailability { kind: .Incompatible, path: binary.clone(), version: version.clone(), reason: "Engine doctor check failed: not schema_version 1 JSON." },
+    }
+}

@@ -1,0 +1,541 @@
+namespace scourmb
+
+@derive(std.Eq, std.Copy)
+pub enum EngineStatusKind {
+    Checking,
+    Missing,
+    Incompatible,
+    Ready,
+}
+
+@derive(std.Eq, std.Copy)
+pub enum RunPhase {
+    Idle,
+    Scanning,
+    Cleaning,
+}
+
+/// Pure reducer over engine deletion events: audit is built ONLY from
+/// engine-confirmed events (no optimistic UI).
+pub struct CleanRunState {
+    pub started_count: i64,
+    pub deleted: Vec<AuditItem>,
+    pub failed: Vec<AuditItem>,
+    pub skipped: Vec<AuditItem>,
+    pub terminal_freed: Option<u64>,
+    pub last_error: Option<str>,
+}
+
+pub fn CleanRunState.new() -> CleanRunState {
+    CleanRunState { started_count: 0, deleted: [], failed: [], skipped: [], terminal_freed: .None, last_error: .None }
+}
+
+pub fn clean_state_apply(mut s: CleanRunState, e: ProgressEvent) {
+    match e.kind {
+        .Progress => (),
+        .ErrorEv => {
+            match (e.message.clone(), e.path.clone()) {
+                (.Some(m), _) => s.last_error = .Some(m),
+                (_, .Some(p)) => s.last_error = .Some(p),
+                _ => (),
+            }
+        }
+        .Done => s.terminal_freed = e.freed_bytes.clone(),
+        .CleanCompleted => s.terminal_freed = e.freed_bytes.clone(),
+        .ItemDeleteStarted => s.started_count = s.started_count + 1,
+        .ItemDeleted => s.deleted.push(AuditItem { path: e.path.clone() ?? "", category: e.category.clone(), bytes: e.bytes ?? 0u64, bytes_freed: e.bytes_freed ?? 0u64, verdict: "deleted", reason: .None }),
+        .ItemDeleteFailed => s.failed.push(AuditItem { path: e.path.clone() ?? "", category: e.category.clone(), bytes: e.bytes ?? 0u64, bytes_freed: 0u64, verdict: "failed", reason: e.reason.clone() }),
+        .ItemSkippedUnsafe => s.skipped.push(AuditItem { path: e.path.clone() ?? "", category: e.category.clone(), bytes: e.bytes ?? 0u64, bytes_freed: 0u64, verdict: "skipped_unsafe", reason: e.reason.clone() }),
+        .Unknown => (),
+    }
+}
+
+pub fn clean_state_resolved_count(s: CleanRunState) -> i64 {
+    s.deleted.len().to_i64() + s.failed.len().to_i64() + s.skipped.len().to_i64()
+}
+
+pub fn clean_state_confirmed_freed(s: CleanRunState) -> u64 {
+    let total: u64 = 0
+    for it in s.deleted.clone() { total = total + it.bytes_freed }
+    total
+}
+
+pub struct ConfirmModel {
+    pub items: Vec<ScanItem>,
+    pub counted_bytes: u64,
+    pub gross_bytes: u64,
+    pub selection_file_path: str,
+    pub options_args: Vec<str>,
+}
+
+pub struct CompletionSummary {
+    pub freed_bytes: u64,
+    pub entry_id: str,
+    pub deleted: Vec<AuditItem>,
+    pub failed: Vec<AuditItem>,
+    pub skipped: Vec<AuditItem>,
+    pub partial: bool,
+}
+
+pub struct AttentionItem {
+    pub id: str,
+    pub title: str,
+    pub detail: str,
+    pub shows_fda_button: bool,
+}
+
+pub fn doctor_attention(checks: Vec<DoctorCheck>) -> Vec<AttentionItem> {
+    let out: Vec<AttentionItem> = []
+    for check in checks {
+        if !doctor_check_is_problem(check.clone()) { continue }
+        match check.name.clone() {
+            "config" => {
+                if check.status == "fail" {
+                    out.push(AttentionItem { id: check.name.clone(), title: "Scour config problem", detail: check.detail.clone(), shows_fda_button: false })
+                } else {
+                    out.push(AttentionItem { id: check.name.clone(), title: "No paths are protected", detail: "scour's protected list is empty, so nothing is protected from deletion. Add protected paths to ~/.config/scour/config.toml. (${check.detail})", shows_fda_button: false })
+                }
+            }
+            "full-disk-access" => out.push(AttentionItem { id: check.name.clone(), title: "Full Disk Access may be missing", detail: "scour may be unable to read some Library locations. Grant Full Disk Access to the scour app (and the engine it launches) in System Settings. (${check.detail})", shows_fda_button: true }),
+            "git" => {
+                if check.status == "fail" {
+                    out.push(AttentionItem { id: check.name.clone(), title: "Git not found", detail: "Git-guarded items will be treated as unsafe. Install git or fix PATH. (${check.detail})", shows_fda_button: false })
+                }
+            }
+            "disk-free" => out.push(AttentionItem { id: check.name.clone(), title: "Low disk space", detail: check.detail.clone(), shows_fda_button: false }),
+            _ => (),
+        }
+    }
+    out
+}
+
+pub const FDA_SETTINGS_URL: str = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+
+/// Whole-app state (Blood ui state; mutated only in `on` handlers).
+pub struct AppState {
+    pub engine_kind: EngineStatusKind,
+    pub engine_path: str,
+    pub engine_version: str,
+    pub engine_reason: str,
+    pub disk_free: Option<u64>,
+    pub scan_result: Option<ScanResult>,
+    pub last_scan: Option<LastScanRecord>,
+    pub doctor_checks: Vec<DoctorCheck>,
+    pub attention: Vec<AttentionItem>,
+    pub phase: RunPhase,
+    pub error_message: Option<str>,
+    pub sheet_error: Option<str>,
+    pub preview: Option<PreviewSelection>,
+    pub preview_refused_count: i64,
+    pub confirm: Option<ConfirmModel>,
+    pub completion: Option<CompletionSummary>,
+    pub clean_state: CleanRunState,
+    pub audit_entries: Vec<AuditEntry>,
+    pub prefs: ScanPreferences,
+    pub trash_age_text: str,
+    pub scan_options_used: Vec<str>,
+    pub has_scan_options: bool,
+    pub paths: AppPaths,
+    pub engine_override: str,
+}
+
+pub fn AppState.new(paths: AppPaths) -> AppState {
+    AppState {
+        engine_kind: .Checking,
+        engine_path: "",
+        engine_version: "",
+        engine_reason: "",
+        disk_free: .None,
+        scan_result: .None,
+        last_scan: .None,
+        doctor_checks: [],
+        attention: [],
+        phase: .Idle,
+        error_message: .None,
+        sheet_error: .None,
+        preview: .None,
+        preview_refused_count: 0,
+        confirm: .None,
+        completion: .None,
+        clean_state: CleanRunState.new(),
+        audit_entries: [],
+        prefs: ScanPreferences.new(),
+        trash_age_text: "",
+        scan_options_used: [],
+        has_scan_options: false,
+        paths: paths.clone(),
+        engine_override: "",
+    }
+}
+
+pub fn state_is_ready(s: AppState) -> bool {
+    s.engine_kind == .Ready
+}
+
+pub fn state_can_scan(s: AppState) -> bool {
+    state_is_ready(s) && s.phase == .Idle && prefs_validation_error(s.prefs.clone()).is_none()
+}
+
+pub fn state_can_clean(s: AppState) -> bool {
+    if !state_can_scan(s) { return false }
+    match s.scan_result.clone() {
+        .Some(r) => {
+            for it in r.items.clone() {
+                if it.safe && !scan_item_is_report_only(it) { return true }
+            }
+            false
+        }
+        .None => false,
+    }
+}
+
+pub fn state_status_title(s: AppState) -> str {
+    match s.engine_kind {
+        .Checking => "Scour",
+        .Missing => "Scour — no engine",
+        .Incompatible => "Scour — engine issue",
+        .Ready => {
+            match s.phase {
+                .Scanning => return "Scanning…",
+                .Cleaning => return "Cleaning…",
+                .Idle => (),
+            }
+            if !s.attention.is_empty() { return "Attention" }
+            let free: Option<str> = match s.disk_free {
+                .Some(f) => Option.Some(format_bytes(f)),
+                .None => Option.None,
+            }
+            let reclaim: Option<str> = match (s.scan_result.clone(), s.last_scan.clone()) {
+                (.Some(r), _) => Option.Some(format_bytes(r.summary.reclaimable_bytes)),
+                (.None, .Some(l)) => Option.Some(format_bytes(l.reclaimable_bytes)),
+                _ => Option.None,
+            }
+            match (free, reclaim) {
+                (.Some(f), .Some(r)) => "${f} free · ${r} reclaimable",
+                (.Some(f), .None) => "${f} free",
+                _ => "Scour",
+            }
+        }
+    }
+}
+
+pub fn state_refresh_disk_free(mut s: AppState) needs { std.sys.Process } {
+    s.disk_free = disk_free_bytes()
+}
+
+pub fn state_load_persisted(mut s: AppState) needs { std.sys.Fs } {
+    s.audit_entries = audit_load_entries(s.paths.clone())
+    s.last_scan = last_scan_load(s.paths.clone())
+    match read_text_file(paths_override_file(s.paths.clone())) {
+        .Some(t) => s.engine_override = t.trim().clone(),
+        .None => (),
+    }
+}
+
+pub fn state_locate_engine(s: AppState) -> Option<str> needs { std.os.Libc, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let self_path_str: str = try { std.os.self_path()? } catch { std.os.Errno { .. } => "" }
+    let bundle = ""
+    if !self_path_str.is_empty() {
+        // Binary lives at ScourMenuBar.app/Contents/MacOS/<bin> when
+        // bundled; the bundle root is three levels up.
+        bundle = parent_dir(parent_dir(parent_dir(self_path_str)))
+    }
+    let bundled = if bundle.is_empty() { [] } else { bundled_candidates(bundle) }
+    let dirs = default_search_dirs(std.sys.Env.var("PATH"), home.clone())
+    let override_opt: Option<str> = if s.engine_override.is_empty() { .None } else { .Some(s.engine_override.clone()) }
+    engine_locate(override_opt, bundled, dirs)
+}
+
+pub fn state_refresh_engine(mut s: AppState) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    s.engine_kind = .Checking
+    let binary = match state_locate_engine(s.clone()) {
+        .Some(b) => b,
+        .None => {
+            s.engine_kind = .Missing
+            s.doctor_checks = []
+            s.attention = []
+            return
+        }
+    }
+    let avail = engine_gate_check(binary.clone())
+    match avail.kind {
+        .Ready => {
+            s.engine_kind = .Ready
+            s.engine_path = binary.clone()
+            s.engine_version = avail.version.clone()
+            s.engine_reason = ""
+            state_refresh_doctor(mut s)
+        }
+        .Missing => {
+            s.engine_kind = .Missing
+        }
+        .Incompatible => {
+            s.engine_kind = .Incompatible
+            s.engine_path = binary.clone()
+            s.engine_reason = avail.reason.clone()
+        }
+    }
+}
+
+pub fn state_refresh_doctor(mut s: AppState) needs { std.sys.Process } {
+    if !state_is_ready(s) { return }
+    let client = EngineClient { binary: s.engine_path.clone() }
+    match EngineClient.doctor(client) {
+        .Some(d) => {
+            s.attention = doctor_attention(d.checks.clone())
+            s.doctor_checks = d.checks.clone()
+        }
+        .None => {
+            s.error_message = .Some("Doctor check failed: not schema_version 1 JSON.")
+        }
+    }
+}
+
+pub fn state_set_engine_override(mut s: AppState, path: str) needs { std.sys.Fs, std.os.Libc } {
+    let t = path.trim().clone()
+    s.engine_override = t.clone()
+    if t.is_empty() {
+        // Clearing: rewrite empty (read treats empty as unset).
+        let _w1 = write_text_file(paths_override_file(s.paths.clone()), "")
+    } else {
+        let _w2 = write_text_file(paths_override_file(s.paths.clone()), t)
+    }
+}
+
+pub fn state_run_scan(mut s: AppState) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    match prefs_validation_error(s.prefs.clone()) {
+        .Some(msg) => {
+            s.error_message = .Some(msg)
+            return
+        }
+        .None => (),
+    }
+    if !state_can_scan(s) { return }
+    let options = prefs_engine_arguments(s.prefs.clone())
+    s.phase = .Scanning
+    s.error_message = .None
+    let client = EngineClient { binary: s.engine_path.clone() }
+    let result = EngineClient.scan(client, options.clone())
+    s.phase = .Idle
+    match result {
+        .Some(r) => {
+            s.scan_options_used = options.clone()
+            s.has_scan_options = true
+            s.completion = .None
+            let record = last_scan_from_result(r.clone())
+            s.last_scan = .Some(record.clone())
+            last_scan_save(s.paths.clone(), record)
+            s.scan_result = .Some(r)
+        }
+        .None => {
+            s.error_message = .Some("Scan failed: engine did not return schema_version 1 JSON.")
+        }
+    }
+}
+
+pub fn state_start_preview(mut s: AppState) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if !state_can_clean(s) { return }
+    let scan_result = match s.scan_result.clone() {
+        .Some(r) => r,
+        .None => return,
+    }
+    let options: Vec<str> = if s.has_scan_options { s.scan_options_used.clone() } else { [] }
+    s.phase = .Scanning
+    s.sheet_error = .None
+    let safe_paths: Vec<str> = []
+    for it in scan_result.items.clone() {
+        if it.safe && !scan_item_is_report_only(it.clone()) {
+            safe_paths.push(it.path.clone())
+        }
+    }
+    safe_paths.sort()
+    let sel_file = match write_selection_file(s.paths.clone(), safe_paths.clone(), .None, now_timestamp(), make_unique_id()) {
+        .Some(f) => f,
+        .None => {
+            s.phase = .Idle
+            s.sheet_error = .Some("Preview failed: cannot write selection file.")
+            return
+        }
+    }
+    let client = EngineClient { binary: s.engine_path.clone() }
+    let result = EngineClient.clean_dry_run(client, .Some(sel_file.clone()), options.clone())
+    s.phase = .Idle
+    match result {
+        .Some(r) => {
+            s.preview = .Some(PreviewSelection.new(r.items.clone()))
+            let refused: i64 = 0
+            for p in safe_paths {
+                let found_safe = false
+                let found = false
+                for it in r.items.clone() {
+                    if it.path == p {
+                        found = true
+                        found_safe = it.safe
+                    }
+                }
+                if !found || !found_safe { refused = refused + 1 }
+            }
+            s.preview_refused_count = refused
+        }
+        .None => {
+            s.sheet_error = .Some("Preview failed: engine did not return schema_version 1 JSON.")
+        }
+    }
+}
+
+pub fn state_confirm_selection(mut s: AppState) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let preview = match s.preview.clone() {
+        .Some(p) => p,
+        .None => return,
+    }
+    if preview_selected_items(preview.clone()).is_empty() { return }
+    let options: Vec<str> = if s.has_scan_options { s.scan_options_used.clone() } else { [] }
+    s.phase = .Scanning
+    s.sheet_error = .None
+    let sel_file = match write_selection_file(s.paths.clone(), preview_sorted_selected_paths(preview.clone()), .None, now_timestamp(), make_unique_id()) {
+        .Some(f) => f,
+        .None => {
+            s.phase = .Idle
+            s.sheet_error = .Some("Selection check failed: cannot write selection file.")
+            return
+        }
+    }
+    let client = EngineClient { binary: s.engine_path.clone() }
+    let result = EngineClient.clean_dry_run(client, .Some(sel_file.clone()), options.clone())
+    s.phase = .Idle
+    match result {
+        .Some(r) => {
+            let selected_paths: Set<str> = Set.new()
+            for it in r.items.clone() {
+                if it.selected == .Some(true) && it.safe && !scan_item_is_report_only(it.clone()) {
+                    selected_paths.insert(it.path.clone())
+                }
+            }
+            let intended: Vec<ScanItem> = []
+            for it in r.items.clone() {
+                if !it.safe || scan_item_is_report_only(it.clone()) { continue }
+                let include = selected_paths.contains(it.path)
+                if !include {
+                    match it.contained_by.clone() {
+                        .Some(parent) => {
+                            if selected_paths.contains(parent) { include = true }
+                        }
+                        .None => (),
+                    }
+                }
+                if include { intended.push(it.clone()) }
+            }
+            let gross: u64 = 0
+            for it in intended.clone() { gross = gross + it.bytes }
+            s.confirm = .Some(ConfirmModel {
+                items: intended.clone(),
+                counted_bytes: summary_counted_bytes(intended),
+                gross_bytes: gross,
+                selection_file_path: sel_file.clone(),
+                options_args: options.clone(),
+            })
+        }
+        .None => {
+            s.sheet_error = .Some("Selection check failed: engine did not return schema_version 1 JSON.")
+        }
+    }
+}
+
+pub fn state_cancel_preview(mut s: AppState) {
+    s.preview = .None
+    s.preview_refused_count = 0
+    s.confirm = .None
+    s.sheet_error = .None
+}
+
+pub fn state_cancel_confirm(mut s: AppState) {
+    s.confirm = .None
+}
+
+pub fn state_confirm_clean(mut s: AppState) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let model = match s.confirm.clone() {
+        .Some(m) => m,
+        .None => return,
+    }
+    if !state_is_ready(s) || s.phase != .Idle { return }
+    s.confirm = .None
+    s.preview = .None
+    s.preview_refused_count = 0
+    s.completion = .None
+    s.error_message = .None
+    s.clean_state = CleanRunState.new()
+    s.phase = .Cleaning
+    let client = EngineClient { binary: s.engine_path.clone() }
+    let outcome = EngineClient.clean_apply(client, model.selection_file_path.clone(), model.options_args.clone())
+    let run_state = CleanRunState.new()
+    for e in outcome.events.clone() {
+        clean_state_apply(mut run_state, e)
+    }
+    s.clean_state = run_state.clone()
+    s.phase = .Idle
+    match outcome.result.clone() {
+        .Some(result) => {
+            let entry = AuditEntry {
+                id: make_unique_id(),
+                timestamp: now_rfc3339(),
+                partial: false,
+                freed_bytes: result.summary.freed_bytes,
+                deleted: run_state.deleted.clone(),
+                failed: run_state.failed.clone(),
+                skipped: run_state.skipped.clone(),
+            }
+            let entry_id = entry.id.clone()
+            let audit_ok = audit_append(s.paths.clone(), entry)
+            if audit_ok {
+                s.audit_entries = audit_load_entries(s.paths.clone())
+            }
+            s.completion = .Some(CompletionSummary {
+                freed_bytes: result.summary.freed_bytes,
+                entry_id,
+                deleted: run_state.deleted.clone(),
+                failed: run_state.failed.clone(),
+                skipped: run_state.skipped.clone(),
+                partial: false,
+            })
+            if !audit_ok {
+                s.error_message = .Some("Audit write failed.")
+            }
+            s.scan_result = .None
+            s.disk_free = disk_free_bytes()
+        }
+        .None => {
+            let resolved = clean_state_resolved_count(run_state.clone())
+            if resolved > 0 {
+                let entry = AuditEntry {
+                    id: make_unique_id(),
+                    timestamp: now_rfc3339(),
+                    partial: true,
+                    freed_bytes: clean_state_confirmed_freed(run_state.clone()),
+                    deleted: run_state.deleted.clone(),
+                    failed: run_state.failed.clone(),
+                    skipped: run_state.skipped.clone(),
+                }
+                let audit_ok = audit_append(s.paths.clone(), entry)
+                if audit_ok {
+                    s.audit_entries = audit_load_entries(s.paths.clone())
+                }
+                s.error_message = .Some("Clean failed. The audit below reflects only engine-confirmed deletions.")
+                s.scan_result = .None
+                s.disk_free = disk_free_bytes()
+            } else {
+                s.error_message = .Some("Clean failed: engine did not return schema_version 1 JSON.")
+            }
+        }
+    }
+}
+
+test "clean state reducer" {
+    let st = CleanRunState.new()
+    let ev = parse_progress_event("{\"schema_version\":1,\"event\":\"item_deleted\",\"command\":\"clean\",\"mode\":\"apply\",\"phase\":\"delete\",\"items_scanned\":1,\"bytes_found\":10,\"current_path\":null,\"percent\":100,\"path\":\"/x\",\"category\":\"swift-build\",\"bytes\":10,\"bytes_freed\":10,\"verdict\":\"deleted\"}")
+    match ev {
+        .Some(e) => clean_state_apply(mut st, e),
+        .None => assert false,
+    }
+    assert clean_state_confirmed_freed(st) == 10u64
+}

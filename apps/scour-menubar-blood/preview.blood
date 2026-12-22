@@ -1,0 +1,115 @@
+namespace scourmb
+
+// Pure selection state for the preview step. Only engine-safe items
+// are selectable; everything else renders locked. Starts empty.
+pub struct PreviewSelection {
+    pub items: Vec<ScanItem>,
+    pub selected_paths: Set<str>,
+}
+
+pub fn preview_is_selectable(item: ScanItem) -> bool {
+    item.safe && item.deleted != .Some(true) && !scan_item_is_report_only(item)
+}
+
+pub fn PreviewSelection.new(items: Vec<ScanItem>) -> PreviewSelection {
+    PreviewSelection { items: items.clone(), selected_paths: Set.new() }
+}
+
+pub fn preview_item_by_path(p: PreviewSelection, path: str) -> Option<ScanItem> {
+    for it in p.items.clone() {
+        if it.path == path { return .Some(it.clone()) }
+    }
+    .None
+}
+
+pub fn preview_is_selected(p: PreviewSelection, path: str) -> bool {
+    if !p.selected_paths.contains(path) { return false }
+    match preview_item_by_path(p, path.clone()) {
+        .Some(it) => preview_is_selectable(it),
+        .None => false,
+    }
+}
+
+pub fn PreviewSelection.toggle_item(mut p: PreviewSelection, path: str) {
+    let selectable = match preview_item_by_path(p.clone(), path.clone()) {
+        .Some(it) => preview_is_selectable(it),
+        .None => false,
+    }
+    if !selectable { return }
+    if p.selected_paths.contains(path) {
+        let _rm = p.selected_paths.remove(path.clone())
+    } else {
+        let _ins = p.selected_paths.insert(path.clone())
+    }
+}
+
+pub fn preview_selectable_in_category(p: PreviewSelection, category: str) -> Vec<ScanItem> {
+    let out: Vec<ScanItem> = []
+    for it in p.items.clone() {
+        if it.category == category && preview_is_selectable(it.clone()) {
+            out.push(it.clone())
+        }
+    }
+    out
+}
+
+pub fn preview_is_category_checked(p: PreviewSelection, category: str) -> bool {
+    let selectable = preview_selectable_in_category(p.clone(), category)
+    if selectable.is_empty() { return false }
+    for it in selectable {
+        if !p.selected_paths.contains(it.path) { return false }
+    }
+    true
+}
+
+pub fn PreviewSelection.set_category(mut p: PreviewSelection, category: str, checked: bool) {
+    for it in preview_selectable_in_category(p.clone(), category) {
+        if checked {
+            p.selected_paths.insert(it.path.clone())
+        } else {
+            p.selected_paths.remove(it.path.clone())
+        }
+    }
+}
+
+pub fn preview_selected_items(p: PreviewSelection) -> Vec<ScanItem> {
+    let out: Vec<ScanItem> = []
+    for it in p.items.clone() {
+        if p.selected_paths.contains(it.path) && preview_is_selectable(it.clone()) {
+            out.push(it.clone())
+        }
+    }
+    out
+}
+
+pub fn preview_counted_bytes(p: PreviewSelection) -> u64 {
+    summary_counted_bytes(preview_selected_items(p))
+}
+
+pub fn preview_gross_bytes(p: PreviewSelection) -> u64 {
+    let total: u64 = 0
+    for it in preview_selected_items(p) { total = total + it.bytes }
+    total
+}
+
+pub fn preview_sorted_selected_paths(p: PreviewSelection) -> Vec<str> {
+    let out: Vec<str> = []
+    for it in preview_selected_items(p) { out.push(it.path.clone()) }
+    out.sort()
+    out
+}
+
+test "preview selection" {
+    let safe = ScanItem {
+        path: "/a/.build", category: "swift-build", bytes: 100u64, file_count: 1u64,
+        age_days: 3i64, safe: true, reason: "ok", scope: .None, contained_by: .None,
+        prune_only: .None, selected: .None, deleted: .None, report_only: .None,
+        browser: .None, browser_running: .None, installer_type: .None,
+        device_name: .None, backup_date: .None, snapshot_name: .None,
+        snapshot_size_known: .None, owner_app_name: .None, owner_bundle_id: .None, match_basis: .None,
+    }
+    let p = PreviewSelection.new([safe])
+    PreviewSelection.toggle_item(mut p, "/a/.build")
+    assert preview_selected_items(p.clone()).len() == 1u64
+    assert preview_counted_bytes(p) == 100u64
+}
