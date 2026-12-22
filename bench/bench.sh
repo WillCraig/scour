@@ -18,7 +18,7 @@ set -u
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO=$(dirname "$SCRIPT_DIR")
-BINARY=${1:-$REPO/implementations/swift-cpp/.build/release/scour}
+BINARY=${1:-$REPO/implementations/blood/scour}
 FIXTURE=${BENCH_FIXTURE:-$SCRIPT_DIR/fixtures}
 SCALE=${BENCH_SCALE:-medium}
 RUNS=${BENCH_RUNS:-10}
@@ -26,7 +26,7 @@ COLD=${BENCH_COLD:-0}
 
 if [ ! -x "$BINARY" ]; then
   echo "error: scour binary not executable: $BINARY" >&2
-  echo "build it first: (cd implementations/swift-cpp && swift build -c release)" >&2
+  echo "build it first: (cd implementations/blood && blood build --release -o scour)" >&2
   exit 2
 fi
 if [ ! -f "$FIXTURE/manifest.json" ]; then
