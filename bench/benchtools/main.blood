@@ -351,78 +351,6 @@ pub fn plist_xml(pairs: Vec<(str, PlistVal)>) -> str {
     out
 }
 
-pub const FAKE_SIMCTL_SCRIPT: str = r##"#!/usr/bin/env python3
-import json, os, shutil, sys
-state_path = os.environ.get("SCOUR_FAKE_SIMCTL_STATE", "")
-log_path = os.environ.get("SCOUR_FAKE_SIMCTL_LOG", "")
-def load():
-    with open(state_path) as fh:
-        return json.load(fh)
-def main():
-    args = sys.argv[1:]
-    mode = os.environ.get("SCOUR_FAKE_SIMCTL_MODE", "")
-    if args[:2] == ["list", "devices"]:
-        if mode == "malformed":
-            sys.stdout.write("{not json at all")
-            return 0
-        if mode == "fail":
-            print("simctl: simulated failure", file=sys.stderr)
-            return 1
-        groups = {}
-        for udid, d in load().get("devices", {}).items():
-            rt = d.get("runtime", "com.apple.CoreSimulator.SimRuntime.iOS-17-0")
-            groups.setdefault(rt, []).append({
-                "udid": udid, "name": d.get("name", "FixtureDevice"),
-                "state": d.get("state", "Shutdown"), "lastUsedAt": d.get("lastUsedAt"),
-                "isAvailable": d.get("isAvailable", True),
-                "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17",
-                "dataPath": ""})
-        json.dump({"devices": groups}, sys.stdout)
-        return 0
-    if args[:2] == ["list", "runtimes"]:
-        rts, seen = [], set()
-        for d in load().get("devices", {}).values():
-            rt = d.get("runtime", "com.apple.CoreSimulator.SimRuntime.iOS-17-0")
-            if rt not in seen:
-                seen.add(rt)
-                rts.append({"identifier": rt, "version": "17.0", "isAvailable": True})
-        json.dump({"runtimes": rts}, sys.stdout)
-        return 0
-    if args[:1] == ["delete"] and len(args) == 2:
-        udid = args[1]
-        dev = load().get("devices", {}).get(udid)
-        if log_path:
-            with open(log_path, "a") as fh:
-                fh.write("delete " + udid + "\n")
-        if dev is None or dev.get("state") != "Shutdown":
-            print("simctl: cannot delete " + udid, file=sys.stderr)
-            return 1
-        home = os.environ.get("HOME", "")
-        for base in ("Library/Developer/CoreSimulator/Devices",
-                     "Library/Developer/CoreSimulator/XCTestDevices",
-                     "Library/Developer/Xcode/XCTestDevices"):
-            p = os.path.join(home, base, udid)
-            if os.path.islink(p):
-                os.unlink(p)
-            elif os.path.lexists(p):
-                shutil.rmtree(p)
-        return 0
-    print("fake simctl: unsupported args " + repr(args), file=sys.stderr)
-    return 1
-sys.exit(main())
-"##
-
-pub const FAKE_PS_SCRIPT: str = r##"#!/usr/bin/env python3
-import os, sys
-p = os.environ.get("SCOUR_FAKE_PS_STATE", "")
-if p and os.path.exists(p):
-    for line in open(p):
-        name = line.strip()
-        if name:
-            print("/Applications/" + name + ".app/Contents/MacOS/" + name)
-sys.exit(0)
-"##
-
 pub fn chmod755(path: str) -> bool needs { std.os.Libc } {
     let fd_opt: Option<std.os.Fd> = try { .Some(std.os.open(path.clone(), std.os.O_RDONLY, 0u32)?) } catch { std.os.Errno { .. } => .None }
     match fd_opt {
@@ -434,6 +362,105 @@ pub fn chmod755(path: str) -> bool needs { std.os.Libc } {
         }
         .None => false,
     }
+}
+
+/// Locates the bench/faketools package tree holding the Blood
+/// fake-simctl/fake-ps doubles (issue #58). Search order:
+/// $SCOUR_FAKETOOLS_DIR, then ancestors of this generator binary
+/// (covers bench/.benchtools-cache/gen-fixtures -> bench/faketools and
+/// a benchtools build dropped in bench/benchtools), then cwd-relative
+/// bench/faketools or faketools.
+pub fn faketools_dir() -> Option<str> needs { std.sys.Env, std.sys.FsSys, std.os.Libc } {
+    let env_dir = std.sys.Env.var("SCOUR_FAKETOOLS_DIR") ?? ""
+    if !env_dir.is_empty() {
+        let abs = absolutize(env_dir.clone())
+        if exists_lp("${abs}/fake-simctl/package.blood") && exists_lp("${abs}/fake-ps/package.blood") {
+            return .Some(abs)
+        }
+    }
+    let self_path = try { std.os.self_path()? } catch { std.os.Errno { .. } => "" }
+    let cur = parent_of(self_path.clone())
+    loop (round: u64 = 0) {
+        if round >= 8u64 { break round }
+        let cand = "${cur}/faketools"
+        if exists_lp("${cand}/fake-simctl/package.blood") && exists_lp("${cand}/fake-ps/package.blood") {
+            return .Some(absolutize(cand.clone()))
+        }
+        let parent = parent_of(cur.clone())
+        if parent == cur { break round }
+        cur = parent
+        continue(round + 1)
+    }
+    for cand0 in ["bench/faketools", "faketools"] {
+        let abs = absolutize(cand0.clone())
+        if exists_lp("${abs}/fake-simctl/package.blood") && exists_lp("${abs}/fake-ps/package.blood") {
+            return .Some(abs)
+        }
+    }
+    .None
+}
+
+/// Resolves the blood compiler the same way bench/generate-fixtures
+/// does: $BLOOD, else ~/.blood/bin/blood when present, else bare
+/// "blood" resolved via PATH.
+pub fn blood_executable() -> str needs { std.sys.Env, std.os.Libc } {
+    let env_blood = std.sys.Env.var("BLOOD") ?? ""
+    if !env_blood.is_empty() { return env_blood }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        let cand = "${home}/.blood/bin/blood"
+        if exists_lp(cand.clone()) { return cand }
+    }
+    "blood"
+}
+
+pub fn build_fake_tool(blood: str, pkg_dir: str, out_path: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.Command {
+        program: blood.clone(),
+        args: ["build", "--release", "-o", out_path.clone()],
+        cwd: pkg_dir.clone(),
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return false }
+    if out.timed_out { return false }
+    match out.status {
+        std.sys.Exit.Code { code } => {
+            if code == 0u8 {
+                true
+            } else {
+                std.sys.Stdio.eprintln("error: building fake tool in ${pkg_dir} failed: ${out.stderr.trim().clone()}")
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Builds the Blood fake-simctl/fake-ps doubles into the fixture root
+/// (issue #58: replaces the former generated Python scripts). Building
+/// at generation time was chosen over embedding sources as strings
+/// (one source of truth in bench/faketools) and over committed
+/// prebuilt binaries (platform-locked); the toolchain is already
+/// required to build this generator, and two tiny builds cost seconds
+/// next to the fixture tree + git work that follows. Fails loudly:
+/// no Python fallback.
+pub fn install_fake_tools(out: str) -> bool needs { std.sys.Env, std.sys.FsSys, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+    let root = match faketools_dir() {
+        .Some(r) => r.clone(),
+        .None => {
+            std.sys.Stdio.eprintln("error: cannot locate bench/faketools package tree (set SCOUR_FAKETOOLS_DIR)")
+            return false
+        }
+    }
+    mkdir_all(out.clone())
+    let blood = blood_executable()
+    if !build_fake_tool(blood.clone(), "${root}/fake-simctl", "${out}/fake-simctl") { return false }
+    if !build_fake_tool(blood.clone(), "${root}/fake-ps", "${out}/fake-ps") { return false }
+    if !chmod755("${out}/fake-simctl") { return false }
+    chmod755("${out}/fake-ps")
 }
 
 pub struct SimEntry {
@@ -534,6 +561,7 @@ pub fn symlink_to(target: str, link: str) -> bool needs { std.os.Libc } {
 }
 
 pub fn generate(out: str, scale_name: str, counts: ScaleCounts) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    if !install_fake_tools(out.clone()) { return 1u8 }
     let now = now_epoch()
     let old = now - 40i64 * 86400i64
     let day: i64 = 86400i64
@@ -832,10 +860,6 @@ pub fn generate(out: str, scale_name: str, counts: ScaleCounts) -> u8 needs { st
     sim_json.push("\n  }\n}\n")
     write_file("${out}/sim-state.json", sim_json)
     write_file("${out}/ps-state.txt", "Safari\n")
-    write_file("${out}/fake-simctl", FAKE_SIMCTL_SCRIPT.clone())
-    chmod755("${out}/fake-simctl")
-    write_file("${out}/fake-ps", FAKE_PS_SCRIPT.clone())
-    chmod755("${out}/fake-ps")
 
     symlink_to(measure.clone(), "${dev}/link-to-protected")
     symlink_to("/nonexistent/scour-fixture-target", "${dev}/dangling-link")

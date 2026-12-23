@@ -1,0 +1,6 @@
+Package {
+    name: "fakesimctl"
+    version: "0.1.0"
+    entry: "fakesimctl.main"
+    ffi: Ffi {}
+}
