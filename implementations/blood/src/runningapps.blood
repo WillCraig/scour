@@ -40,6 +40,30 @@ pub layer ParentPid.Native: ParentPid needs { scour.Proc } {
     fn pid() -> Option<i64> { .Some(scour.Proc.getppid().to_i64()) }
 }
 
+// NSWorkspace bundle-id detection (issue #52 part 2) — probed, not landed:
+// The API shape works. `pkg/objc` `@objc`/`@objc_class` extern ops
+// (NSWorkspace sharedWorkspace -> runningApplications -> count ->
+// objectAtIndex: -> bundleIdentifier -> UTF8String, ids discharged via
+// `end_autoreleased` inside one autorelease pool) linked against AppKit
+// (scour manifest `macos: Link { frameworks: ["AppKit", "Foundation"] }`
+// plus selector/class symbols) returned 118 live bundle ids on this Mac,
+// including a synthetic .app launched for the probe; a `RunningBundleIds`
+// safe service mirroring `ParentPid` above (Empty default, Native only in
+// production `main`) passed scoped `blood check`, all unit tests, builds,
+// and suites 06/10. What blocks landing it here: with `objc` as a fetched
+// external Dep (`allow_ffi: true`), bare `blood check`/`blood lint` in
+// implementations/blood refuses 7 definitions inside pkg/objc's own
+// class_builder.blood (`add_class_method`, `add_method`, `add_method_to`,
+// `ivar_get`, `ivar_ptr`, `ivar_set`, `with_receiver`) because they need
+// `std.Unsafe`, which an external dependency may never hold — no
+// consumer-side knob found fixes that (a root `Grant { via }` needs a
+// >=2-name chain and does not apply to a direct dep; package `batches`
+// do not stop the dep's defs being checked). Until the toolchain lets
+// dep-internal Unsafe defs pass whole-workspace check (or upstream splits
+// class_builder out of the checked surface), orphan inventory
+// `running_ids` stays empty in production (running-name checks still
+// apply) and this file intentionally carries no NSWorkspace code.
+
 /// Running-app detection for per-app Library caches. The snapshot loads
 /// once per provider (fresh instances at deletion time). Any failure to
 /// obtain `ps` output marks the check unknown (callers fail closed).
