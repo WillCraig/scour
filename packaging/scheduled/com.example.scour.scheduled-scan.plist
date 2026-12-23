@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template — edit before loading (see packaging/scheduled/README.md):
+  * Replace every REPLACE_ME with your macOS username.
+  * Replace the Label with your own reverse-domain label and rename this
+    file to "<Label>.plist" (launchd expects the filename to match).
+  * Point ProgramArguments at your copy of scour-scheduled-scan.sh.
+  * Make sure ~/Library/Logs/scour exists (mkdir -p) so launchd can open
+    the StandardOutPath/StandardErrorPath log files.
+
+  The job runs the wrapper script weekly (Monday 09:00 local time),
+  which runs `scour scan --json` and writes a dated report. It is
+  report-only: no --apply anywhere, and scour's engine has no daemon.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.scour.scheduled-scan</string>
+
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>/Users/REPLACE_ME/Library/Application Support/scour/scour-scheduled-scan.sh</string>
+	</array>
+
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<!-- Optional overrides; uncomment/edit as needed:
+		<key>SCOUR_BIN</key>
+		<string>/opt/homebrew/bin/scour</string>
+		<key>SCOUR_ROOT</key>
+		<string>/Users/REPLACE_ME/Developer</string>
+		<key>SCOUR_REPORT_DIR</key>
+		<string>/Users/REPLACE_ME/Library/Logs/scour</string>
+		-->
+	</dict>
+
+	<!-- Weekly: Monday (Weekday 1) at 09:00 local time. -->
+	<key>StartCalendarInterval</key>
+	<dict>
+		<key>Weekday</key>
+		<integer>1</integer>
+		<key>Hour</key>
+		<integer>9</integer>
+		<key>Minute</key>
+		<integer>0</integer>
+	</dict>
+
+	<key>RunAtLoad</key>
+	<false/>
+
+	<key>StandardOutPath</key>
+	<string>/Users/REPLACE_ME/Library/Logs/scour/launchd.out.log</string>
+
+	<key>StandardErrorPath</key>
+	<string>/Users/REPLACE_ME/Library/Logs/scour/launchd.err.log</string>
+</dict>
+</plist>
