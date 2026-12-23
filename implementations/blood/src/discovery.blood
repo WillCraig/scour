@@ -1,0 +1,663 @@
+namespace scour
+
+@derive(Copy)
+pub struct CheckBase {
+    pub dev: u64,
+    pub mode: u16,
+}
+
+pub struct Discovery {
+    pub candidates: Vec<Candidate>,
+    pub candidate_paths: Set<str>,
+    pub errors: Vec<ScourErrorEntry>,
+    pub repo_roots: Vec<str>,
+    pub excluded: Vec<ExcludedPath>,
+    pub excluded_seen: Set<str>,
+    pub home: str,
+}
+
+pub fn Discovery.new(home: str) -> Discovery {
+    Discovery {
+        candidates: [],
+        candidate_paths: Set.new(),
+        errors: [],
+        repo_roots: [],
+        excluded: [],
+        excluded_seen: Set.new(),
+        home: home.clone(),
+    }
+}
+
+pub fn Discovery.note_excluded(mut d: Discovery, path: str, reason: str) {
+    let p = ScourPaths.normalize(path)
+    if d.excluded_seen.insert(p.clone()) {
+        d.excluded.push(ExcludedPath { path: p, reason: reason.clone() })
+    }
+}
+
+/// Directory names shaped like project-local build artifacts. Descent
+/// always stops at these, marker or not.
+pub fn is_artifact_shaped(name: str) -> bool {
+    name == "node_modules" || name == ".build" || name == "target" || name == ".next" || name.ends_with(".xcresult")
+}
+
+pub fn Discovery.add(mut d: Discovery, path: str, category: Category) needs { std.os.Libc } {
+    // Ancestor artifact-shaped check (backstop for every discovery path).
+    let parts = path.split("/")
+    // ancestors = all components except the last
+    if parts.len() > 1u64 {
+        for part in parts.slice(0u64, parts.len() - 1) {
+            if is_artifact_shaped(part) { return }
+        }
+    }
+    if is_core_device_path(path, d.home) {
+        Discovery.note_excluded(mut d, path.clone(), CORE_DEVICE_REASON)
+        return
+    }
+    if !d.candidate_paths.insert(path.clone()) { return }
+    d.candidates.push(Candidate { path: path.clone(), category, is_symlink: ScourPaths.is_symlink(path) })
+}
+
+pub fn list_names(path: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => return .None }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    .Some(names)
+}
+
+/// Base-directory guard for known global locations.
+pub fn Discovery.check_base(mut d: Discovery, base: str) -> Option<CheckBase> needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys } {
+    let st = match ScourPaths.lstat(base) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    if is_core_device_path(base, d.home) {
+        Discovery.note_excluded(mut d, base.clone(), CORE_DEVICE_REASON)
+        return .None
+    }
+    let dev = match device_probe(base, false).dev {
+        .Some(dv) => dv,
+        .None => {
+            Discovery.note_excluded(mut d, base.clone(), unknown_device_exclusion_reason(base, d.home))
+            return .None
+        }
+    }
+    let home_dev = match device_probe(d.home, false).dev {
+        .Some(hd) => hd,
+        .None => {
+            Discovery.note_excluded(mut d, base.clone(), UNKNOWN_DEVICE_REASON)
+            return .None
+        }
+    }
+    if dev != home_dev {
+        Discovery.note_excluded(mut d, base.clone(), exclusion_reason(base, d.home))
+        return .None
+    }
+    .Some(CheckBase { dev, mode: std.sys.stat_mode(st) & S_IFMT })
+}
+
+/// Direct-entry guard. Returns the entry mode bits when allowed.
+pub fn Discovery.check_entry(mut d: Discovery, path: str, reference_dev: u64) -> Option<u16> needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys } {
+    let st = match ScourPaths.lstat(path) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    if is_core_device_path(path, d.home) {
+        Discovery.note_excluded(mut d, path.clone(), CORE_DEVICE_REASON)
+        return .None
+    }
+    let dev = match device_probe(path, false).dev {
+        .Some(dv) => dv,
+        .None => {
+            Discovery.note_excluded(mut d, path.clone(), unknown_device_exclusion_reason(path, d.home))
+            return .None
+        }
+    }
+    if dev != reference_dev {
+        Discovery.note_excluded(mut d, path.clone(), exclusion_reason(path, d.home))
+        return .None
+    }
+    .Some(std.sys.stat_mode(st) & S_IFMT)
+}
+
+pub fn Discovery.reference_device(d: Discovery, path: str, roots: Vec<str>) -> Option<u64> needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys } {
+    let best: Option<str> = .None
+    let best_len: u64 = 0
+    for r in roots {
+        if ScourPaths.is_inside(path, r) && (best.is_none() || r.len() > best_len) {
+            best = .Some(r.clone())
+            best_len = r.len()
+        }
+    }
+    match best {
+        .Some(root) => device_probe(root, false).dev,
+        .None => device_probe(d.home, false).dev,
+    }
+}
+
+pub fn candidate_category(name: str, has_package_json: bool, has_next_config: bool, parent: str, enabled: Vec<Category>) -> Option<Category> needs { std.os.Libc } {
+    if name.ends_with(".xcresult") && enabled.contains(.Xcresult) { return .Some(.Xcresult) }
+    if name == ".build" && enabled.contains(.SwiftBuild) && ScourPaths.exists("${parent}/Package.swift") { return .Some(.SwiftBuild) }
+    if name == "target" && enabled.contains(.RustTarget) && ScourPaths.exists("${parent}/Cargo.toml") { return .Some(.RustTarget) }
+    if name == "node_modules" && enabled.contains(.NodeModules) && has_package_json { return .Some(.NodeModules) }
+    if name == ".next" && enabled.contains(.NextBuild) && (has_package_json || has_next_config) { return .Some(.NextBuild) }
+    .None
+}
+
+/// Project-local artifacts + .xcresult + repo collection under one root.
+pub fn Discovery.scan_root(mut d: Discovery, root: str, enabled: Vec<Category>, mut reporter: ProgressReporter) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let root_st = match ScourPaths.lstat(root) {
+        .Some(s) => s,
+        .None => {
+            d.errors.push(ScourErrorEntry { path: root.clone(), message: "root does not exist or is not readable" })
+            return
+        }
+    }
+    if (std.sys.stat_mode(root_st) & S_IFMT) != S_IFDIR {
+        d.errors.push(ScourErrorEntry { path: root.clone(), message: "root is not a directory" })
+        return
+    }
+    match scan_root_refusal_reason(root, d.home, false) {
+        .Some(refusal) => {
+            d.errors.push(ScourErrorEntry { path: root.clone(), message: refusal })
+            return
+        }
+        .None => (),
+    }
+    let root_dev = match device_probe(root, false).dev {
+        .Some(dv) => dv,
+        .None => {
+            d.errors.push(ScourErrorEntry { path: root.clone(), message: "refusing root ${root}: ${UNKNOWN_DEVICE_REASON}" })
+            return
+        }
+    }
+    let all_categories = all_categories()
+    let stack: Vec<str> = [root.clone()]
+    let seen_repos: Set<str> = Set.new()
+    let _scan_done = loop (round: u64 = 0) {
+        if stack.is_empty() { break round }
+        let dir = stack.pop() ?? ""
+        if reporter.enabled {
+            ProgressReporter.note_discovery(mut reporter, .Some(root.clone()))
+        }
+        let entries = match list_names(dir) {
+            .Some(es) => es,
+            .None => {
+                d.errors.push(ScourErrorEntry { path: dir.clone(), message: "cannot read directory: unreadable" })
+                continue(round + 1)
+            }
+        }
+        let has_next_config = false
+        for n in entries {
+            if n.starts_with("next.config.") { has_next_config = true }
+        }
+        let has_package_json = ScourPaths.exists("${dir}/package.json")
+        for name in entries {
+            let child = "${dir}/${name}"
+            if name == ".git" {
+                if seen_repos.insert(dir.clone()) {
+                    d.repo_roots.push(dir.clone())
+                }
+                continue
+            }
+            let st = match ScourPaths.lstat(child) {
+                .Some(s) => s,
+                .None => {
+                    d.errors.push(ScourErrorEntry { path: child.clone(), message: "cannot stat entry" })
+                    continue
+                }
+            }
+            let mode = std.sys.stat_mode(st) & S_IFMT
+            if mode == S_IFLNK {
+                match candidate_category(name, has_package_json, has_next_config, dir, enabled.clone()) {
+                    .Some(cat) => {
+                        if is_core_device_path(child, d.home) {
+                            Discovery.note_excluded(mut d, child.clone(), CORE_DEVICE_REASON)
+                            continue
+                        }
+                        match device_probe(child, false).dev {
+                            .Some(dev) => {
+                                if dev != root_dev {
+                                    Discovery.note_excluded(mut d, child.clone(), exclusion_reason(child, d.home))
+                                    continue
+                                }
+                                Discovery.add(mut d, child.clone(), cat)
+                            }
+                            .None => {
+                                Discovery.note_excluded(mut d, child.clone(), unknown_device_exclusion_reason(child, d.home))
+                            }
+                        }
+                    }
+                    .None => (),
+                }
+                continue
+            }
+            if mode != S_IFDIR { continue }
+            match Discovery.check_entry(mut d, child.clone(), root_dev) {
+                .Some(_) => (),
+                .None => continue,
+            }
+            match candidate_category(name, has_package_json, has_next_config, dir, all_categories.clone()) {
+                .Some(cat) => {
+                    if enabled.contains(cat) {
+                        Discovery.add(mut d, child.clone(), cat)
+                    }
+                    continue
+                }
+                .None => (),
+            }
+            if is_artifact_shaped(name) { continue }
+            stack.push(child.clone())
+        }
+        continue(round + 1)
+    }
+    let _ = _scan_done
+}
+
+pub fn Discovery.scan_known_children(mut d: Discovery, base: str, category: Category, enabled: Vec<Category>) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
+    if !enabled.contains(category) { return }
+    if !ScourPaths.is_directory(base) { return }
+    let info = match Discovery.check_base(mut d, base.clone()) {
+        .Some(i) => i,
+        .None => return,
+    }
+    if ScourPaths.is_symlink(base) {
+        Discovery.add(mut d, base.clone(), category)
+        return
+    }
+    match list_names(base) {
+        .Some(names) => {
+            for name in names {
+                let child = "${base}/${name}"
+                match Discovery.check_entry(mut d, child.clone(), info.dev) {
+                    .Some(mode) => {
+                        if mode == S_IFDIR || mode == S_IFLNK {
+                            Discovery.add(mut d, child.clone(), category)
+                        }
+                    }
+                    .None => (),
+                }
+            }
+        }
+        .None => {
+            d.errors.push(ScourErrorEntry { path: base.clone(), message: "cannot read directory: unreadable" })
+        }
+    }
+}
+
+pub fn Discovery.scan_known_item(mut d: Discovery, path: str, category: Category, enabled: Vec<Category>) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys } {
+    if !enabled.contains(category) { return }
+    let info = match Discovery.check_base(mut d, path.clone()) {
+        .Some(i) => i,
+        .None => return,
+    }
+    if info.mode == S_IFDIR || info.mode == S_IFLNK {
+        Discovery.add(mut d, path.clone(), category)
+    }
+}
+
+pub fn Discovery.scan_browser_caches(mut d: Discovery, home: str, enabled: Vec<Category>) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys } {
+    if !enabled.contains(.BrowserCache) { return }
+    for entry in browser_locations() {
+        let path = "${home}/${entry.relative_dir}"
+        let info = match Discovery.check_base(mut d, path.clone()) {
+            .Some(i) => i,
+            .None => continue,
+        }
+        if info.mode == S_IFDIR || info.mode == S_IFLNK {
+            Discovery.add(mut d, path.clone(), .BrowserCache)
+        }
+    }
+}
+
+pub fn Discovery.scan_trash(mut d: Discovery, home: str, enabled: Vec<Category>) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
+    if !enabled.contains(.Trash) { return }
+    let base = trash_base(home)
+    if !ScourPaths.is_directory(base) || ScourPaths.is_symlink(base) { return }
+    let info = match Discovery.check_base(mut d, base.clone()) {
+        .Some(i) => i,
+        .None => return,
+    }
+    match list_names(base) {
+        .Some(names) => {
+            for name in names {
+                if name == "." || name == ".." { continue }
+                let child = "${base}/${name}"
+                match Discovery.check_entry(mut d, child.clone(), info.dev) {
+                    .Some(_) => Discovery.add(mut d, child.clone(), .Trash),
+                    .None => (),
+                }
+            }
+        }
+        .None => {
+            d.errors.push(ScourErrorEntry { path: base.clone(), message: "cannot read Trash directory: unreadable" })
+        }
+    }
+}
+
+pub fn Discovery.scan_installers(mut d: Discovery, home: str, enabled: Vec<Category>) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
+    if !enabled.contains(.Installer) { return }
+    for base in installer_bases(home) {
+        if !ScourPaths.is_directory(base) || ScourPaths.is_symlink(base) { continue }
+        let info = match Discovery.check_base(mut d, base.clone()) {
+            .Some(i) => i,
+            .None => continue,
+        }
+        match list_names(base) {
+            .Some(names) => {
+                for name in names {
+                    if name.starts_with(".") { continue }
+                    let child = "${base}/${name}"
+                    match installer_extension(child) {
+                        .Some(_) => (),
+                        .None => continue,
+                    }
+                    match Discovery.check_entry(mut d, child.clone(), info.dev) {
+                        .Some(mode) => {
+                            if mode == S_IFREG || mode == S_IFLNK {
+                                Discovery.add(mut d, child.clone(), .Installer)
+                            }
+                        }
+                        .None => (),
+                    }
+                }
+            }
+            .None => {
+                d.errors.push(ScourErrorEntry { path: base.clone(), message: "cannot read installer directory: unreadable" })
+            }
+        }
+    }
+}
+
+pub fn Discovery.scan_orphan_leftovers(mut d: Discovery, home: str, enabled: Vec<Category>, roots: Vec<str>, include_global: bool) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
+    if !enabled.contains(.OrphanLeftover) { return }
+    for base in orphan_enumerated_bases(home) {
+        let inside_roots = false
+        for r in roots {
+            if ScourPaths.is_inside(base, r) { inside_roots = true }
+        }
+        if !inside_roots && !include_global { continue }
+        let info = match Discovery.check_base(mut d, base.clone()) {
+            .Some(i) => i,
+            .None => continue,
+        }
+        if info.mode == S_IFLNK || info.mode != S_IFDIR { continue }
+        match list_names(base) {
+            .Some(names) => {
+                for name in names {
+                    if name.starts_with(".") { continue }
+                    let child = "${base}/${name}"
+                    match Discovery.check_entry(mut d, child.clone(), info.dev) {
+                        .Some(cmode) => {
+                            if cmode == S_IFDIR || cmode == S_IFREG || cmode == S_IFLNK {
+                                Discovery.add(mut d, child.clone(), .OrphanLeftover)
+                            }
+                        }
+                        .None => (),
+                    }
+                }
+            }
+            .None => {
+                d.errors.push(ScourErrorEntry { path: base.clone(), message: "cannot read orphan leftover location: unreadable" })
+            }
+        }
+    }
+}
+
+pub fn Discovery.scan_scratch(mut d: Discovery, dirs: Vec<str>, enabled: Vec<Category>, roots: Vec<str>, include_global: bool) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
+    if !enabled.contains(.ScratchClone) { return }
+    for dir in dirs {
+        let inside_roots = false
+        for r in roots {
+            if ScourPaths.is_inside(dir, r) { inside_roots = true }
+        }
+        if !inside_roots && !include_global { continue }
+        if !ScourPaths.is_directory(dir) || ScourPaths.is_symlink(dir) { continue }
+        let info = match Discovery.check_base(mut d, dir.clone()) {
+            .Some(i) => i,
+            .None => continue,
+        }
+        match list_names(dir) {
+            .Some(names) => {
+                for name in names {
+                    let child = "${dir}/${name}"
+                    match Discovery.check_entry(mut d, child.clone(), info.dev) {
+                        .Some(mode) => {
+                            if mode == S_IFLNK { continue }
+                            if mode == S_IFDIR && ScourPaths.exists("${child}/.git") {
+                                Discovery.add(mut d, child.clone(), .ScratchClone)
+                            }
+                        }
+                        .None => (),
+                    }
+                }
+            }
+            .None => {
+                d.errors.push(ScourErrorEntry { path: dir.clone(), message: "cannot read scratch dir: unreadable" })
+            }
+        }
+    }
+}
+
+pub fn Discovery.scan_worktrees(mut d: Discovery, git: Option<str>, enabled: Vec<Category>, roots: Vec<str>, include_global: bool) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process } {
+    if !enabled.contains(.GitWorktree) { return }
+    let git_str = match git {
+        .Some(g) => g,
+        .None => return,
+    }
+    let repo_roots = d.repo_roots.clone()
+    let seen: Set<str> = Set.new()
+    for repo in repo_roots {
+        let result = run_command(git_str.clone(), ["-C", repo.clone(), "worktree", "list", "--porcelain"], 10.0)
+        if result.timed_out || result.exit_code != 0 { continue }
+        let first = true
+        for line in result.stdout.split("\n") {
+            if !line.starts_with("worktree ") { continue }
+            let wt = line["worktree ".len()..line.len()].clone()
+            if first {
+                first = false
+                continue
+            }
+            let p = ScourPaths.normalize(wt)
+            if !seen.insert(p.clone()) { continue }
+            let inside_roots = false
+            for r in roots {
+                if ScourPaths.is_inside(p, r) { inside_roots = true }
+            }
+            if !inside_roots && !include_global { continue }
+            if !ScourPaths.exists(p) { continue }
+            if is_core_device_path(p, d.home) {
+                Discovery.note_excluded(mut d, p.clone(), CORE_DEVICE_REASON)
+                continue
+            }
+            let reference = match Discovery.reference_device(d, p.clone(), roots.clone()) {
+                .Some(rv) => rv,
+                .None => {
+                    Discovery.note_excluded(mut d, p.clone(), UNKNOWN_DEVICE_REASON)
+                    continue
+                }
+            }
+            let dev = match device_probe(p.clone(), false).dev {
+                .Some(dv) => dv,
+                .None => {
+                    Discovery.note_excluded(mut d, p.clone(), unknown_device_exclusion_reason(p, d.home))
+                    continue
+                }
+            }
+            if dev != reference {
+                Discovery.note_excluded(mut d, p.clone(), exclusion_reason(p, d.home))
+                continue
+            }
+            Discovery.add(mut d, p.clone(), .GitWorktree)
+        }
+    }
+}
+
+// MARK: v1.1 placements (issue #4)
+
+pub fn Discovery.scan_device_children(mut d: Discovery, base: str, category: Category, enabled: Vec<Category>) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
+    if !enabled.contains(category) { return }
+    if !ScourPaths.is_directory(base) || ScourPaths.is_symlink(base) { return }
+    let info = match Discovery.check_base(mut d, base.clone()) {
+        .Some(i) => i,
+        .None => return,
+    }
+    match list_names(base) {
+        .Some(names) => {
+            for name in names {
+                if !is_udid(name) { continue }
+                let child = "${base}/${name}"
+                match Discovery.check_entry(mut d, child.clone(), info.dev) {
+                    .Some(mode) => {
+                        if mode == S_IFDIR || mode == S_IFLNK {
+                            Discovery.add(mut d, child.clone(), category)
+                        }
+                    }
+                    .None => (),
+                }
+            }
+        }
+        .None => {
+            d.errors.push(ScourErrorEntry { path: base.clone(), message: "cannot read directory: unreadable" })
+        }
+    }
+}
+
+pub fn Discovery.scan_xctest_devices(mut d: Discovery, home: str, enabled: Vec<Category>) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
+    Discovery.scan_device_children(mut d, "${home}/Library/Developer/CoreSimulator/XCTestDevices", .XctestDevice, enabled.clone())
+    Discovery.scan_device_children(mut d, "${home}/Library/Developer/Xcode/XCTestDevices", .XctestDevice, enabled.clone())
+}
+
+pub fn Discovery.scan_device_support(mut d: Discovery, home: str, enabled: Vec<Category>) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
+    if !enabled.contains(.DeviceSupport) { return }
+    let base = "${home}/Library/Developer/Xcode/iOS DeviceSupport"
+    if !ScourPaths.is_directory(base) || ScourPaths.is_symlink(base) { return }
+    let info = match Discovery.check_base(mut d, base.clone()) {
+        .Some(i) => i,
+        .None => return,
+    }
+    match list_names(base) {
+        .Some(names) => {
+            for name in names {
+                let child = "${base}/${name}"
+                match Discovery.check_entry(mut d, child.clone(), info.dev) {
+                    .Some(mode) => {
+                        if mode == S_IFDIR || mode == S_IFLNK {
+                            Discovery.add(mut d, child.clone(), .DeviceSupport)
+                        }
+                    }
+                    .None => (),
+                }
+            }
+        }
+        .None => {
+            d.errors.push(ScourErrorEntry { path: base.clone(), message: "cannot read directory: unreadable" })
+        }
+    }
+}
+
+pub fn Discovery.scan_library_children(mut d: Discovery, base: str, category: Category, enabled: Vec<Category>, exclude: Vec<str>, include_regular_files: bool) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
+    if !enabled.contains(category) { return }
+    if !ScourPaths.is_directory(base) || ScourPaths.is_symlink(base) { return }
+    let info = match Discovery.check_base(mut d, base.clone()) {
+        .Some(i) => i,
+        .None => return,
+    }
+    match list_names(base) {
+        .Some(names) => {
+            for name in names {
+                if exclude.contains(name) { continue }
+                let child = "${base}/${name}"
+                match Discovery.check_entry(mut d, child.clone(), info.dev) {
+                    .Some(mode) => {
+                        if mode == S_IFDIR || mode == S_IFLNK || (include_regular_files && mode == S_IFREG) {
+                            Discovery.add(mut d, child.clone(), category)
+                        }
+                    }
+                    .None => (),
+                }
+            }
+        }
+        .None => {
+            d.errors.push(ScourErrorEntry { path: base.clone(), message: "cannot read directory: unreadable" })
+        }
+    }
+}
+
+// MARK: report-only placements (issue #8)
+
+pub fn Discovery.scan_ios_backups(mut d: Discovery, home: str, enabled: Vec<Category>, roots: Vec<str>, include_global: bool) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
+    if !enabled.contains(.IosBackup) { return }
+    let base = ios_backup_root(home)
+    let inside_roots = false
+    for r in roots {
+        if ScourPaths.is_inside(base, r) { inside_roots = true }
+    }
+    if !inside_roots && !include_global { return }
+    if ScourPaths.lstat(base).is_none() { return }
+    if ScourPaths.is_symlink(base) {
+        match Discovery.check_base(mut d, base.clone()) {
+            .Some(_) => Discovery.add(mut d, base.clone(), .IosBackup),
+            .None => (),
+        }
+        return
+    }
+    if !ScourPaths.is_directory(base) { return }
+    let info = match Discovery.check_base(mut d, base.clone()) {
+        .Some(i) => i,
+        .None => return,
+    }
+    match list_names(base) {
+        .Some(names) => {
+            for name in names {
+                if name.starts_with(".") { continue }
+                let child = "${base}/${name}"
+                match Discovery.check_entry(mut d, child.clone(), info.dev) {
+                    .Some(mode) => {
+                        if mode == S_IFDIR || mode == S_IFLNK {
+                            Discovery.add(mut d, child.clone(), .IosBackup)
+                        }
+                    }
+                    .None => (),
+                }
+            }
+        }
+        .None => {
+            d.errors.push(ScourErrorEntry { path: base.clone(), message: "cannot read iOS backup directory: unreadable" })
+        }
+    }
+}
+
+pub fn Discovery.scan_tm_snapshots(mut d: Discovery, enabled: Vec<Category>, roots: Vec<str>, include_global: bool) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
+    if !enabled.contains(.TimeMachineSnapshot) { return }
+    let root_covers_system = false
+    for r in roots {
+        if r == "/" || ScourPaths.is_inside("/TimeMachineSnapshots", r) { root_covers_system = true }
+    }
+    if !include_global && !root_covers_system { return }
+    let snapshots: Vec<TmSnapshot> = match tm_fixture_snapshots() {
+        .Some(fx) => fx,
+        .None => {
+            let tmutil = match find_tmutil() {
+                .Some(t) => t,
+                .None => return,
+            }
+            let (names, err) = tm_list_snapshots(tmutil)
+            match err {
+                .Some(e) => d.errors.push(ScourErrorEntry { path: "/TimeMachineSnapshots", message: e }),
+                .None => (),
+            }
+            let now = now_epoch_sec()
+            let list: Vec<TmSnapshot> = []
+            for name in names {
+                let snap = tm_make_snapshot(name, now)
+                if snap.age_days < 0 { snap.age_days = 0 }
+                list.push(snap)
+            }
+            list
+        }
+    }
+    for snap in snapshots {
+        Discovery.add(mut d, snap.path.clone(), .TimeMachineSnapshot)
+    }
+}

@@ -1,0 +1,480 @@
+namespace scourtest
+
+// Contract tests for `scour optimize` (port of
+// bench/contract-tests-07-optimize). Fixtures only.
+
+pub struct OptFixture {
+    pub dir: str,
+    pub home: str,
+    pub config: str,
+}
+
+pub fn opt_make_fixture() -> OptFixture needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let fixture = temp_dir_h("scour-optimize-fixture-")
+    let home = "${fixture}/home"
+    mkdir_all_h(home.clone())
+    let config = "${fixture}/config.toml"
+    write_text_h(config.clone(), "roots = [\"${home}/Developer\"]\nprotected = [\"${home}/Developer/measure\"]\n")
+    OptFixture { dir: fixture, home, config }
+}
+
+pub fn opt_run(binary: str, fx: OptFixture, args: Vec<str>, use_config: bool, expect_json: bool, mut state: CheckState) -> (RunResult, Option<std.json.Value>) needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    // Fixture HOME must be a temp directory, never a real home.
+    let tmpdir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let home_norm = normalize_path(fx.home.clone())
+    let tmp_norm = normalize_path(tmpdir)
+    if !home_norm.starts_with(tmp_norm) && !home_norm.starts_with("/tmp/") && !home_norm.starts_with("/private/tmp/") {
+        print_err_line("FATAL: fixture HOME must be a temp directory, never a real home")
+        std.os.exit(2u8)
+    }
+    let cmd_args: Vec<str> = []
+    for a in args.clone() { cmd_args.push(a.clone()) }
+    if use_config && !args.is_empty() && args[0] == "optimize" {
+        let has_config = false
+        for a in args.clone() {
+            if a == "--config" || a.starts_with("--config=") { has_config = true }
+        }
+        if !has_config {
+            cmd_args.push("--config")
+            cmd_args.push(fx.config.clone())
+        }
+    }
+    let r = run_binary(binary.clone(), cmd_args.clone(), [("HOME", fx.home.clone())], "", 60.0)
+    let data: Option<std.json.Value> = .None
+    if expect_json && (r.exit_code == 0 || r.exit_code == 1) && r.stdout.trim().starts_with("{") {
+        match parse_dom(r.stdout.clone()) {
+            .Some(d) => data = .Some(d),
+            .None => check(mut state, false, "valid JSON for ${join_args(cmd_args.clone())}", "parse error"),
+        }
+    }
+    (r, data)
+}
+
+pub fn join_args(args: Vec<str>) -> str {
+    let out = ""
+    let first = true
+    for a in args {
+        if !first { out.push(" ") }
+        first = false
+        out.push(a.clone())
+    }
+    out
+}
+
+pub fn opt_target_by_suffix(data: std.json.Value, suffix: str) -> Option<std.json.Value> {
+    for t in dom_list(dom_get_or_null(data.clone(), "targets")) ?? [] {
+        let p = dom_str(dom_get_or_null(t.clone(), "path")) ?? ""
+        if p.ends_with(suffix) { return .Some(t.clone()) }
+    }
+    .None
+}
+
+pub fn opt_schema_checks(mut state: CheckState, data: Option<std.json.Value>, task: str, mode: str, report_only: bool) needs { std.sys.Stdio } {
+    check(mut state, data.is_some(), "${task}: JSON parsed", "")
+    let data_v = match data {
+        .Some(d) => d,
+        .None => return,
+    }
+    check(mut state, dom_i64(dom_get_or_null(data_v.clone(), "schema_version")) == .Some(1i64), "${task}: schema_version == 1", "")
+    check(mut state, dom_str(dom_get_or_null(dom_get_or_null(data_v.clone(), "tool"), "name")) == .Some("scour"), "${task}: tool.name == scour", "")
+    check(mut state, dom_str(dom_get_or_null(data_v.clone(), "command")) == .Some("optimize"), "${task}: command == optimize", "")
+    check(mut state, dom_str(dom_get_or_null(data_v.clone(), "task")) == .Some(task.clone()), "${task}: task echoed", "")
+    let mode_v = dom_str(dom_get_or_null(data_v.clone(), "mode")) ?? ""
+    check(mut state, mode_v == mode, "${task}: mode == ${mode}", mode_v.clone())
+    check(mut state, dom_bool(dom_get_or_null(data_v.clone(), "report_only")) == .Some(report_only), "${task}: report_only is ${if report_only { "true" } else { "false" }}", "")
+    for key in ["description", "useful_when", "risk", "generated_at", "requires_privilege"] {
+        check(mut state, has_key(data_v.clone(), key), "${task}: field ${key} present", "")
+    }
+    let targets = dom_list(dom_get_or_null(data_v.clone(), "targets"))
+    check(mut state, targets.is_some(), "${task}: targets list", "")
+    let targets_list = targets ?? []
+    let summ = dom_get_or_null(data_v.clone(), "summary")
+    check(mut state, (dom_i64(dom_get_or_null(summ.clone(), "target_count")) ?? -999999i64) == targets_list.len().to_i64(), "${task}: summary.target_count", "")
+    check(mut state, dom_is_int(dom_get_or_null(summ.clone(), "total_bytes")), "${task}: summary.total_bytes int", "")
+    check(mut state, dom_is_int(dom_get_or_null(summ.clone(), "freed_bytes")), "${task}: summary.freed_bytes int", "")
+    check(mut state, dom_list(dom_get_or_null(data_v.clone(), "errors")).is_some(), "${task}: errors list", "")
+    for t in targets_list {
+        let tp = dom_str(dom_get_or_null(t.clone(), "path")) ?? ""
+        check(mut state, tp.starts_with("/"), "${task}: target path absolute", "")
+        let action = dom_str(dom_get_or_null(t.clone(), "action")) ?? ""
+        let valid = action == "absent" || action == "would_remove" || action == "removed" || action == "skipped" || action == "failed"
+        check(mut state, valid, "${task}: valid action ${action}", "")
+        for key in ["safe", "reason", "exists", "bytes", "file_count", "deleted"] {
+            check(mut state, has_key(t.clone(), key), "${task}: target field ${key}", "")
+        }
+    }
+}
+
+pub fn has_key(obj: std.json.Value, key: str) -> bool {
+    dom_get(obj, key).is_some()
+}
+
+pub fn repeat_str(s: str, n: i64) -> str {
+    let out = ""
+    loop (i: i64 = 0) {
+        if i >= n { break i }
+        out.push(s.clone())
+        continue(i + 1)
+    }
+    out
+}
+
+pub fn cache_path_h(home: str, name: str, filename: str) -> str {
+    "${home}/Library/Caches/${name}/${filename}"
+}
+
+pub fn seed_all_caches(home: str) -> (str, str, str, str) needs { std.os.Libc, std.sys.Fs } {
+    let font = cache_path_h(home.clone(), "com.apple.FontRegistry", "font.cache")
+    let ats = cache_path_h(home.clone(), "com.apple.ATS", "ats.db")
+    let ql = cache_path_h(home.clone(), "com.apple.QuickLook.thumbnailcache", "thumb.png")
+    let icon = cache_path_h(home.clone(), "com.apple.iconservices.store", "icon.bin")
+    let data = repeat_str("x", 4096i64)
+    for p in [font.clone(), ats.clone(), ql.clone(), icon.clone()] {
+        write_bytes_h(p.clone(), data.clone(), .None)
+    }
+    (font, ats, ql, icon)
+}
+
+pub fn sysexists(path: str) -> bool needs { std.os.Libc } {
+    exists_lp(path)
+}
+
+pub fn read_file_text(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+}
+
+pub fn run_suite07(binary: str, keep_fixtures: bool) -> u8 needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock } {
+    let state = CheckState.new()
+    let fixtures: Vec<str> = []
+    print_line("binary: ${binary}")
+
+    // ---- CLI basics ----
+    print_line("== CLI basics ==")
+    let fx_cli = opt_make_fixture()
+    fixtures.push(fx_cli.dir.clone())
+    let (r0, _) = opt_run(binary.clone(), fx_cli.clone(), ["optimize"], false, false, mut state)
+    check(mut state, r0.exit_code == 0, "optimize with no task prints help, exits 0", "rc=${r0.exit_code}")
+    for task in ["flush-dns", "rebuild-launch-services", "clear-font-caches", "reset-quicklook-cache", "clear-icon-cache"] {
+        check(mut state, r0.stdout.contains(task), "task listed in help: ${task}", "")
+    }
+    check(mut state, r0.stdout.contains("no \"optimize all\"") || r0.stdout.contains("no optimize all") || r0.stdout.contains("no 'optimize all'"), "help states there is no optimize all", "")
+    let bad_cases: Vec<(Vec<str>, str)> = [
+        (["optimize", "all"], "optimize all is rejected"),
+        (["optimize", "bogus-task"], "unknown task exits 2"),
+        (["optimize", "flush-dns", "clear-font-caches"], "two tasks rejected"),
+        (["optimize", "rebuild-spotlight"], "Spotlight rebuild excluded"),
+        (["optimize", "purge-memory"], "memory purge excluded"),
+        (["optimize", "clear-font-caches", "--progress"], "scan/clean flag rejected on optimize"),
+        (["optimize", "clear-font-caches", "--root", fx_cli.home.clone()], "root flag rejected on optimize"),
+    ]
+    for (args, label) in bad_cases {
+        let (r, _) = opt_run(binary.clone(), fx_cli.clone(), args.clone(), true, false, mut state)
+        check(mut state, r.exit_code == 2, label.clone(), "rc=${r.exit_code} err=${r.stderr}")
+    }
+    let bad_cfg = "${fx_cli.dir}/bad.toml"
+    write_text_h(bad_cfg.clone(), "protected = [oops\n")
+    let (rb, _) = opt_run(binary.clone(), fx_cli.clone(), ["optimize", "clear-font-caches", "--json", "--apply", "--config", bad_cfg.clone()], false, false, mut state)
+    check(mut state, rb.exit_code == 2, "invalid config exits 2", "rc=${rb.exit_code}")
+
+    // ---- report-only ----
+    print_line("== report-only tasks ==")
+    let fx1 = opt_make_fixture()
+    fixtures.push(fx1.dir.clone())
+    let (font1, ats1, ql1, icon1) = seed_all_caches(fx1.home.clone())
+    let (r, data) = opt_run(binary.clone(), fx1.clone(), ["optimize", "flush-dns", "--json"], true, true, mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "flush-dns dry-run exits 0", "")
+    opt_schema_checks(mut state, data.clone(), "flush-dns", "dry-run", true)
+    match data.clone() {
+        .Some(d) => {
+            check(mut state, dom_bool(dom_get_or_null(d.clone(), "requires_privilege")) == .Some(true), "flush-dns requires_privilege true", "")
+            check(mut state, (dom_list(dom_get_or_null(d.clone(), "targets")) ?? []).is_empty(), "flush-dns has no mutating targets", "")
+            let mc = dom_str(dom_get_or_null(d.clone(), "manual_command")) ?? ""
+            check(mut state, mc.contains("dscacheutil") && mc.contains("mDNSResponder"), "flush-dns reports manual command", mc.clone())
+        }
+        .None => (),
+    }
+    let (r, data) = opt_run(binary.clone(), fx1.clone(), ["optimize", "flush-dns", "--json", "--apply"], true, true, mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "flush-dns --apply report-only exits 0", "")
+    opt_schema_checks(mut state, data.clone(), "flush-dns", "apply", true)
+    match data.clone() {
+        .Some(d) => {
+            let freed = dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) ?? -1i64
+            check(mut state, (dom_list(dom_get_or_null(d.clone(), "targets")) ?? []).is_empty() && freed == 0i64, "flush-dns --apply mutates nothing", "")
+        }
+        .None => (),
+    }
+    for p in [font1.clone(), ats1.clone(), ql1.clone(), icon1.clone()] {
+        check(mut state, sysexists(p.clone()), "flush-dns --apply left fixture intact: ${basename_of(p.clone())}", "")
+    }
+    let (r, data) = opt_run(binary.clone(), fx1.clone(), ["optimize", "rebuild-launch-services", "--json", "--apply"], true, true, mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "rebuild-launch-services --apply exits 0", "")
+    opt_schema_checks(mut state, data.clone(), "rebuild-launch-services", "apply", true)
+    match data.clone() {
+        .Some(d) => {
+            let freed = dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) ?? -1i64
+            check(mut state, (dom_list(dom_get_or_null(d.clone(), "targets")) ?? []).is_empty() && freed == 0i64, "rebuild-launch-services --apply mutates nothing", "")
+            let mc = dom_str(dom_get_or_null(d.clone(), "manual_command")) ?? ""
+            check(mut state, mc.contains("lsregister") && mc.contains("-kill"), "rebuild-launch-services reports lsregister command", mc.clone())
+        }
+        .None => (),
+    }
+    for p in [font1.clone(), ats1.clone(), ql1.clone(), icon1.clone()] {
+        check(mut state, sysexists(p.clone()), "launch-services --apply left fixture intact: ${basename_of(p.clone())}", "")
+    }
+
+    // ---- dry-run ----
+    print_line("== dry-run default ==")
+    let fx2 = opt_make_fixture()
+    fixtures.push(fx2.dir.clone())
+    let (font2, ats2, ql2, icon2) = seed_all_caches(fx2.home.clone())
+    let before_font = read_file_text(font2.clone())
+    let (r, data) = opt_run(binary.clone(), fx2.clone(), ["optimize", "clear-font-caches", "--json"], true, true, mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "clear-font-caches dry-run exits 0", "")
+    opt_schema_checks(mut state, data.clone(), "clear-font-caches", "dry-run", false)
+    match data.clone() {
+        .Some(d) => {
+            check(mut state, dom_is_null_or_absent(d.clone(), "manual_command"), "cache task has no manual_command", "")
+            check(mut state, dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(0i64), "dry-run freed_bytes == 0", "")
+            check(mut state, (dom_list(dom_get_or_null(d.clone(), "errors")) ?? []).is_empty(), "dry-run no errors", "")
+            let font_t = opt_target_by_suffix(d.clone(), "com.apple.FontRegistry")
+            let ats_t = opt_target_by_suffix(d.clone(), "com.apple.ATS")
+            check(mut state, font_t.is_some() && ats_t.is_some(), "both font cache targets reported", "")
+            match (font_t.clone(), ats_t.clone()) {
+                (.Some(ft), .Some(at)) => {
+                    for t in [ft.clone(), at.clone()] {
+                        check(mut state, dom_str(dom_get_or_null(t.clone(), "action")) == .Some("would_remove"), "${basename_of(dom_str(dom_get_or_null(t.clone(), "path")) ?? "")} would_remove", "")
+                        check(mut state, dom_bool(dom_get_or_null(t.clone(), "safe")) == .Some(true) && dom_bool(dom_get_or_null(t.clone(), "exists")) == .Some(true), "dry-run target safe/exists", "")
+                        check(mut state, dom_bool(dom_get_or_null(t.clone(), "deleted")) == .Some(false), "dry-run deleted false", "")
+                        check(mut state, (dom_u64(dom_get_or_null(t.clone(), "bytes")) ?? 0u64) > 0u64, "dry-run reports bytes/file_count", "")
+                    }
+                    let sum = (dom_u64(dom_get_or_null(ft.clone(), "bytes")) ?? 0u64) + (dom_u64(dom_get_or_null(at.clone(), "bytes")) ?? 0u64)
+                    check(mut state, dom_u64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "total_bytes")) == .Some(sum), "dry-run total_bytes sums safe targets", "")
+                }
+                _ => (),
+            }
+        }
+        .None => (),
+    }
+    for p in [font2.clone(), ats2.clone(), ql2.clone(), icon2.clone()] {
+        check(mut state, sysexists(p.clone()) && read_file_text(p.clone()) == before_font, "dry-run deleted nothing: ${basename_of(p.clone())}", "")
+    }
+    for (task, suffix) in [("reset-quicklook-cache", "com.apple.QuickLook.thumbnailcache"), ("clear-icon-cache", "com.apple.iconservices.store")] {
+        let (r, data) = opt_run(binary.clone(), fx2.clone(), ["optimize", task.clone(), "--json"], true, true, mut state)
+        check(mut state, r.exit_code == 0 && data.is_some(), "${task} dry-run exits 0", "")
+        opt_schema_checks(mut state, data.clone(), task.clone(), "dry-run", false)
+        match data.clone() {
+            .Some(d) => {
+                let t = opt_target_by_suffix(d.clone(), suffix.clone())
+                check(mut state, t.is_some() && dom_str(dom_get_or_null(t.clone() ?? .Null, "action")) == .Some("would_remove"), "${task} reports would_remove without deleting", "")
+            }
+            .None => (),
+        }
+    }
+    for p in [font2.clone(), ats2.clone(), ql2.clone(), icon2.clone()] {
+        check(mut state, sysexists(p.clone()), "all dry-runs deleted nothing: ${basename_of(p.clone())}", "")
+    }
+
+    // ---- apply ----
+    print_line("== apply ==")
+    let fx3 = opt_make_fixture()
+    fixtures.push(fx3.dir.clone())
+    let (font3, ats3, ql3, icon3) = seed_all_caches(fx3.home.clone())
+    let (r, data) = opt_run(binary.clone(), fx3.clone(), ["optimize", "reset-quicklook-cache", "--json", "--apply"], true, true, mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "reset-quicklook-cache --apply exits 0", "")
+    opt_schema_checks(mut state, data.clone(), "reset-quicklook-cache", "apply", false)
+    match data.clone() {
+        .Some(d) => {
+            let t = opt_target_by_suffix(d.clone(), "com.apple.QuickLook.thumbnailcache")
+            check(mut state, t.is_some() && dom_str(dom_get_or_null(t.clone() ?? .Null, "action")) == .Some("removed") && dom_bool(dom_get_or_null(t.clone() ?? .Null, "deleted")) == .Some(true), "quicklook target removed", "")
+            check(mut state, !exists_lp(parent_of(ql3.clone())), "quicklook cache dir gone", "")
+            let freed = dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) ?? -1i64
+            let tbytes = dom_i64(dom_get_or_null(t.clone() ?? .Null, "bytes")) ?? -2i64
+            check(mut state, freed == tbytes && freed > 0i64, "freed_bytes equals removed target bytes", "")
+            check(mut state, (dom_list(dom_get_or_null(d.clone(), "errors")) ?? []).is_empty(), "apply no errors", "")
+        }
+        .None => (),
+    }
+    for p in [font3.clone(), ats3.clone(), icon3.clone()] {
+        check(mut state, sysexists(p.clone()), "unrelated cache untouched: ${basename_of(p.clone())}", "")
+    }
+    let (r, data) = opt_run(binary.clone(), fx3.clone(), ["optimize", "reset-quicklook-cache", "--json", "--apply"], true, true, mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "second apply exits 0", "")
+    match data.clone() {
+        .Some(d) => {
+            let t = opt_target_by_suffix(d.clone(), "com.apple.QuickLook.thumbnailcache")
+            check(mut state, t.is_some() && dom_str(dom_get_or_null(t.clone() ?? .Null, "action")) == .Some("absent"), "second apply reports absent", "")
+            check(mut state, dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(0i64), "second apply freed 0", "")
+        }
+        .None => (),
+    }
+
+    // ---- protected ----
+    print_line("== protected paths ==")
+    let fx4 = opt_make_fixture()
+    fixtures.push(fx4.dir.clone())
+    let (font4, ats4, ql4, icon4) = seed_all_caches(fx4.home.clone())
+    let _ = icon4
+    write_text_h(fx4.config.clone(), "protected = [\"${parent_of(font4.clone())}\"]\n")
+    let (r, data) = opt_run(binary.clone(), fx4.clone(), ["optimize", "clear-font-caches", "--json", "--apply"], true, true, mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "protected target apply exits 0", "")
+    opt_schema_checks(mut state, data.clone(), "clear-font-caches", "apply", false)
+    match data.clone() {
+        .Some(d) => {
+            let ft = opt_target_by_suffix(d.clone(), "com.apple.FontRegistry")
+            let at = opt_target_by_suffix(d.clone(), "com.apple.ATS")
+            check(mut state, ft.is_some() && dom_str(dom_get_or_null(ft.clone() ?? .Null, "action")) == .Some("skipped") && dom_bool(dom_get_or_null(ft.clone() ?? .Null, "safe")) == .Some(false), "protected target skipped", "")
+            let freason = dom_str(dom_get_or_null(ft.clone() ?? .Null, "reason")) ?? ""
+            check(mut state, ft.is_some() && freason.contains("protected"), "skipped reason mentions protected", freason.clone())
+            check(mut state, at.is_some() && dom_str(dom_get_or_null(at.clone() ?? .Null, "action")) == .Some("removed"), "non-protected sibling target still removed", "")
+        }
+        .None => (),
+    }
+    check(mut state, sysexists(font4.clone()), "protected fixture file untouched", "")
+    let _ = (ats4, ql4)
+
+    let fx4b = opt_make_fixture()
+    fixtures.push(fx4b.dir.clone())
+    let (_f2, _a2, ql4b, _i2) = seed_all_caches(fx4b.home.clone())
+    write_text_h(fx4b.config.clone(), "protected = [\"${ql4b}\"]\n")
+    let (r, data) = opt_run(binary.clone(), fx4b.clone(), ["optimize", "reset-quicklook-cache", "--json", "--apply"], true, true, mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "contains-protected apply exits 0", "")
+    match data.clone() {
+        .Some(d) => {
+            let t = opt_target_by_suffix(d.clone(), "com.apple.QuickLook.thumbnailcache")
+            check(mut state, t.is_some() && dom_str(dom_get_or_null(t.clone() ?? .Null, "action")) == .Some("skipped"), "target containing protected path skipped", "")
+            let treason = dom_str(dom_get_or_null(t.clone() ?? .Null, "reason")) ?? ""
+            check(mut state, t.is_some() && treason.contains("contains protected"), "reason mentions contains protected", treason.clone())
+        }
+        .None => (),
+    }
+    check(mut state, sysexists(ql4b.clone()), "file inside target with protected path untouched", "")
+
+    // ---- symlinks ----
+    print_line("== symlink and confinement guards ==")
+    let fx5 = opt_make_fixture()
+    fixtures.push(fx5.dir.clone())
+    let outside = "${fx5.home}/outside/icons"
+    let sentinel = "${outside}/keep.txt"
+    write_bytes_h(sentinel.clone(), "do-not-touch", .None)
+    let icon_parent = cache_path_h(fx5.home.clone(), "com.apple.iconservices.store", "icon.bin")
+    let icon_link = parent_of(icon_parent.clone())
+    mkdir_all_h(parent_of(icon_link.clone()))
+    let _sl1 = try { std.os.symlink(outside.clone(), icon_link.clone())?; true } catch { std.os.Errno { .. } => false }
+    let (r, data) = opt_run(binary.clone(), fx5.clone(), ["optimize", "clear-icon-cache", "--json", "--apply"], true, true, mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "symlink-target apply exits 0", "")
+    match data.clone() {
+        .Some(d) => {
+            let t = opt_target_by_suffix(d.clone(), "com.apple.iconservices.store")
+            check(mut state, t.is_some() && dom_str(dom_get_or_null(t.clone() ?? .Null, "action")) == .Some("skipped"), "symlink target skipped", "")
+            let treason = dom_str(dom_get_or_null(t.clone() ?? .Null, "reason")) ?? ""
+            check(mut state, t.is_some() && treason.contains("symlink"), "symlink reason reported", treason.clone())
+            check(mut state, dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(0i64), "symlink target freed 0", "")
+        }
+        .None => (),
+    }
+    check(mut state, exists_lp(icon_link.clone()) && is_symlink_lp(icon_link.clone()), "symlink target left in place", "")
+    check(mut state, sysexists(sentinel.clone()) && read_file_text(sentinel.clone()) == "do-not-touch", "symlink destination untouched", "")
+
+    let fx5b = opt_make_fixture()
+    fixtures.push(fx5b.dir.clone())
+    let ql5 = cache_path_h(fx5b.home.clone(), "com.apple.QuickLook.thumbnailcache", "thumb.png")
+    write_bytes_h(ql5.clone(), repeat_str("x", 1024i64), .None)
+    let keep5 = "${fx5b.home}/Documents/keep.txt"
+    write_bytes_h(keep5.clone(), "keep-me", .None)
+    let link5 = "${fx5b.home}/Library/Caches/com.apple.QuickLook.thumbnailcache/escape"
+    let _sl2 = try { std.os.symlink(keep5.clone(), link5.clone())?; true } catch { std.os.Errno { .. } => false }
+    let (r, data) = opt_run(binary.clone(), fx5b.clone(), ["optimize", "reset-quicklook-cache", "--json", "--apply"], true, true, mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "contained-symlink apply exits 0", "")
+    match data.clone() {
+        .Some(d) => {
+            let t = opt_target_by_suffix(d.clone(), "com.apple.QuickLook.thumbnailcache")
+            check(mut state, t.is_some() && dom_str(dom_get_or_null(t.clone() ?? .Null, "action")) == .Some("removed"), "target with internal symlink removed", "")
+        }
+        .None => (),
+    }
+    check(mut state, !exists_lp(parent_of(ql5.clone())), "target tree gone", "")
+    check(mut state, sysexists(keep5.clone()) && read_file_text(keep5.clone()) == "keep-me", "symlink destination outside target untouched", "")
+
+    let fx5c = opt_make_fixture()
+    fixtures.push(fx5c.dir.clone())
+    let real_caches = "${fx5c.home}/outside/realcaches"
+    let font_out = "${real_caches}/com.apple.FontRegistry/font.cache"
+    write_bytes_h(font_out.clone(), "keep-ancestor-target", .None)
+    mkdir_all_h("${fx5c.home}/Library")
+    let _sl3 = try { std.os.symlink(real_caches.clone(), "${fx5c.home}/Library/Caches")?; true } catch { std.os.Errno { .. } => false }
+    let (r, data) = opt_run(binary.clone(), fx5c.clone(), ["optimize", "clear-font-caches", "--json", "--apply"], true, true, mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "symlink-ancestor apply exits 0", "")
+    match data.clone() {
+        .Some(d) => {
+            let targets = dom_list(dom_get_or_null(d.clone(), "targets")) ?? []
+            check(mut state, targets.len() == 2u64, "both font targets reported", "")
+            for t in targets {
+                check(mut state, dom_str(dom_get_or_null(t.clone(), "action")) == .Some("skipped") && dom_bool(dom_get_or_null(t.clone(), "safe")) == .Some(false), "ancestor-symlink target skipped: ${dom_str(dom_get_or_null(t.clone(), "path")) ?? ""}", "")
+                let treason = dom_str(dom_get_or_null(t.clone(), "reason")) ?? ""
+                check(mut state, treason.contains("symlink"), "ancestor symlink reason reported", treason.clone())
+            }
+        }
+        .None => (),
+    }
+    check(mut state, sysexists(font_out.clone()), "cache behind symlinked ancestor untouched", "")
+
+    // ---- running conflict ----
+    print_line("== running-owner conflict ==")
+    let fx6 = opt_make_fixture()
+    fixtures.push(fx6.dir.clone())
+    let (font6, ats6, _ql6, _icon6) = seed_all_caches(fx6.home.clone())
+    match spawn_holder(font6.clone()) {
+        .Some(holder) => {
+            let line = holder_read_line(mut holder)
+            check(mut state, line.trim() == "ready", "holder process opened fixture file", line.clone())
+            std.time.sleep(std.time.millis(300i64))
+            let (r, data) = opt_run(binary.clone(), fx6.clone(), ["optimize", "clear-font-caches", "--json", "--apply"], true, true, mut state)
+            check(mut state, r.exit_code == 0 && data.is_some(), "conflict apply exits 0", "")
+            match data.clone() {
+                .Some(d) => {
+                    let ft = opt_target_by_suffix(d.clone(), "com.apple.FontRegistry")
+                    let at = opt_target_by_suffix(d.clone(), "com.apple.ATS")
+                    let freason = dom_str(dom_get_or_null(ft.clone() ?? .Null, "reason")) ?? ""
+                    check(mut state, ft.is_some() && dom_str(dom_get_or_null(ft.clone() ?? .Null, "action")) == .Some("skipped") && dom_bool(dom_get_or_null(ft.clone() ?? .Null, "safe")) == .Some(false), "in-use target skipped", "")
+                    check(mut state, ft.is_some() && (freason.contains("in use") || freason.contains("running process")), "in-use reason reported", freason.clone())
+                    check(mut state, at.is_some() && dom_str(dom_get_or_null(at.clone() ?? .Null, "action")) == .Some("removed"), "non-conflicting sibling target removed", "")
+                }
+                .None => (),
+            }
+            check(mut state, sysexists(font6.clone()), "open fixture file untouched", "")
+            holder_kill(move holder)
+        }
+        .None => {
+            check(mut state, false, "holder process spawned", "")
+        }
+    }
+    let _ = ats6
+
+    // ---- absent / default config ----
+    print_line("== absent targets / default config ==")
+    let fx7 = opt_make_fixture()
+    fixtures.push(fx7.dir.clone())
+    let (r, data) = opt_run(binary.clone(), fx7.clone(), ["optimize", "clear-icon-cache", "--json"], true, true, mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "absent target dry-run exits 0", "")
+    opt_schema_checks(mut state, data.clone(), "clear-icon-cache", "dry-run", false)
+    match data.clone() {
+        .Some(d) => {
+            let t = opt_target_by_suffix(d.clone(), "com.apple.iconservices.store")
+            check(mut state, t.is_some() && dom_str(dom_get_or_null(t.clone() ?? .Null, "action")) == .Some("absent") && dom_bool(dom_get_or_null(t.clone() ?? .Null, "safe")) == .Some(true), "absent target reported absent", "")
+            check(mut state, dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "total_bytes")) == .Some(0i64) && dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(0i64), "absent target totals zero", "")
+        }
+        .None => (),
+    }
+    let (r, data) = opt_run(binary.clone(), fx7.clone(), ["optimize", "clear-icon-cache", "--json"], false, true, mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "default config under fixture HOME works", "")
+
+    if keep_fixtures {
+        print_line("fixtures kept: ${join_args(fixtures.clone())}")
+    } else {
+        for f in fixtures.clone() {
+            remove_entry_h(f.clone())
+        }
+    }
+    finish(mut state, "OPTIMIZE CONTRACT TESTS FAILED:", "OPTIMIZE CONTRACT TESTS PASSED")
+}
+

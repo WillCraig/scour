@@ -1,0 +1,86 @@
+namespace scour
+
+/// Human-mode byte formatting: 1024-based B/KiB/MiB/GiB/TiB/PiB, one decimal
+/// at most with a trailing ".0" trimmed. Mirrors Swift `HumanFormat.bytes`.
+pub fn human_bytes(value: u64) -> str {
+    if value < 1024u64 { return "${value} B" }
+    let units = ["KiB", "MiB", "GiB", "TiB", "PiB"]
+    let v: f64 = value.to_f64()
+    let unit = "B"
+    let cur = v
+    for u in units {
+        cur = cur / 1024.0
+        unit = u
+        if cur < 1024.0 { break }
+    }
+    // Rounding to one decimal can push e.g. 1023.97 KiB to "1024 KiB";
+    // promote to the next unit instead ("1 MiB").
+    if cur >= 1023.95 && unit != "PiB" {
+        let idx: u64 = 0
+        for u in units {
+            if u == unit { break }
+            idx = idx + 1
+        }
+        cur = cur / 1024.0
+        unit = units[idx + 1]
+    }
+    let text = std.text.fmt_f64_fixed(cur, 1u64)
+    let trimmed = if text.ends_with(".0") { text[0u64..text.len() - 2].clone() } else { text }
+    "${trimmed} ${unit}"
+}
+
+/// `%.2f` with trailing zeros (and a trailing dot) trimmed — the Swift
+/// `String(format: "%.2f")` + trim pattern used for load averages/percent.
+pub fn format_f64_trim2(d: f64) -> str {
+    let s = std.text.fmt_f64_fixed(d, 2u64)
+    loop (k: u64 = 0) {
+        if s.ends_with("0") && s.len() > 1u64 {
+            s = s[0u64..s.len() - 1].clone()
+            continue(k + 1)
+        }
+        break k
+    }
+    if s.ends_with(".") { s = s[0u64..s.len() - 1].clone() }
+    s
+}
+
+/// Percent for --progress events: integer when whole, else 2dp trimmed.
+pub fn format_percent(p: Option<f64>) -> str {
+    match p {
+        .None => "null",
+        .Some(v) => {
+            let iv = v.to_i64()
+            if v == iv.to_f64() { "${iv}" } else { format_f64_trim2(v) }
+        }
+    }
+}
+
+/// RFC 3339 UTC at whole-second precision (Swift `nowRFC3339` truncates
+/// fractional seconds; Blood's formatter emits them, so truncate first).
+pub fn rfc3339_of_epoch_sec(sec: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: sec * 1000000000i64 })
+}
+
+pub fn now_rfc3339() -> str needs { std.sys.Clock } {
+    rfc3339_of_epoch_sec(std.time.wall_ns() / 1000000000i64)
+}
+
+pub fn now_epoch_sec() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1000000000i64
+}
+
+test "human bytes" {
+    assert human_bytes(0u64) == "0 B"
+    assert human_bytes(512u64) == "512 B"
+    assert human_bytes(1024u64) == "1 KiB"
+    assert human_bytes(1536u64) == "1.5 KiB"
+    assert human_bytes(1048576u64) == "1 MiB"
+    assert human_bytes(1073741824u64) == "1 GiB"
+}
+
+test "trim2" {
+    assert format_f64_trim2(1.5) == "1.5"
+    assert format_f64_trim2(1.0) == "1"
+    assert format_f64_trim2(0.25) == "0.25"
+    assert format_f64_trim2(1.2) == "1.2"
+}

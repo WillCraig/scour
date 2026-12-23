@@ -1,0 +1,147 @@
+namespace scourtest
+
+// Contract-test runner: dispatch by suite name.
+//   scourtest <suite> [--binary PATH] [--keep-fixtures]
+// Suites (Blood ports of bench/contract-tests*):
+//   09/status — implemented
+// Binary resolution: --binary > SCOUR_BIN > default Swift build path
+// (relative to cwd) — updated when the Swift engine is retired.
+
+pub fn resolve_binary(cli_binary: Option<str>) -> Option<str> needs { std.sys.Env, std.os.Libc, std.sys.FsSys } {
+    let candidate: str = match cli_binary {
+        .Some(b) => b,
+        .None => {
+            match std.sys.Env.var("SCOUR_BIN") {
+                .Some(e) if !e.is_empty() => e.clone(),
+                _ => "scour",
+            }
+        }
+    }
+    if candidate.contains("/") {
+        let abs = absolutize_h(candidate)
+        if is_executable_lp(abs.clone()) { return .Some(abs) }
+        return .None
+    }
+    // Bare name: search PATH.
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let p = "${dir}/${candidate}"
+        if is_executable_lp(p.clone()) { return .Some(p) }
+    }
+    .None
+}
+
+pub fn is_executable_lp(path: str) -> bool needs { std.os.Libc } {
+    let m = mode_of(path)
+    m != 0u16 && (m & 0o111u16) != 0u16
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let args = std.os.args()
+        let suite = ""
+        let cli_binary: Option<str> = .None
+        let cli_production: Option<str> = .None
+        let keep = false
+        loop (i: u64 = 0) {
+            if i >= args.len() { break i }
+            let a = args[i].clone()
+            if a == "--binary" {
+                if i + 1 >= args.len() {
+                    print_err_line("error: --binary requires a value")
+                    return 2u8
+                }
+                cli_binary = .Some(args[i + 1].clone())
+                i = i + 2
+                continue(i)
+            }
+            if a.starts_with("--binary=") {
+                cli_binary = .Some(a["--binary=".len()..a.len()].clone())
+                i = i + 1
+                continue(i)
+            }
+            if a == "--production-binary" {
+                if i + 1 >= args.len() {
+                    print_err_line("error: --production-binary requires a value")
+                    return 2u8
+                }
+                cli_production = .Some(args[i + 1].clone())
+                i = i + 2
+                continue(i)
+            }
+            if a.starts_with("--production-binary=") {
+                cli_production = .Some(a["--production-binary=".len()..a.len()].clone())
+                i = i + 1
+                continue(i)
+            }
+            if a == "--keep-fixtures" {
+                keep = true
+                i = i + 1
+                continue(i)
+            }
+            if a.starts_with("-") {
+                print_err_line("error: unrecognized argument: ${a}")
+                return 2u8
+            }
+            if suite.is_empty() {
+                suite = a.clone()
+            } else {
+                print_err_line("error: unrecognized argument: ${a}")
+                return 2u8
+            }
+            i = i + 1
+            continue(i)
+        }
+        if suite.is_empty() {
+            print_err_line("usage: scourtest <suite> [--binary PATH] [--keep-fixtures]")
+            print_err_line("suites: main 05 06 07 08 09 10 11 12")
+            return 2u8
+        }
+        let binary = match resolve_binary(cli_binary.clone()) {
+            .Some(b) => b,
+            .None => {
+                let shown = match cli_binary.clone() {
+                    .Some(b) => b.clone(),
+                    .None => match std.sys.Env.var("SCOUR_BIN") {
+                        .Some(e) if !e.is_empty() => e.clone(),
+                        _ => "scour",
+                    },
+                }
+                print_err_line("FATAL: scour binary not found/executable: ${shown}")
+                return 2u8
+            }
+        }
+        match suite.clone() {
+            "09" | "status" | "contract-tests-09-status" => run_suite09(binary.clone(), keep),
+            "07" | "optimize" | "contract-tests-07-optimize" => run_suite07(binary.clone(), keep),
+            "05" | "browser-trash-installers" | "contract-tests-05-browser-trash-installers" => run_suite05(binary.clone(), keep),
+            "06" | "orphan-leftovers" | "contract-tests-06-orphan-leftovers" => run_suite06(binary.clone(), keep),
+            "08" | "backups-snapshots" | "contract-tests-08-backups-snapshots" => run_suite08(binary.clone(), keep),
+            "10" | "running-app-mapping" | "contract-tests-10-running-app-mapping" => run_suite10(binary.clone(), keep),
+            "11" | "mount-guard" | "contract-tests-11-mount-guard" => run_suite11(binary.clone(), production_binary(cli_production.clone()), keep),
+            "12" | "git-tracked" | "contract-tests-12-git-tracked" => run_suite12(binary.clone(), production_binary(cli_production.clone()), keep),
+            "main" | "contract-tests" => run_suitemain(binary.clone(), keep),
+            _ => {
+                print_err_line("error: unknown suite '${suite}'")
+                2u8
+            }
+        }
+    }
+}
+
+
+pub fn production_binary(cli_production: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.FsSys, std.os.Libc, std.sys.Stdio } {
+    match cli_production {
+        .Some(p) => {
+            let abs = absolutize_h(p.clone())
+            if is_executable_lp(abs.clone()) {
+                .Some(abs)
+            } else {
+                print_err_line("FATAL: production binary not found/executable: ${abs}")
+                .None
+            }
+        }
+        .None => .None,
+    }
+}

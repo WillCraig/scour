@@ -1,0 +1,331 @@
+namespace scourmb
+
+// Blood windowed desktop app (pkg/ui): the Blood conversion of the
+// SwiftUI menu bar app. Blood 0.0.19 has no MenuBarExtra/status-item
+// API, so this is a regular window implementing the same flow:
+// scan -> dry-run preview (unsafe locked) -> confirm naming exact
+// items + counted bytes -> engine `clean --apply --selection-file`,
+// with audit history from engine events. Subprocess-only: this app
+// contains no deletion code (grep-verifiable).
+//
+// Engine runs are non-blocking (issue #47): they spawn via
+// std.sys.spawn_io and are polled from Cmds.after ticks, streaming
+// --progress NDJSON events into state as they arrive; the audit remains
+// built solely from engine-confirmed events. Clean-completion
+// notifications (issue #49) are presentation only: posted from the
+// finish tails after the audit append, at most one per run, and a
+// failed post never fails the clean. Launch-at-login (issue #48)
+// goes through SMAppService via loginitem.blood's LoginItem service;
+// it only takes effect from the installed signed bundle.
+
+pub enum Msg {
+    Scan,
+    RefreshDoctor,
+    RefreshEngine,
+    ToggleGlobal,
+    ToggleOptIn { id: str },
+    ToggleTrash,
+    ToggleLoginItem,
+    TrashAge { text: str },
+    SetOverride { text: str },
+    ApplyOverride,
+    StartPreview,
+    ToggleItem { path: str },
+    ToggleCategory { id: str },
+    CancelPreview,
+    ConfirmSelection,
+    CancelConfirm,
+    ConfirmClean,
+    DismissCompletion,
+    PollEngine { run_id: u64 },
+    CancelEngine,
+}
+
+pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { gap: 8.0 }) { mut v =>
+        v.label(state_status_title(s.clone()))
+        match s.engine_kind {
+            .Ready => v.label("Engine: ${s.engine_path} (v${s.engine_version})"),
+            .Missing => v.label("No scour engine found. Set the engine path below or install scour on PATH."),
+            .Incompatible => v.label("Engine incompatible: ${s.engine_reason}"),
+            .Checking => v.label("Checking engine…"),
+        }
+        match s.error_message.clone() {
+            .Some(e) => v.label("Error: ${e}"),
+            .None => (),
+        }
+        match s.sheet_error.clone() {
+            .Some(e) => v.label("Preview: ${e}"),
+            .None => (),
+        }
+        match s.phase {
+            .Scanning => {
+                v.label(state_progress_text(s.clone()))
+                v.button("cancel-engine", "Cancel", .CancelEngine)
+            }
+            .Cleaning => {
+                v.label(state_progress_text(s.clone()))
+                v.button("cancel-engine", "Cancel", .CancelEngine)
+            }
+            .Idle => (),
+        }
+        for a in s.attention.clone() {
+            v.label("Attention: ${a.title} — ${a.detail}")
+        }
+        v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+            v.button("scan", "Scan", .Scan)
+            v.button("doctor", "Refresh doctor", .RefreshDoctor)
+            v.button("recheck", "Re-check engine", .RefreshEngine)
+        }
+        v.label("Options (mirroring CLI opt-ins; engine re-checks everything):")
+        ui.kit.switch(mut v, "global", "Include global caches (--include-global-caches)", s.prefs.include_global_caches, .ToggleGlobal, .Dark)
+        for id in catalog_explicit_opt_in_ids() {
+            ui.kit.switch(mut v, "opt-${id}", catalog_label(id.clone()), s.prefs.enabled_opt_in.contains(id.clone()), .ToggleOptIn { id: id.clone() }, .Dark)
+        }
+        ui.kit.switch(mut v, "trash", "Trash (--category trash, needs age rule)", s.prefs.trash_enabled, .ToggleTrash, .Dark)
+        v.field("trash-age", "Trash older than (days)", s.trash_age_text.clone(), ui.FieldSpec {}, { move t => Msg.TrashAge { text: t } })
+        match prefs_validation_error(s.prefs.clone()) {
+            .Some(e) => v.label(e),
+            .None => (),
+        }
+        v.label("Engine path override (empty = auto-detect):")
+        v.field("engine-override", "Engine path", s.engine_override.clone(), ui.FieldSpec {}, { move t => Msg.SetOverride { text: t } })
+        v.button("apply-override", "Use engine path", .ApplyOverride)
+        let login_props = login_item_props(s.login_status)
+        if login_props.shows_toggle {
+            ui.kit.switch(mut v, "login-item", "Launch at login", login_props.checked, .ToggleLoginItem, .Dark)
+            if !login_props.detail.is_empty() {
+                v.label(login_props.detail.clone())
+            }
+        } else {
+            v.label("Launch at login unavailable: ${login_props.detail}")
+        }
+        match s.login_error.clone() {
+            .Some(e) => v.label(e),
+            .None => (),
+        }
+
+        match s.scan_result.clone() {
+            .Some(r) => {
+                v.label("${r.items.len()} items · ${format_bytes(r.summary.total_bytes)} total · ${format_bytes(r.summary.reclaimable_bytes)} reclaimable")
+                v.button("preview", "Preview clean…", .StartPreview)
+            }
+            .None => (),
+        }
+        match s.last_scan.clone() {
+            .Some(l) => v.label("Last scan: ${format_bytes(l.reclaimable_bytes)} reclaimable (${l.item_count} items)"),
+            .None => (),
+        }
+
+        // Preview / items list.
+        match s.preview.clone() {
+            .Some(p) => {
+                v.label("Preview — select items to clean (locked items are unsafe):")
+                v.scroll("preview-items", ui.Box { h: ui.Sizing.Fill }) { mut v =>
+                    for it in p.items.clone() {
+                        let selectable = preview_is_selectable(it.clone())
+                        let checked = preview_is_selected(p.clone(), it.path.clone())
+                        let mark = if checked { "[x]" } else if selectable { "[ ]" } else { "[locked]" }
+                        let label = "${mark} ${catalog_label(it.category.clone())} · ${format_bytes(it.bytes)} · ${scan_item_display_path(it.clone())} — ${it.reason}"
+                        v.button("pv-${it.path}", label, .ToggleItem { path: it.path.clone() })
+                    }
+                }
+                let sel = preview_selected_items(p.clone())
+                v.label("${sel.len()} selected · ${format_bytes(preview_counted_bytes(p.clone()))} counted (${format_bytes(preview_gross_bytes(p.clone()))} gross)")
+                v.row("preview-actions", ui.Box { gap: 8.0 }) { mut v =>
+                    v.button("confirm-sel", "Review selection…", .ConfirmSelection)
+                    v.button("cancel-preview", "Cancel", .CancelPreview)
+                }
+            }
+            .None => {
+                match s.scan_result.clone() {
+                    .Some(r) => {
+                        v.scroll("scan-items", ui.Box { h: ui.Sizing.Fill }) { mut v =>
+                            for it in r.items.clone() {
+                                let lock = if scan_item_is_protected(it.clone()) { " [protected]" } else if scan_item_is_report_only(it.clone()) { " [report-only]" } else if it.safe { "" } else { " [unsafe]" }
+                                v.label("${catalog_label(it.category.clone())} · ${format_bytes(it.bytes)} · ${format_age(it.age_days)} · ${scan_item_display_path(it.clone())}${lock} — ${it.reason}")
+                            }
+                        }
+                    }
+                    .None => (),
+                }
+            }
+        }
+
+        match s.confirm.clone() {
+            .Some(c) => {
+                v.label("Confirm clean — these items will be deleted:")
+                let shown: u64 = 0
+                for it in c.items.clone() {
+                    if shown >= 12u64 {
+                        v.label("… and ${c.items.len() - shown} more")
+                        break
+                    }
+                    v.label("• ${it.path} (${format_bytes(it.bytes)})")
+                    shown = shown + 1
+                }
+                v.label("Counted bytes to free: ${format_bytes(c.counted_bytes)} (gross ${format_bytes(c.gross_bytes)})")
+                v.row("confirm-actions", ui.Box { gap: 8.0 }) { mut v =>
+                    v.button("do-clean", "Clean", .ConfirmClean)
+                    v.button("cancel-confirm", "Cancel", .CancelConfirm)
+                }
+            }
+            .None => (),
+        }
+
+        match s.completion.clone() {
+            .Some(c) => {
+                v.label("Clean complete: freed ${format_bytes(c.freed_bytes)} (${c.deleted.len()} deleted, ${c.failed.len()} failed, ${c.skipped.len()} skipped)${if c.partial { " [partial]" } else { "" }}")
+                v.button("dismiss", "Dismiss", .DismissCompletion)
+            }
+            .None => (),
+        }
+
+        match audit_last(s.audit_entries.clone()) {
+            .Some(e) => v.label("Last audit: ${e.timestamp} · freed ${format_bytes(e.freed_bytes)} · ${e.deleted.len() + e.failed.len() + e.skipped.len()} resolutions${if e.partial { " [partial]" } else { "" }}"),
+            .None => (),
+        }
+        match s.doctor_checks.clone() {
+            list => {
+                for c in list {
+                    v.label("doctor ${c.name}: ${c.status} — ${c.detail}")
+                }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
+    provide { std.sys.Host, std.sys.FsSys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, LoginItem.Live } {
+        let paths = AppPaths { support_dir: AppPaths.default_support_dir() }
+        let state = AppState.new(paths)
+        state_load_persisted(mut state)
+        state_refresh_disk_free(mut state)
+        state_refresh_engine(mut state)
+        state_refresh_login_item(mut state)
+        let slot: Vec<ActiveRun> = []
+        let rc: u8 = ui.app.run("Scour", 760.0, 600.0, move state, draw_app, { mut s, move msg, mut cmds =>
+            match move msg {
+                .Scan => {
+                    match state_run_scan(mut s) {
+                        .Some(active) => {
+                            let id = active.id
+                            slot.push(active)
+                            schedule_poll(mut cmds, id)
+                        }
+                        .None => (),
+                    }
+                }
+                .PollEngine { run_id } => {
+                    let again = state_poll_run(mut s, mut slot, run_id)
+                    if again { schedule_poll(mut cmds, run_id) }
+                }
+                .CancelEngine => state_cancel_run(mut s, mut slot),
+                .RefreshDoctor => state_refresh_doctor(mut s),
+                .RefreshEngine => state_refresh_engine(mut s),
+                .ToggleGlobal => s.prefs.include_global_caches = !s.prefs.include_global_caches,
+                .ToggleOptIn { id } => {
+                    if s.prefs.enabled_opt_in.contains(id.clone()) {
+                        let _rm = s.prefs.enabled_opt_in.remove(id.clone())
+                    } else {
+                        let _ins = s.prefs.enabled_opt_in.insert(id.clone())
+                    }
+                }
+                .ToggleTrash => {
+                    s.prefs.trash_enabled = !s.prefs.trash_enabled
+                    match parse_int_or_none(s.trash_age_text.clone()) {
+                        .Some(d) => s.prefs.trash_age_days = .Some(d),
+                        .None => (),
+                    }
+                }
+                .ToggleLoginItem => {
+                    let want = !login_item_props(s.login_status).checked
+                    state_set_login_item(mut s, want)
+                }
+                .TrashAge { text } => {
+                    s.trash_age_text = text.clone()
+                    s.prefs.trash_age_days = parse_int_or_none(text)
+                }
+                .SetOverride { text } => {
+                    s.engine_override = text.clone()
+                }
+                .ApplyOverride => {
+                    state_set_engine_override(mut s, s.engine_override.clone())
+                    state_refresh_engine(mut s)
+                }
+                .StartPreview => {
+                    match state_start_preview(mut s) {
+                        .Some(active) => {
+                            let id = active.id
+                            slot.push(active)
+                            schedule_poll(mut cmds, id)
+                        }
+                        .None => (),
+                    }
+                }
+                .ToggleItem { path } => {
+                    match s.preview.clone() {
+                        .Some(p) => {
+                            PreviewSelection.toggle_item(mut p, path.clone())
+                            s.preview = .Some(p)
+                        }
+                        .None => (),
+                    }
+                }
+                .ToggleCategory { id } => {
+                    match s.preview.clone() {
+                        .Some(p) => {
+                            let checked = !preview_is_category_checked(p.clone(), id.clone())
+                            PreviewSelection.set_category(mut p, id.clone(), checked)
+                            s.preview = .Some(p)
+                        }
+                        .None => (),
+                    }
+                }
+                .CancelPreview => state_cancel_preview(mut s),
+                .ConfirmSelection => {
+                    match state_confirm_selection(mut s) {
+                        .Some(active) => {
+                            let id = active.id
+                            slot.push(active)
+                            schedule_poll(mut cmds, id)
+                        }
+                        .None => (),
+                    }
+                }
+                .CancelConfirm => state_cancel_confirm(mut s),
+                .ConfirmClean => {
+                    match state_confirm_clean(mut s) {
+                        .Some(active) => {
+                            let id = active.id
+                            slot.push(active)
+                            schedule_poll(mut cmds, id)
+                        }
+                        .None => (),
+                    }
+                }
+                .DismissCompletion => s.completion = .None,
+            }
+        })
+        slot.drain_with { move active =>
+            let ActiveRun { run, .. } = move active
+            let _ev = StreamingEngineRun.cancel(move run)
+        }
+        rc
+    }
+}
+
+pub fn schedule_poll(mut cmds: ui.Cmds<Msg>, run_id: u64) {
+    cmds.after(std.time.millis(100), Msg.PollEngine { run_id })
+}
+
+pub fn parse_int_or_none(s: str) -> Option<i64> {
+    let t = s.trim().clone()
+    try { .Some(std.num.parse_i64(t)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+pub fn audit_last(items: Vec<AuditEntry>) -> Option<AuditEntry> {
+    if items.is_empty() { return .None }
+    let last = items[items.len() - 1].clone()
+    .Some(last)
+}

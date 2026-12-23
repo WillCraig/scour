@@ -1,0 +1,6 @@
+Package {
+    name: "fakeps"
+    version: "0.1.0"
+    entry: "fakeps.main"
+    ffi: Ffi {}
+}

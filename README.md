@@ -4,18 +4,16 @@
 
 General-purpose cleaners like Mole cover a lot of ground (app uninstallers, browser caches, system tweaks). scour deliberately does less: it focuses on **dev workloads**, understands git state, and is built to be fast enough that scanning before cleaning is something you actually do.
 
-> **Status: Phase 0 & 1 implemented, plus the v1.2 menu bar layer.** The shared fixture/contract-test/benchmark harness (`bench/`) and the Swift + C++ v1 baseline (`implementations/swift-cpp/`) are in place, and `apps/scour-menubar/` adds a thin SwiftUI menu bar app over the engine (progress streaming, preview → confirm → apply clean flow, audit history). See `docs/BENCHMARKS.md` for timings and `bench/contract-tests` for the safety proof. The Blood v2 rewrite (Phase 2) is blocked on the Blood compiler release.
+> **Status: entirely Blood (2026-12-22).** The engine (`implementations/blood/`), fixture generator (`bench/benchtools/`), contract-test runner (`bench/runner/` — all 12 suites, cross-validated against the retired Swift engine), and window app (`apps/scour-menubar-blood/`, pkg/ui) are pure Blood 0.0.19. The Swift + C++ v1 implementation and SwiftUI app were retired after parity (same CLI/JSON contract, all suites green on both engines). See `docs/BENCHMARKS.md` for the head-to-head and `docs/BLOOD-CONVERSION-PLAN.md` for the conversion record.
 
 ## Why two implementations in one repo
 
 | Version | Stack | Purpose |
 |---|---|---|
-| **v1** | Swift 6 + C++20 | Optimized macOS baseline. Usable as a daily driver right away, and the speed yardstick. |
-| **v2** | Blood | Remake once the Blood compiler and standard library are released. Benchmarked head-to-head against v1. |
+| **v2 (current)** | Blood 0.0.19 | The only implementation. Pure Blood, no C++ walker (lstat-blocks accounting, sequential walk for now). |
+| **v1 (retired)** | Swift 6 + C++20 | Optimized macOS baseline; deleted 2026-12-22 after the Blood port passed every contract suite against it. Preserved in git history. |
 
-Both implementations must satisfy the **exact same CLI contract**, pass the **same black-box safety tests** on the **same fixture workspaces**, and run through the **same `hyperfine` timing suite**. That makes the comparison fair: same inputs, same outputs, same machine, same measurements.
-
-Well-tuned C++ on macOS (using `getattrlistbulk` and parallel walking) sits close to the APFS syscall ceiling, so v1 is a serious baseline rather than a strawman. The interesting question for v2 is whether a v0.1 systems language can match optimized C++ on real disk I/O while being cleaner to write.
+The Blood engine must satisfy the **exact same CLI contract** the v1 baseline satisfied, pass the **same black-box safety tests** on the **same fixture workspaces**. Head-to-head numbers are recorded in `docs/BENCHMARKS.md` (Blood scan ≈1.4× the C++ walker's time on the medium fixture, ~⅓ the peak RSS, faster cold start).
 
 ## Planned repo layout
 
@@ -28,16 +26,14 @@ scour/
 │   ├── ROADMAP.md         # Phases 0–3
 │   └── BENCHMARKS.md      # (Phase 1/2) recorded timings and head-to-head report
 ├── implementations/
-│   ├── swift-cpp/         # v1: Swift CLI + C++20 directory walker
-│   │   ├── Sources/
-│   │   └── cpp/walker/
-│   └── blood/             # v2: pure Blood port (once the compiler ships)
+│   └── blood/             # pure Blood engine (+ fixture-seams entrypoint in fixture/)
 ├── apps/
-│   └── scour-menubar/     # v1.2 SwiftUI menu bar app (subprocess-only; no cleaning logic)
+│   └── scour-menubar-blood/  # Blood window app (pkg/ui; subprocess-only)
 ├── bench/
 │   ├── fixtures/          # generated fake workspaces (git-ignored)
-│   ├── generate-fixtures  # deterministic fixture generator
-│   ├── contract-tests     # black-box CLI/JSON/safety tests
+│   ├── generate-fixtures  # launcher for the Blood fixture generator
+│   ├── benchtools/        # Blood fixture generator package
+│   ├── runner/            # Blood contract-test runner (scourtest)
 │   └── bench.sh           # hyperfine cold/warm cache comparisons
 └── .gitignore
 ```
@@ -47,6 +43,7 @@ scour/
 - [**Spec**](docs/SPEC.md): CLI commands and flags, JSON output schema, target categories, and hard safety invariants.
 - [**Architecture**](docs/ARCHITECTURE.md): how v1 (Swift + C++) and v2 (Blood) are built, plus the shared benchmark and verification harness.
 - [**Roadmap**](docs/ROADMAP.md): phased plan from test harness to v1 baseline to the Blood port and polish.
+- [**Packaging**](packaging/README.md): Homebrew formula (placeholder until first release), shell completions, man page, and a report-only scheduled-scan example.
 
 ## Safety at a glance
 
@@ -58,22 +55,20 @@ scour/
 - v1.1 categories (simulator/XCTest devices, DeviceSupport, Gradle/Maven/Bun caches, per-app Library caches/logs) are **double opt-in** (`--category` + `--include-global-caches`) and never run by default; simulator devices must be known-`Shutdown` and past the recency threshold (unknown state fails closed, deletion via `simctl`), the newest DeviceSupport version is never deleted, and caches of running apps are refused.
 - Symlinks are never followed when deleting, and mount points / APFS firmlinks are never crossed blindly.
 
-## Menu bar app (v1.2)
+## Window app (Blood)
 
-`apps/scour-menubar/` is a thin macOS menu bar app (SwiftUI `MenuBarExtra`, macOS 13+) layered over the engine. The engine remains the only brain: the app shells out to the built `scour` binary, streams its `--progress` NDJSON events, and renders its `schema_version: 1` JSON. It contains **no cleaning logic and no deletion code** — the only path to deletion is engine `clean --apply` with an explicit selection file, after a dry-run preview (unsafe items visible but locked) and a confirm sheet naming the exact items and byte total. Completions write an app-local audit entry (what was deleted/failed/skipped, per-engine events) viewable later in the panel, and post at most one notification per completed clean.
+`apps/scour-menubar-blood/` is a Blood `pkg/ui` window app layered over the engine. The engine remains the only brain: the app shells out to the built `scour` binary and renders its `schema_version: 1` JSON. It contains **no cleaning logic and no deletion code** — the only path to deletion is engine `clean --apply` with an explicit selection file, after a dry-run preview (unsafe items visible but locked) and a confirm step naming the exact items and byte total. Completions write an app-local audit entry (from engine deletion events) viewable in the window.
+
+Blood 0.0.19 has no macOS status-item (`MenuBarExtra`) API, so this is a regular window instead of a menu bar extra — the one deliberate form-factor change from the retired SwiftUI app. Engine discovery order: panel override → bundled `Contents/Helpers/scour` → PATH search. Before enabling anything the app verifies `--version`, the v1.2 `--progress`/`--selection-file` capabilities, and `doctor --json` schema compatibility; a missing or mismatched engine leaves the app in a do-nothing state that says so plainly.
+
+v1 gaps vs the SwiftUI app: engine runs block the UI thread (progress events are parsed from captured stderr after completion for the audit trail, not streamed live), no launch-at-login toggle, no completion notifications.
 
 Build and run (from the repo root):
 
 ```sh
-apps/scour-menubar/build-app.sh   # builds engine + app (release), bundles the engine as a helper, ad-hoc signs
-open apps/scour-menubar/.build/ScourMenuBar.app
+apps/scour-menubar-blood/build-app.sh   # builds engine + app (release), bundles the engine as a helper, ad-hoc signs
+open apps/scour-menubar-blood/.build/ScourMenuBar.app
 ```
-
-Or run unbundled for development: `swift run --package-path apps/scour-menubar` (set the engine path in the panel's Settings, or put `scour` on PATH). Engine discovery order: panel override → bundled `Contents/Helpers/scour` → PATH (`/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, …). Before enabling anything the app verifies `--version`, the v1.2 `--progress`/`--selection-file` capabilities, and `doctor --json` schema compatibility; a missing or mismatched engine leaves the app in a do-nothing state that says so plainly.
-
-Panel essentials: disk-free + last-scan reclaimable in the status item, per-category sizes with the engine's verdict reasons, doctor attention banner (empty protected list, Full Disk Access — with a System Settings deep link; the app cannot grant FDA itself), engine-path override, and a launch-at-login toggle (`SMAppService`; needs the installed signed bundle). The category catalog mirrors the engine ids and opt-in state exactly: global-scope opt-in (`--include-global-caches`) is separate from category selection, v1.1 opt-in categories and `orphan-leftover` require both (double opt-in), Trash is default-off and requires an explicit positive age rule (`--category trash` + `--older-than N > 0`), and report-only categories (`ios-backup`, `time-machine-snapshot`) show counts/sizes but are never selectable or deletable. The same category/scope/age flags are passed to scan, preview, selection re-check, and apply so a selection is always re-checked by the engine under the same rules; there is no uninstall UI.
-
-Engine-side v1.2 additions live in `docs/SPEC.md`: `--progress` (NDJSON on stderr; stdout contract unchanged) and scriptable clean via `--selection-file`/`--path` with per-item deletion events usable as an audit trail. Dry-run remains the default and all existing guards apply unchanged.
 
 ## License
 

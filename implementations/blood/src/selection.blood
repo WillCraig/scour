@@ -1,0 +1,138 @@
+namespace scour
+
+pub struct SelectionError {
+    pub message: str,
+}
+
+/// Explicit non-interactive clean selection (SPEC "Selection"). Paths are
+/// normalized absolute, deduplicated, first-seen order.
+pub struct Selection {
+    pub paths: Vec<str>,
+    pub path_set: Set<str>,
+    pub categories: Vec<Category>,
+}
+
+pub fn Selection.new() -> Selection {
+    Selection { paths: [], path_set: Set.new(), categories: [] }
+}
+
+pub fn Selection.add_path(mut s: Selection, raw: str) needs { std.sys.Env, std.os.Libc, std.sys.FsSys } {
+    let p = ScourPaths.normalize(ScourPaths.absolutize(raw))
+    if s.path_set.insert(p.clone()) {
+        s.paths.push(p)
+    }
+}
+
+pub fn Selection.add_category(mut s: Selection, c: Category) {
+    if !s.categories.contains(c) {
+        s.categories.push(c)
+    }
+}
+
+pub fn Selection.load(file_path: Option<str>, extra_paths: Vec<str>) -> Option<Selection> needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } fails { SelectionError } {
+    let has_file = file_path.is_some()
+    if !has_file && extra_paths.is_empty() { return .None }
+    let sel = Selection.new()
+    match file_path {
+        .Some(fp) => {
+            let abs = ScourPaths.absolutize(fp)
+            let text = try { std.sys.Fs.read_text(abs)? } catch {
+                std.sys.IoError { .. } => fail SelectionError { message: "cannot read selection file ${abs}: unreadable" },
+                std.Malformed { .. } => fail SelectionError { message: "invalid selection file ${abs}: not valid JSON (not valid UTF-8)" },
+            }
+            let parsed = Selection.parse(text, abs)?
+            sel = parsed
+        }
+        .None => (),
+    }
+    for p in extra_paths {
+        Selection.add_path(mut sel, p.clone())
+    }
+    .Some(sel)
+}
+
+pub fn Selection.parse(text: str, path: str) -> Selection needs { std.sys.Env, std.os.Libc, std.sys.FsSys } fails { SelectionError } {
+    let dom = try { std.json.decode_value_bytes(text, 128u64)? } catch {
+        std.json.Bad { .. } => fail SelectionError { message: "invalid selection file ${path}: not valid JSON (parse error)" },
+    }
+    match dom {
+        .Object { keys: ks, values: vs } => {
+            // Copy views out as owned vecs via iteration below (handled inline).
+            return Selection.parse_object(ks, vs, path)?
+        }
+        _ => fail SelectionError { message: "invalid selection file ${path}: top level must be a JSON object" },
+    }
+}
+
+priv fn Selection.parse_object(keys: buf<str>, values: buf<std.json.Value>, path: str) -> Selection needs { std.sys.Env, std.os.Libc, std.sys.FsSys } fails { SelectionError } {
+    let version = dom_last_buf(keys, values, "schema_version")
+    let version_ok = match version {
+        .Some(.Number { value }) => {
+            let f = try { std.num.parse_f64(value.text)? } catch { std.Malformed { .. } => -1.0 }
+            f == 1.0
+        }
+        _ => false,
+    }
+    if !version_ok {
+        fail SelectionError { message: "invalid selection file ${path}: schema_version must be 1" }
+    }
+    let has_paths = dom_last_buf(keys, values, "paths").is_some()
+    let has_categories = dom_last_buf(keys, values, "categories").is_some()
+    if !has_paths && !has_categories {
+        fail SelectionError { message: "invalid selection file ${path}: must contain \"paths\" and/or \"categories\"" }
+    }
+    let sel = Selection.new()
+    match dom_last_buf(keys, values, "paths") {
+        .Some(.List { items }) => {
+            for el in items.view_of() {
+                let s = match el {
+                    .Str { value } => value.clone(),
+                    _ => fail SelectionError { message: "invalid selection file ${path}: \"paths\" entries must be non-empty strings" },
+                }
+                if s.is_empty() {
+                    fail SelectionError { message: "invalid selection file ${path}: \"paths\" entries must be non-empty strings" }
+                }
+                Selection.add_path_to(mut sel, s)
+            }
+        }
+        .Some(_) => fail SelectionError { message: "invalid selection file ${path}: \"paths\" must be an array of strings" },
+        .None => (),
+    }
+    match dom_last_buf(keys, values, "categories") {
+        .Some(.List { items }) => {
+            for el in items.view_of() {
+                let s = match el {
+                    .Str { value } => value.clone(),
+                    _ => fail SelectionError { message: "invalid selection file ${path}: \"categories\" entries must be strings" },
+                }
+                match category_from_id(s) {
+                    .Some(c) => Selection.add_category(mut sel, c),
+                    .None => fail SelectionError { message: "invalid selection file ${path}: unknown category '${s}'" },
+                }
+            }
+        }
+        .Some(_) => fail SelectionError { message: "invalid selection file ${path}: \"categories\" must be an array of strings" },
+        .None => (),
+    }
+    sel
+}
+
+priv fn dom_last_buf(keys: buf<str>, values: buf<std.json.Value>, want: str) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = .None
+    let ks: [str] = keys.view_of()
+    let vs: [std.json.Value] = values.view_of()
+    for i in 0..ks.len() {
+        if ks[i] == want {
+            found = .Some(vs[i].clone())
+        }
+    }
+    found
+}
+
+/// add_path without env needs is impossible (absolutize needs Env/FsSys);
+/// selection parsing is only called from contexts holding those services,
+/// so this internal helper carries them. (Kept separate so `parse` can
+/// stay allocation-pure for unit tests via the fixture entry.)
+pub fn Selection.add_path_to(mut s: Selection, raw: str) needs { std.sys.Env, std.os.Libc, std.sys.FsSys } {
+    Selection.add_path(mut s, raw)
+}

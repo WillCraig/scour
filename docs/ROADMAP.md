@@ -28,14 +28,20 @@ Each phase builds on the previous one. Safety and correctness come before speed 
 
 ## Phase 2: Blood v2 port
 
-*Waiting on the Blood compiler and standard library release.*
+- [x] Port scour to Blood in `implementations/blood/` against the same contract. (2026-12-22)
+- [x] Pass the same contract tests on the same fixtures. (all 12 suites, cross-validated against v1)
+- [x] Head-to-head benchmark against v1: scan time (cold/warm), peak RSS, binary size, cold start, ergonomics.
+- [x] Write the comparison report in `docs/BENCHMARKS.md`.
 
-- [ ] Port scour to Blood in `implementations/blood/` against the same contract.
-- [ ] Pass the same contract tests on the same fixtures.
-- [ ] Head-to-head benchmark against v1: scan time (cold/warm), peak RSS, binary size, cold start, ergonomics.
-- [ ] Write the comparison report in `docs/BENCHMARKS.md`.
+**Done when:** v2 passes the contract tests and the head-to-head report is recorded. ✅ (2026-12-22)
 
-**Done when:** v2 passes the contract tests and the head-to-head report is recorded.
+Conversion continued beyond the original Phase 2 scope — see
+`docs/BLOOD-CONVERSION-PLAN.md`: bench harness converted to Blood
+(fixture generator + all contract suites in `bench/runner/`), menu bar
+app replaced with a Blood `pkg/ui` window app, mo-parity harness retired
+(scorecard preserved), Swift/C++ deleted. Phase 3 (below) items that
+predated the port (Homebrew tap, completions/man page, scheduled scan
+report) remain future work.
 
 ## Phase 3: Polish
 

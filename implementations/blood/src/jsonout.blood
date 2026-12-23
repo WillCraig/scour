@@ -1,0 +1,364 @@
+namespace scour
+
+pub const TOOL_IMPLEMENTATION: str = "blood"
+
+pub fn json_escape(s: str) -> str {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34u8)
+    for b in bytes {
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b < 32u8 {
+            out.push_str("\\u")
+            out.push_str(std.text.fmt_hex_u64(b.to_u64(), 4u64))
+        } else { out.push_byte(b) }
+    }
+    out.push_byte(34u8)
+    try { out.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+/// Summary totals over non-contained items only, except `freed`/`trashed`:
+/// a contained item deleted on its own is credited exactly once.
+/// Returns (total, reclaimable, skipped, freed, trashed).
+pub fn summary_counts(items: Vec<Item>) -> (u64, u64, u64, u64, u64) {
+    let total: u64 = 0
+    let reclaimable: u64 = 0
+    let skipped: u64 = 0
+    let freed: u64 = 0
+    let trashed: u64 = 0
+    let deleted_paths: Set<str> = Set.new()
+    for it in items {
+        if it.deleted == .Some(true) { deleted_paths.insert(it.path.clone()) }
+    }
+    for item in items {
+        if item.contained_by.is_none() {
+            total = total + item.bytes
+            if item.safe { reclaimable = reclaimable + item.bytes } else { skipped = skipped + item.bytes }
+        }
+        if item.deleted == .Some(true) {
+            let credited = match item.contained_by {
+                .None => true,
+                .Some(cb) => !deleted_paths.contains(cb),
+            }
+            if credited {
+                if item.disposition == .Some("trashed") { trashed = trashed + item.bytes }
+                else { freed = freed + item.bytes }
+            }
+        }
+    }
+    (total, reclaimable, skipped, freed, trashed)
+}
+
+priv fn byte_sorted_keys(m: Map<str, (i64, u64)>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in m.keys_view() { keys.push(k.clone()) }
+    keys.sort_by({ (a: str, b: str) -> std.Ordering => if byte_order_less(a, b) { .Less } else if a == b { .Equal } else { .Greater } })
+    keys
+}
+
+priv fn bool_str(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+pub fn scan_json(command: str, mode: str, roots: Vec<str>, categories: Vec<Category>, older_than_days: i64, include_global_caches: bool, items: Vec<Item>, errors: Vec<ScourErrorEntry>, selection: Option<Selection>, excluded_paths: Vec<ExcludedPath>, permanent: bool) -> str needs { std.sys.Clock } {
+    let s = summary_counts(items)
+    let by_cat: Map<str, (i64, u64)> = Map.new()
+    let by_scope: Map<str, (i64, u64)> = Map.new()
+    for item in items {
+        if item.contained_by.is_none() {
+            let cat_key = category_id(item.category)
+            match by_cat.lookup(cat_key) {
+                .Some(e) => by_cat.insert(cat_key.clone(), (e.0 + 1, e.1 + item.bytes)),
+                .None => by_cat.insert(cat_key.clone(), (1i64, item.bytes)),
+            }
+            match by_scope.lookup(item.scope) {
+                .Some(e) => by_scope.insert(item.scope.clone(), (e.0 + 1, e.1 + item.bytes)),
+                .None => by_scope.insert(item.scope.clone(), (1i64, item.bytes)),
+            }
+        }
+    }
+    let lines: Vec<str> = []
+    lines.push("{")
+    lines.push("  \"schema_version\": 1,")
+    lines.push("  \"tool\": { \"name\": \"scour\", \"version\": \"0.1.0\", \"implementation\": \"${TOOL_IMPLEMENTATION}\" },")
+    lines.push("  \"command\": ${json_escape(command)},")
+    lines.push("  \"mode\": ${json_escape(mode)},")
+    lines.push("  \"generated_at\": ${json_escape(now_rfc3339())},")
+    let roots_str = ""
+    let first_root = true
+    for r in roots {
+        if !first_root { roots_str.push(", ") }
+        first_root = false
+        roots_str.push(json_escape(r))
+    }
+    lines.push("  \"roots\": [${roots_str}],")
+    let cats_str = ""
+    let first_cat = true
+    for c in categories {
+        if !first_cat { cats_str.push(", ") }
+        first_cat = false
+        cats_str.push(json_escape(category_id(c)))
+    }
+    let filters_line = "  \"filters\": { \"categories\": [${cats_str}], \"older_than_days\": ${older_than_days}, \"include_global_caches\": ${bool_str(include_global_caches)}, \"permanent\": ${bool_str(permanent)}"
+    match selection {
+        .Some(sel) => {
+            let paths_str = ""
+            let fp = true
+            for p in sel.paths {
+                if !fp { paths_str.push(", ") }
+                fp = false
+                paths_str.push(json_escape(p))
+            }
+            let sel_cats = ""
+            let fc = true
+            for c in sel.categories {
+                if !fc { sel_cats.push(", ") }
+                fc = false
+                sel_cats.push(json_escape(category_id(c)))
+            }
+            filters_line.push(", \"selection\": { \"paths\": [${paths_str}], \"categories\": [${sel_cats}]}")
+        }
+        .None => (),
+    }
+    filters_line.push(" },")
+    lines.push(filters_line)
+    lines.push("  \"summary\": {")
+    lines.push("    \"item_count\": ${items.len()},")
+    lines.push("    \"total_bytes\": ${s.0},")
+    lines.push("    \"reclaimable_bytes\": ${s.1},")
+    lines.push("    \"skipped_bytes\": ${s.2},")
+    lines.push("    \"freed_bytes\": ${s.3},")
+    lines.push("    \"trashed_bytes\": ${s.4},")
+    let by_cat_parts = ""
+    let first_bc = true
+    for key in byte_sorted_keys(by_cat) {
+        let e = by_cat.lookup(key) ?? (0i64, 0u64)
+        if !first_bc { by_cat_parts.push(", ") }
+        first_bc = false
+        by_cat_parts.push("${json_escape(key)}: { \"item_count\": ${e.0}, \"bytes\": ${e.1} }")
+    }
+    lines.push("    \"by_category\": { ${by_cat_parts} },")
+    let by_scope_parts = ""
+    let first_bs = true
+    for key in byte_sorted_keys(by_scope) {
+        let e = by_scope.lookup(key) ?? (0i64, 0u64)
+        if !first_bs { by_scope_parts.push(", ") }
+        first_bs = false
+        by_scope_parts.push("${json_escape(key)}: { \"item_count\": ${e.0}, \"bytes\": ${e.1} }")
+    }
+    lines.push("    \"by_scope\": { ${by_scope_parts} }")
+    lines.push("  },")
+    // Report-only totals (issue #8).
+    let ios_by_device: Map<str, (i64, u64)> = Map.new()
+    let ios_count: i64 = 0
+    let ios_bytes: u64 = 0
+    let tm_count: i64 = 0
+    let tm_total: u64 = 0
+    let tm_known: u64 = 0
+    for item in items {
+        if item.contained_by.is_none() {
+            if item.category == .IosBackup {
+                let dev = if item.device_name_known {
+                    match item.device_name { .Some(d) => d.clone(), .None => "unknown" }
+                } else { "unknown" }
+                match ios_by_device.lookup(dev) {
+                    .Some(e) => ios_by_device.insert(dev.clone(), (e.0 + 1, e.1 + item.bytes)),
+                    .None => ios_by_device.insert(dev.clone(), (1i64, item.bytes)),
+                }
+                ios_count = ios_count + 1
+                ios_bytes = ios_bytes + item.bytes
+            }
+            if item.category == .TimeMachineSnapshot {
+                tm_count = tm_count + 1
+                tm_total = tm_total + item.bytes
+                if item.snapshot_size_known { tm_known = tm_known + item.bytes }
+            }
+        }
+    }
+    let has_ios = categories.contains(.IosBackup)
+    let has_tm = categories.contains(.TimeMachineSnapshot)
+    for item in items {
+        if item.category == .IosBackup { has_ios = true }
+        if item.category == .TimeMachineSnapshot { has_tm = true }
+    }
+    if has_ios || has_tm {
+        let ro_parts: Vec<str> = []
+        if has_ios {
+            let by_device_str = ""
+            let fd = true
+            for dev in byte_sorted_keys(ios_by_device) {
+                let e = ios_by_device.lookup(dev) ?? (0i64, 0u64)
+                if !fd { by_device_str.push(", ") }
+                fd = false
+                by_device_str.push("${json_escape(dev)}: { \"item_count\": ${e.0}, \"bytes\": ${e.1} }")
+            }
+            ro_parts.push("    \"ios_backups\": { \"item_count\": ${ios_count}, \"total_bytes\": ${ios_bytes}, \"by_device\": { ${by_device_str} } }")
+        }
+        if has_tm {
+            let unknown_size: i64 = 0
+            for it in items {
+                if it.category == .TimeMachineSnapshot && !it.snapshot_size_known { unknown_size = unknown_size + 1 }
+            }
+            ro_parts.push("    \"time_machine_snapshots\": { \"item_count\": ${tm_count}, \"total_bytes\": ${tm_total}, \"total_bytes_known\": ${tm_known}, \"unknown_size_count\": ${unknown_size} }")
+        }
+        lines.push("  \"report_only_summary\": {")
+        lines.push(join_strs(ro_parts, ",\n"))
+        lines.push("  },")
+    }
+    lines.push("  \"excluded_paths\": [${excluded_parts(excluded_paths)}],")
+    lines.push("  \"items\": [")
+    let idx: u64 = 0
+    for item in items {
+        let line = item_json(item)
+        if idx + 1 < items.len() { line.push(",") }
+        lines.push(line)
+        idx = idx + 1
+    }
+    lines.push("  ],")
+    lines.push("  \"errors\": [${error_parts(errors)}]")
+    lines.push("}")
+    join_strs(lines, "\n")
+}
+
+priv fn excluded_parts(excluded: Vec<ExcludedPath>) -> str {
+    let out = ""
+    let first = true
+    for e in excluded {
+        if !first { out.push(", ") }
+        first = false
+        out.push("{\"path\": ${json_escape(e.path)}, \"reason\": ${json_escape(e.reason)}}")
+    }
+    out
+}
+
+priv fn error_parts(errors: Vec<ScourErrorEntry>) -> str {
+    let out = ""
+    let first = true
+    for e in errors {
+        if !first { out.push(", ") }
+        first = false
+        out.push("{\"path\": ${json_escape(e.path)}, \"message\": ${json_escape(e.message)}}")
+    }
+    out
+}
+
+pub fn join_strs(parts: Vec<str>, sep: str) -> str {
+    let out = ""
+    let first = true
+    for p in parts {
+        if !first { out.push(sep) }
+        first = false
+        out.push(p)
+    }
+    out
+}
+
+priv fn opt_str_json(v: Option<str>) -> str {
+    match v {
+        .Some(s) => json_escape(s),
+        .None => "null",
+    }
+}
+
+pub fn item_json(item: Item) -> str {
+    let s = "    { \"path\": ${json_escape(item.path)}, \"category\": ${json_escape(category_id(item.category))}, \"bytes\": ${item.bytes}, \"file_count\": ${item.file_count}, \"age_days\": ${item.age_days}, \"safe\": ${bool_str(item.safe)}, \"reason\": ${json_escape(item.reason)}, \"scope\": ${json_escape(item.scope)}"
+    match item.contained_by {
+        .Some(cb) => s.push(", \"contained_by\": ${json_escape(cb)}"),
+        .None => (),
+    }
+    if item.prune_only { s.push(", \"prune_only\": true") }
+    if item.report_only { s.push(", \"report_only\": true") }
+    match item.simulator_evidence {
+        .Some(ev) => {
+            s.push(", \"simulator\": { \"udid\": ${json_escape(ev.udid)}, \"state\": ${opt_str_json(ev.state)}, \"state_known\": ${bool_str(ev.state_known)}, \"last_used_at\": ${opt_str_json(ev.last_used_at)}, \"runtime\": ${opt_str_json(ev.runtime)}, \"name\": ${opt_str_json(ev.name)} }")
+        }
+        .None => (),
+    }
+    if item.category == .BrowserCache {
+        match item.browser {
+            .Some(b) => s.push(", \"browser\": ${json_escape(b)}"),
+            .None => (),
+        }
+        s.push(", \"browser_running\": ${bool_str(item.browser_running ?? false)}")
+    }
+    if item.category == .Installer {
+        match item.installer_type {
+            .Some(t) => s.push(", \"installer_type\": ${json_escape(t)}"),
+            .None => (),
+        }
+    }
+    if item.category == .OrphanLeftover {
+        s.push(", \"owner_app_name\": ${opt_str_json(item.owner_app_name)}")
+        s.push(", \"owner_bundle_id\": ${opt_str_json(item.owner_bundle_id)}")
+        s.push(", \"match_basis\": ${opt_str_json(item.match_basis)}")
+    }
+    match item.selected {
+        .Some(v) => s.push(", \"selected\": ${bool_str(v)}"),
+        .None => (),
+    }
+    match item.deleted {
+        .Some(v) => s.push(", \"deleted\": ${bool_str(v)}"),
+        .None => (),
+    }
+    match item.disposition {
+        .Some(d) => s.push(", \"disposition\": ${json_escape(d)}"),
+        .None => (),
+    }
+    match item.trash_path {
+        .Some(tp) => s.push(", \"trash_path\": ${json_escape(tp)}"),
+        .None => (),
+    }
+    if item.category == .IosBackup {
+        s.push(", \"device_name\": ${opt_str_json(item.device_name)}")
+        s.push(", \"device_name_known\": ${bool_str(item.device_name_known)}")
+        s.push(", \"backup_date\": ${opt_str_json(item.backup_date)}")
+        s.push(", \"backup_date_known\": ${bool_str(item.backup_date_known)}")
+    }
+    if item.category == .TimeMachineSnapshot {
+        s.push(", \"snapshot_date\": ${opt_str_json(item.snapshot_date)}")
+        s.push(", \"snapshot_date_known\": ${bool_str(item.snapshot_date_known)}")
+        s.push(", \"snapshot_size_known\": ${bool_str(item.snapshot_size_known)}")
+        match item.snapshot_name {
+            .Some(sn) => s.push(", \"snapshot_name\": ${json_escape(sn)}"),
+            .None => (),
+        }
+    }
+    s.push(" }")
+    s
+}
+
+pub struct DoctorCheck {
+    pub name: str,
+    pub status: str,
+    pub detail: str,
+}
+
+pub fn doctor_json(checks: Vec<DoctorCheck>, errors: Vec<ScourErrorEntry>) -> str needs { std.sys.Clock } {
+    let lines: Vec<str> = []
+    lines.push("{")
+    lines.push("  \"schema_version\": 1,")
+    lines.push("  \"tool\": { \"name\": \"scour\", \"version\": \"0.1.0\", \"implementation\": \"${TOOL_IMPLEMENTATION}\" },")
+    lines.push("  \"command\": \"doctor\",")
+    lines.push("  \"generated_at\": ${json_escape(now_rfc3339())},")
+    lines.push("  \"checks\": [")
+    let idx: u64 = 0
+    for c in checks {
+        let line = "    { \"name\": ${json_escape(c.name)}, \"status\": ${json_escape(c.status)}, \"detail\": ${json_escape(c.detail)} }"
+        if idx + 1 < checks.len() { line.push(",") }
+        lines.push(line)
+        idx = idx + 1
+    }
+    lines.push("  ],")
+    lines.push("  \"errors\": [${error_parts(errors)}]")
+    lines.push("}")
+    join_strs(lines, "\n")
+}
+
+test "json escape" {
+    assert json_escape("a\"b") == "\"a\\\"b\""
+    assert json_escape("x\ty") == "\"x\\ty\""
+}

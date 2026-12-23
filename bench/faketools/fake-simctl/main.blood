@@ -1,0 +1,381 @@
+namespace fakesimctl
+
+/// Blood replacement for the former Python fake-simctl fixture double
+/// (issue #58). Contract unchanged: the engine reaches this program via
+/// the SCOUR_SIMCTL seam with the `simctl` prefix already stripped
+/// (`list devices --json`, `list runtimes`, `delete <UDID>`), and reads
+/// SCOUR_FAKE_SIMCTL_STATE (device state JSON), SCOUR_FAKE_SIMCTL_LOG
+/// (append-only delete log) and SCOUR_FAKE_SIMCTL_MODE
+/// ("" | "malformed" | "fail") from the environment.
+pub const DEFAULT_RUNTIME: str = "com.apple.CoreSimulator.SimRuntime.iOS-17-0"
+pub const DEVICE_TYPE: str = "com.apple.CoreSimulator.SimDeviceType.iPhone-17"
+
+@derive(std.Eq)
+pub struct SimDevice {
+    pub udid: str,
+    pub name: str,
+    pub state: Option<str>,
+    pub runtime: str,
+    pub last_used_json: str,
+    pub available_json: str,
+}
+
+pub fn json_escape(s: str) -> str {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34u8)
+    for b in bytes {
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b < 32u8 {
+            out.push_str("\\u")
+            out.push_str(std.text.fmt_hex_u64(b.to_u64(), 4u64))
+        } else { out.push_byte(b) }
+    }
+    out.push_byte(34u8)
+    try { out.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+pub fn obj_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            let ks: [str] = keys.view_of()
+            let vs: [std.json.Value] = values.view_of()
+            let found: Option<std.json.Value> = .None
+            for i in 0..ks.len() {
+                if ks[i] == key {
+                    found = .Some(vs[i].clone())
+                }
+            }
+            found
+        }
+        _ => .None,
+    }
+}
+
+pub fn str_field(obj: std.json.Value, key: str) -> Option<str> {
+    match obj_get(obj, key) {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+/// Renders a raw state-file value back to JSON text (Python json.dump
+/// passthrough for the scalar types the fixture state carries).
+pub fn value_json(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => json_escape(value),
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => value.text.clone(),
+        _ => "null",
+    }
+}
+
+pub fn parse_state(text: str) -> Option<Vec<SimDevice>> {
+    let dom = try { std.json.decode_value_bytes(text, 256u64)? } catch { std.json.Bad { .. } => return .None }
+    let devices = match dom {
+        .Object { keys: _, values: _ } => obj_get(dom, "devices"),
+        _ => return .None,
+    }
+    match devices {
+        .None => .Some([]),
+        .Some(.Object { keys, values }) => {
+            let ks: [str] = keys.view_of()
+            let vs: [std.json.Value] = values.view_of()
+            let out: Vec<SimDevice> = []
+            for i in 0..ks.len() {
+                let dev = vs[i].clone()
+                let name = str_field(dev, "name") ?? "FixtureDevice"
+                let runtime = str_field(dev, "runtime") ?? DEFAULT_RUNTIME
+                let last_used = match obj_get(dev, "lastUsedAt") {
+                    .Some(v) => value_json(v),
+                    .None => "null",
+                }
+                let available = match obj_get(dev, "isAvailable") {
+                    .Some(v) => value_json(v),
+                    .None => "true",
+                }
+                out.push(SimDevice {
+                    udid: ks[i].clone(),
+                    name,
+                    state: str_field(dev, "state"),
+                    runtime,
+                    last_used_json: last_used,
+                    available_json: available,
+                })
+            }
+            .Some(out)
+        }
+        .Some(_) => .None,
+    }
+}
+
+pub fn device_json(d: SimDevice) -> str {
+    let state = d.state.clone() ?? "Shutdown"
+    "{\"udid\": ${json_escape(d.udid)}, \"name\": ${json_escape(d.name)}, \"state\": ${json_escape(state)}, \"lastUsedAt\": ${d.last_used_json}, \"isAvailable\": ${d.available_json}, \"deviceTypeIdentifier\": ${json_escape(DEVICE_TYPE)}, \"dataPath\": \"\"}"
+}
+
+/// `simctl list devices --json` output: devices grouped by runtime,
+/// runtimes and devices in first-seen order (as the Python double did).
+pub fn render_devices(devs: Vec<SimDevice>) -> str {
+    let runtimes: Vec<str> = []
+    for d in devs {
+        if !runtimes.contains(d.runtime) {
+            runtimes.push(d.runtime.clone())
+        }
+    }
+    let out = "{\"devices\": {"
+    let first_group = true
+    for rt in runtimes {
+        if !first_group { out.push(", ") }
+        first_group = false
+        out.push("${json_escape(rt)}: [")
+        let first_dev = true
+        for d in devs {
+            if d.runtime != rt { continue }
+            if !first_dev { out.push(", ") }
+            first_dev = false
+            out.push(device_json(d))
+        }
+        out.push("]")
+    }
+    out.push("}}")
+    out
+}
+
+/// `simctl list runtimes` output: unique runtimes, first-seen order.
+pub fn render_runtimes(devs: Vec<SimDevice>) -> str {
+    let seen: Vec<str> = []
+    let out = "{\"runtimes\": ["
+    let first = true
+    for d in devs {
+        if seen.contains(d.runtime) { continue }
+        seen.push(d.runtime.clone())
+        if !first { out.push(", ") }
+        first = false
+        out.push("{\"identifier\": ${json_escape(d.runtime)}, \"version\": \"17.0\", \"isAvailable\": true}")
+    }
+    out.push("]}")
+    out
+}
+
+pub fn find_device(devs: Vec<SimDevice>, udid: str) -> Option<SimDevice> {
+    let found: Option<SimDevice> = .None
+    for d in devs {
+        if d.udid == udid {
+            found = .Some(d.clone())
+        }
+    }
+    found
+}
+
+pub fn repr_args(args: Vec<str>) -> str {
+    let out = "["
+    let first = true
+    for a in args {
+        if !first { out.push(", ") }
+        first = false
+        out.push("'${a}'")
+    }
+    out.push("]")
+    out
+}
+
+pub fn parent_of(path: str) -> str {
+    let bytes: [u8] = path
+    let last: u64 = u64.MAX
+    for i in 0..bytes.len() {
+        if bytes[i] == 47u8 { last = i }
+    }
+    if last == u64.MAX { "." }
+    else if last == 0u64 { "/" }
+    else { path[0u64..last].clone() }
+}
+
+pub fn mode_of(path: str) -> u16 needs { std.os.Libc } {
+    let r: Option<std.sys.CStat> = try { .Some(std.os.lstat(path)?) } catch { std.os.Errno { .. } => .None }
+    match r {
+        .Some(st) => std.sys.stat_mode(st),
+        .None => 0u16,
+    }
+}
+
+pub fn lexists(path: str) -> bool needs { std.os.Libc } {
+    mode_of(path) != 0u16
+}
+
+pub fn is_symlink_lp(path: str) -> bool needs { std.os.Libc } {
+    (mode_of(path) & 0o170000u16) == 0o120000u16
+}
+
+pub fn is_directory_lp(path: str) -> bool needs { std.os.Libc } {
+    (mode_of(path) & 0o170000u16) == 0o040000u16
+}
+
+pub fn list_names(path: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => return .None }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    .Some(names)
+}
+
+pub fn remove_entry(path: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let mode = mode_of(path) & 0o170000u16
+    if mode == 0o040000u16 {
+        match list_names(path) {
+            .Some(names) => {
+                for name in names {
+                    let child = if path == "/" { "/${name}" } else { "${path}/${name}" }
+                    if !remove_entry(child) { return false }
+                }
+            }
+            .None => return false,
+        }
+        try { std.os.rmdir(path)?; true } catch { std.os.Errno { .. } => false }
+    } else {
+        try { std.os.unlink(path)?; true } catch { std.os.Errno { .. } => false }
+    }
+}
+
+pub fn load_devices(state_path: str) -> Option<Vec<SimDevice>> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(state_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    parse_state(text)
+}
+
+pub fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn append_log(log_path: str, udid: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let existing_opt: Option<str> = try { .Some(std.sys.Fs.read_text(log_path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+    let existing = match existing_opt {
+        .Some(t) => t.clone(),
+        .None => "",
+    }
+    let _made = try { std.os.mkdir_all(parent_of(log_path))?; true } catch { std.os.Errno { .. } => false }
+    try { std.sys.write_text(log_path, "${existing}delete ${udid}\n")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Removes the device dir under each simulator base in $HOME; symlinks
+/// are unlinked, real dirs removed recursively (Python semantics).
+pub fn delete_device_files(udid: str) -> bool needs { std.sys.Env, std.os.Libc, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let bases = [
+        "Library/Developer/CoreSimulator/Devices",
+        "Library/Developer/CoreSimulator/XCTestDevices",
+        "Library/Developer/Xcode/XCTestDevices",
+    ]
+    let ok = true
+    for base in bases {
+        let p = if home.is_empty() { "${base}/${udid}" } else { "${home}/${base}/${udid}" }
+        if is_symlink_lp(p) {
+            let _u = try { std.os.unlink(p)?; true } catch { std.os.Errno { .. } => false }
+        } else if lexists(p) {
+            if !remove_entry(p) { ok = false }
+        }
+    }
+    ok
+}
+
+pub fn main() -> u8 needs { std.os.Libc, std.sys.FsSys } {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let args = std.os.args()
+        let mode = std.sys.Env.var("SCOUR_FAKE_SIMCTL_MODE") ?? ""
+        let state_path = std.sys.Env.var("SCOUR_FAKE_SIMCTL_STATE") ?? ""
+        let log_path = std.sys.Env.var("SCOUR_FAKE_SIMCTL_LOG") ?? ""
+        if args.len() >= 2u64 && args[0] == "list" && args[1] == "devices" {
+            if mode == "malformed" {
+                let _w = write_stdout("{not json at all")
+                return 0u8
+            }
+            if mode == "fail" {
+                std.sys.Stdio.eprintln("simctl: simulated failure")
+                return 1u8
+            }
+            match load_devices(state_path) {
+                .Some(devs) => {
+                    let _w = write_stdout(render_devices(devs))
+                    return 0u8
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("fake-simctl: cannot load state ${state_path}")
+                    return 1u8
+                }
+            }
+        }
+        if args.len() >= 2u64 && args[0] == "list" && args[1] == "runtimes" {
+            match load_devices(state_path) {
+                .Some(devs) => {
+                    let _w = write_stdout(render_runtimes(devs))
+                    return 0u8
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("fake-simctl: cannot load state ${state_path}")
+                    return 1u8
+                }
+            }
+        }
+        if args.len() == 2u64 && args[0] == "delete" {
+            let udid = args[1].clone()
+            match load_devices(state_path) {
+                .Some(devs) => {
+                    // Log BEFORE the state check, exactly as the Python
+                    // double did: refused deletes still leave a line.
+                    if !log_path.is_empty() {
+                        let _logged = append_log(log_path, udid)
+                    }
+                    match find_device(devs, udid) {
+                        .Some(d) => {
+                            if d.state == .Some("Shutdown") {
+                                let _del = delete_device_files(udid)
+                                return 0u8
+                            }
+                            std.sys.Stdio.eprintln("simctl: cannot delete ${udid}")
+                            return 1u8
+                        }
+                        .None => {
+                            std.sys.Stdio.eprintln("simctl: cannot delete ${udid}")
+                            return 1u8
+                        }
+                    }
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("fake-simctl: cannot load state ${state_path}")
+                    return 1u8
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("fake simctl: unsupported args ${repr_args(args)}")
+        1u8
+    }
+}
+
+test "devices render groups by runtime with defaults" {
+    let text = "{\"devices\": {\"U1\": {\"name\": \"A\", \"state\": \"Shutdown\", \"runtime\": \"R1\", \"lastUsedAt\": \"2024-01-01T00:00:00Z\", \"isAvailable\": true}, \"U2\": {\"state\": \"Booted\", \"runtime\": \"R2\"}, \"U3\": {\"runtime\": \"R1\"}}}"
+    let devs = parse_state(text) ?? []
+    assert devs.len() == 3u64
+    let out = render_devices(devs)
+    assert out.contains("\"R1\": [")
+    assert out.contains("\"udid\": \"U3\"")
+    assert out.contains("\"name\": \"FixtureDevice\"")
+    assert out.contains("\"state\": \"Shutdown\"")
+    assert out.contains("\"lastUsedAt\": null")
+    assert out.contains("\"deviceTypeIdentifier\": \"com.apple.CoreSimulator.SimDeviceType.iPhone-17\"")
+    assert render_runtimes(devs) == "{\"runtimes\": [{\"identifier\": \"R1\", \"version\": \"17.0\", \"isAvailable\": true}, {\"identifier\": \"R2\", \"version\": \"17.0\", \"isAvailable\": true}]}"
+}
+
+test "missing state field refuses delete but lists as Shutdown" {
+    let devs = parse_state("{\"devices\": {\"U9\": {\"runtime\": \"R1\"}}}") ?? []
+    let found = find_device(devs, "U9")
+    assert found.is_some()
+    match found {
+        .Some(d) => assert d.state == .None,
+        .None => assert false,
+    }
+    assert find_device(devs, "NOPE") == .None
+    assert parse_state("{not json") == .None
+    assert parse_state("{}") == .Some([])
+}

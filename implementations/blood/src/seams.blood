@@ -1,0 +1,141 @@
+namespace scour
+
+/// Fixture-only environment overrides (`SCOUR_SIMCTL`, `SCOUR_PS`,
+/// `SCOUR_FAKE_DEVICE_OVERRIDES`, `SCOUR_TRASH_DIR`, `SCOUR_GIT`, ...).
+///
+/// Swift gates these behind `-DSCOUR_TEST_SEAMS` so production builds
+/// ignore them. Blood has no `cfg`, so the gate is this service: the
+/// production entry provides `scour.Seams.Empty` (every lookup misses),
+/// the fixture entry (`scour.fixture_main`, built only for contract
+/// tests) provides `scour.Seams.Fixture` (reads the real environment).
+/// An inherited variable can therefore never disable a safety check in
+/// the production binary.
+pub service Seams default Seams.Empty {
+    fn env(name: str) -> Option<str>;
+}
+
+pub layer Seams.Empty: Seams {
+    fn env(_name: str) -> Option<str> { .None }
+}
+
+pub layer Seams.Fixture: Seams needs { std.sys.Env } {
+    fn env(name: str) -> Option<str> { std.sys.Env.var(name) }
+}
+
+/// Convenience: seam env lookup (None in production builds).
+pub fn seam_env(name: str) -> Option<str> needs { scour.Seams } {
+    scour.Seams.env(name)
+}
+
+/// Parsed device-identity override (test seams only ever produce these;
+/// production always yields an empty list).
+@derive(Copy)
+pub enum DeviceOverrideValue {
+    Device { dev: u64 },
+    Unknown,
+}
+
+pub struct DeviceOverride {
+    pub prefix: str,
+    pub value: DeviceOverrideValue,
+}
+
+priv fn parse_device_overrides(raw: Option<str>) -> Vec<DeviceOverride> needs { std.sys.Env, std.os.Libc, std.sys.FsSys } {
+    let out: Vec<DeviceOverride> = []
+    let raw_str = raw ?? ""
+    if raw_str.is_empty() { return out }
+    for part0 in raw_str.split(";") {
+        let part = part0.trim().clone()
+        if part.is_empty() { continue }
+        let eq = try { part.find("=")? } catch { std.NotFound {} => u64.MAX }
+        if eq == u64.MAX { continue }
+        let prefix_raw = part[0u64..eq].trim().clone()
+        let val_raw = part[eq + 1..part.len()].trim().clone()
+        if prefix_raw.is_empty() { continue }
+        let prefix = ScourPaths.normalize(ScourPaths.absolutize(prefix_raw))
+        if std.text.lower(val_raw) == "unknown" {
+            out.push(DeviceOverride { prefix, value: .Unknown })
+        } else {
+            let parsed = try { std.num.parse_u64(val_raw)? } catch { std.Malformed { .. } | std.Overflow { .. } => u64.MAX }
+            if parsed != u64.MAX {
+                out.push(DeviceOverride { prefix, value: .Device { dev: parsed } })
+            }
+        }
+    }
+    out
+}
+
+pub fn seam_device_overrides(recheck: bool) -> Vec<DeviceOverride> needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys } {
+    let specs = parse_device_overrides(seam_env("SCOUR_FAKE_DEVICE_OVERRIDES"))
+    if recheck {
+        let extra = parse_device_overrides(seam_env("SCOUR_FAKE_DEVICE_RECHECK_OVERRIDES"))
+        for o in move extra { specs.push(o) }
+    }
+    specs
+}
+
+/// Longest component-boundary prefix match wins (ties: later spec wins).
+pub fn seam_device_override(path: str, recheck: bool) -> Option<DeviceOverrideValue> needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys } {
+    let specs = seam_device_overrides(recheck)
+    if specs.is_empty() { return .None }
+    let p = ScourPaths.normalize(path)
+    let best: Option<DeviceOverrideValue> = .None
+    let best_len: u64 = 0
+    let have_best = false
+    for spec in specs {
+        let matches = p == spec.prefix || spec.prefix == "/" || p.starts_with("${spec.prefix}/")
+        if !matches { continue }
+        if !have_best || spec.prefix.len() >= best_len {
+            best = match spec.value {
+                .Device { dev } => .Some(DeviceOverrideValue.Device { dev }),
+                .Unknown => .Some(DeviceOverrideValue.Unknown),
+            }
+            best_len = spec.prefix.len()
+            have_best = true
+        }
+    }
+    best
+}
+
+/// Serialized `prefix=value` form (the C++ walker seam string; kept for
+/// parity with the Swift override representation).
+pub fn seam_walker_override_string() -> Option<str> needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys } {
+    let specs = seam_device_overrides(false)
+    if specs.is_empty() { return .None }
+    let out = ""
+    let first = true
+    for spec in specs {
+        if !first { out.push(";") }
+        first = false
+        out.push(spec.prefix.clone())
+        out.push("=")
+        match spec.value {
+            .Device { dev } => out.push_u64(dev),
+            .Unknown => out.push("unknown"),
+        }
+    }
+    .Some(out)
+}
+
+/// Pure override lookup over a precomputed spec list (no service call —
+/// safe to use inside parallel walker forks). Longest prefix wins.
+pub fn device_override_in(specs: Vec<DeviceOverride>, path: str) -> Option<DeviceOverrideValue> {
+    if specs.is_empty() { return .None }
+    let p = ScourPaths.normalize(path)
+    let best: Option<DeviceOverrideValue> = .None
+    let best_len: u64 = 0
+    let have_best = false
+    for spec in specs {
+        let matches = p == spec.prefix || spec.prefix == "/" || p.starts_with("${spec.prefix}/")
+        if !matches { continue }
+        if !have_best || spec.prefix.len() >= best_len {
+            best = match spec.value {
+                .Device { dev } => .Some(DeviceOverrideValue.Device { dev }),
+                .Unknown => .Some(DeviceOverrideValue.Unknown),
+            }
+            best_len = spec.prefix.len()
+            have_best = true
+        }
+    }
+    best
+}

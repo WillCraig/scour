@@ -1,0 +1,531 @@
+namespace scourtest
+
+// Contract tests for running-app bundle-id -> owning-process mapping
+// (port of bench/contract-tests-10-running-app-mapping).
+
+// NOTE (issue #58): this suite-local queue double stays Python. Its
+// __SELF_PID__ substitution needs getppid(), which Blood 0.0.19 std
+// does not expose (scour's own package binds it via FFI — see
+// implementations/blood/package.blood — but migrating this double was
+// out of #58 scope). The generator-emitted fakes are Blood programs
+// under bench/faketools/; this embedded queue variant is the
+// remaining Python double in bench/.
+pub const FAKE_PS10: str = r##"#!/usr/bin/env python3
+import os, sys
+queue = os.environ.get("SCOUR_FAKE_PS_QUEUE", "")
+state = os.environ.get("SCOUR_FAKE_PS_STATE", "")
+if queue:
+    count_path = queue + ".count"
+    n = 0
+    if os.path.exists(count_path):
+        try:
+            n = int((open(count_path).read() or "0").strip())
+        except Exception:
+            n = 0
+    n += 1
+    with open(count_path, "w") as fh:
+        fh.write(str(n))
+    if os.path.exists(queue):
+        raw = open(queue).read()
+        blocks = raw.split("\n---\n")
+        idx = min(n - 1, len(blocks) - 1)
+        data = blocks[idx] if blocks else ""
+    else:
+        data = ""
+else:
+    data = open(state).read() if state and os.path.exists(state) else ""
+self_pid = str(os.getppid())
+for line in data.splitlines():
+    line = line.strip()
+    if line:
+        print(line.replace("__SELF_PID__", self_pid))
+sys.exit(0)
+"##
+
+pub fn caches10() -> Vec<str> {
+    [
+        "com.apple.DeveloperTools", "com.apple.dt.Xcode", "com.apple.dt.xcodebuild",
+        "com.apple.Safari", "com.apple.Safari.SafeBrowsing", "com.google.Chrome",
+        "Firefox", "org.mozilla.firefox", "Docker Desktop", "com.docker.docker",
+        "JetBrains", "com.jetbrains.toolbox", "com.apple.CoreSimulator",
+        "com.microsoft.VSCode", "com.tinyspeck.slackmacgap", "company.thebrowser.Browser",
+        "com.vendor.Cryptic", "UnknownApp", "deno",
+    ]
+}
+
+pub struct Fixture10 {
+    pub binary: str,
+    pub dir: str,
+    pub home: str,
+    pub ps_state: str,
+    pub ps_queue: str,
+    pub fake_ps: str,
+    pub config: str,
+}
+
+pub fn fx10_new(binary: str) -> Fixture10 needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let dir = temp_dir_h("scour-10-mapping-")
+    let home = "${dir}/home"
+    let ps_state = "${dir}/ps-state.txt"
+    let ps_queue = "${dir}/ps-queue.txt"
+    let fake_ps = "${dir}/fake-ps"
+    let config = "${dir}/config.toml"
+    mkdir_all_h("${home}/Developer")
+    mkdir_all_h("${home}/Library/Caches")
+    write_text_h(config.clone(), "roots = [\"~/Developer\"]\ninclude_global_caches = false\nprotected = []\n")
+    let old = std.time.wall_ns() / 1000000000i64 - 40i64 * 86400i64
+    for name in caches10() {
+        let base = "${home}/Library/Caches/${name}"
+        write_bytes_h("${base}/data.bin", "cache ${name}\n", .Some(old))
+        utime_h(base.clone(), old)
+    }
+    write_text_h(fake_ps.clone(), FAKE_PS10.clone())
+    chmod755_h(fake_ps.clone())
+    let fx = Fixture10 { binary: binary.clone(), dir: dir.clone(), home: home.clone(), ps_state: ps_state.clone(), ps_queue: ps_queue.clone(), fake_ps: fake_ps.clone(), config: config.clone() }
+    fx10_set_state(fx.clone(), [])
+    fx
+}
+
+pub fn fx10_set_state(fx: Fixture10, lines: Vec<str>) needs { std.os.Libc, std.sys.Fs } {
+    let text = ""
+    let first = true
+    for l in lines {
+        if !first { text.push("\n") }
+        first = false
+        text.push(l.clone())
+    }
+    if !lines.is_empty() { text.push("\n") }
+    let _w = write_text_h(fx.ps_state.clone(), text)
+}
+
+pub fn fx10_set_queue(fx: Fixture10, states: Vec<Vec<str>>) needs { std.os.Libc, std.sys.Fs } {
+    let blocks: Vec<str> = []
+    for st in states {
+        let block = ""
+        let first = true
+        for l in st {
+            if !first { block.push("\n") }
+            first = false
+            block.push(l.clone())
+        }
+        blocks.push(block)
+    }
+    let joined = ""
+    let first_b = true
+    for b in blocks {
+        if !first_b { joined.push("\n---\n") }
+        first_b = false
+        joined.push(b.clone())
+    }
+    write_text_h(fx.ps_queue.clone(), joined)
+    let count_path = "${fx.ps_queue}.count"
+    if exists_lp(count_path.clone()) {
+        let _u = try { std.os.unlink(count_path.clone())?; true } catch { std.os.Errno { .. } => false }
+    }
+}
+
+pub fn fx10_run(fx: Fixture10, args: Vec<str>, queue: Option<str>) -> (RunResult, Option<std.json.Value>) needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let queue_str: str = match queue.clone() {
+        .Some(q) => q.clone(),
+        .None => "",
+    }
+    let env: Vec<(str, str)> = [
+        ("HOME", fx.home.clone()),
+        ("SCOUR_PS", fx.fake_ps.clone()),
+        ("SCOUR_FAKE_PS_STATE", fx.ps_state.clone()),
+        ("SCOUR_FAKE_PS_QUEUE", queue_str.clone()),
+        ("SCOUR_TMUTIL", "/usr/bin/true"),
+        ("SCOUR_FAKE_TMUTIL_OUTPUT", ""),
+        ("SCOUR_FAKE_RUNNING_APPS", ""),
+    ]
+    let cmd_args: Vec<str> = []
+    for a in args.clone() { cmd_args.push(a.clone()) }
+    cmd_args.push("--config")
+    cmd_args.push(fx.config.clone())
+    let r = run_binary(fx.binary.clone(), cmd_args.clone(), env, "", 120.0)
+    let data: Option<std.json.Value> = .None
+    if (r.exit_code == 0 || r.exit_code == 1) && r.stdout.trim().starts_with("{") {
+        data = parse_dom(r.stdout.clone())
+    }
+    (r, data)
+}
+
+pub fn fx10_p(fx: Fixture10, name: str) -> str {
+    "${fx.home}/Library/Caches/${name}"
+}
+
+pub fn fx10_by_name(items: Vec<std.json.Value>, name: str) -> Option<std.json.Value> {
+    let suffix = "/Library/Caches/${name}"
+    for it in items {
+        let p = item_str(it.clone(), "path")
+        let p2 = if p.starts_with("/private/tmp/") { "/${p["/private/".len()..p.len()]}" } else { p.clone() }
+        if p2.ends_with(suffix) { return .Some(it.clone()) }
+    }
+    .None
+}
+
+pub fn scan_library10(fx: Fixture10, label: str, mut state: CheckState) -> Vec<std.json.Value> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let (r, data) = fx10_run(fx.clone(), ["scan", "--json", "--include-global-caches", "--category", "library-caches"], .None)
+    check(mut state, r.exit_code == 0 && data.is_some(), "${label}: library-caches scan exits 0", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 200u64)]}")
+    match data {
+        .Some(d) => items_list_of(d),
+        .None => [],
+    }
+}
+
+pub fn check_status10(fx: Fixture10, items: Vec<std.json.Value>, unsafe_names: Vec<str>, label: str, mut state: CheckState) needs { std.sys.Stdio } {
+    for name in unsafe_names.clone() {
+        match fx10_by_name(items.clone(), name.clone()) {
+            .Some(it) => {
+                check(mut state, !item_safe(it.clone()), "${label}: ${name} refused", "")
+                check(mut state, std.text.lower(item_reason(it.clone())).contains("running"), "${label}: ${name} reason says running", item_reason(it.clone()))
+            }
+            .None => {
+                check(mut state, false, "${label}: ${name} refused", "")
+            }
+        }
+    }
+    match fx10_by_name(items.clone(), "UnknownApp") {
+        .Some(it) => check(mut state, item_safe(it.clone()), "${label}: unrelated UnknownApp stays safe", ""),
+        .None => check(mut state, false, "${label}: unrelated UnknownApp stays safe", ""),
+    }
+    if !unsafe_names.contains("deno") {
+        match fx10_by_name(items.clone(), "deno") {
+            .Some(it) => check(mut state, item_safe(it.clone()), "${label}: unrelated deno cache stays safe", ""),
+            .None => check(mut state, false, "${label}: unrelated deno cache stays safe", ""),
+        }
+    }
+}
+
+pub fn fx10_queue_calls(fx: Fixture10) -> i64 needs { std.sys.Fs } {
+    let count_path = "${fx.ps_queue}.count"
+    match read_text_h(count_path) {
+        .Some(t) => try { std.num.parse_i64(t.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 },
+        .None => 0i64,
+    }
+}
+
+pub fn run_suite10(binary: str, keep_fixtures: bool) -> u8 needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock } {
+    let state = CheckState.new()
+    print_line("binary: ${binary}")
+    let fx = fx10_new(binary.clone())
+    let old = std.time.wall_ns() / 1000000000i64 - 40i64 * 86400i64
+
+    print_line("== baseline: mapped caches eligible when owning processes are not running ==")
+    fx10_set_state(fx.clone(), ["/usr/bin/unrelatedd --serve"])
+    let items = scan_library10(fx.clone(), "baseline", mut state)
+    for name in caches10() {
+        match fx10_by_name(items.clone(), name.clone()) {
+            .Some(it) => check(mut state, item_safe(it.clone()), "baseline non-running cache safe: ${name}", ""),
+            .None => check(mut state, false, "baseline non-running cache safe: ${name}", ""),
+        }
+    }
+    print_line("== Xcode / DeveloperTools mapping (scan time) ==")
+    let scenarios: Vec<(str, str, Vec<str>)> = [
+        ("Xcode", "/Applications/Xcode.app/Contents/MacOS/Xcode", ["com.apple.DeveloperTools", "com.apple.dt.Xcode", "com.apple.dt.xcodebuild"]),
+        ("xcodebuild", "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test", ["com.apple.DeveloperTools", "com.apple.dt.Xcode", "com.apple.dt.xcodebuild"]),
+        ("XCBBuildService", "/Applications/Xcode.app/Contents/SharedFrameworks/DVTBuildService.framework/Versions/A/XCBBuildService", ["com.apple.DeveloperTools", "com.apple.dt.Xcode"]),
+        ("SourceKitService", "/Applications/Xcode.app/Contents/Developer/usr/lib/sourcekitd.framework/XPCServices/SourceKitService.xpc/Contents/MacOS/SourceKitService", ["com.apple.DeveloperTools", "com.apple.dt.Xcode"]),
+        ("swift-frontend", "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift-frontend -c Foo.swift", ["com.apple.DeveloperTools", "com.apple.dt.Xcode"]),
+        ("Safari", "/Applications/Safari.app/Contents/MacOS/Safari", ["com.apple.Safari", "com.apple.Safari.SafeBrowsing"]),
+        ("Chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", ["com.google.Chrome"]),
+        ("Firefox", "/Applications/Firefox.app/Contents/MacOS/firefox", ["Firefox", "org.mozilla.firefox"]),
+        ("Docker Desktop", "/Applications/Docker.app/Contents/MacOS/com.docker.backend", ["Docker Desktop", "com.docker.docker"]),
+        ("JetBrains IDE", "/Applications/IntelliJ IDEA.app/Contents/MacOS/idea", ["JetBrains"]),
+        ("JetBrains Toolbox", "/Applications/JetBrains Toolbox.app/Contents/MacOS/jetbrains-toolbox", ["com.jetbrains.toolbox"]),
+        ("CoreSimulator", "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/XPCServices/com.apple.CoreSimulator.CoreSimulatorService.xpc/Contents/MacOS/com.apple.CoreSimulator.CoreSimulatorService", ["com.apple.CoreSimulator"]),
+        ("VS Code", "/Applications/Visual Studio Code.app/Contents/MacOS/Electron", ["com.microsoft.VSCode"]),
+        ("Slack", "/Applications/Slack.app/Contents/MacOS/Slack", ["com.tinyspeck.slackmacgap"]),
+        ("Arc", "/Applications/Arc.app/Contents/MacOS/Arc", ["company.thebrowser.Browser"]),
+    ]
+    for (label, line, expected) in scenarios {
+        fx10_set_state(fx.clone(), [line.clone()])
+        let items = scan_library10(fx.clone(), label.clone(), mut state)
+        check_status10(fx.clone(), items.clone(), expected.clone(), label.clone(), mut state)
+    }
+    print_line("== unknown cache names preserve historical token behavior ==")
+    fx10_set_state(fx.clone(), ["/Applications/SomeOtherName.app/Contents/MacOS/SomeOtherName"])
+    let items = scan_library10(fx.clone(), "unknown-mismatch", mut state)
+    match fx10_by_name(items.clone(), "com.vendor.Cryptic") {
+        .Some(it) => check(mut state, item_safe(it.clone()), "unknown bundle id with mismatched process name stays safe (residual hole pinned)", ""),
+        .None => check(mut state, false, "unknown bundle id with mismatched process name stays safe (residual hole pinned)", ""),
+    }
+    match fx10_by_name(items.clone(), "UnknownApp") {
+        .Some(it) => check(mut state, item_safe(it.clone()), "unknown bare cache with unrelated process stays safe", ""),
+        .None => check(mut state, false, "unknown bare cache with unrelated process stays safe", ""),
+    }
+    fx10_set_state(fx.clone(), ["/Applications/Cryptic.app/Contents/MacOS/Cryptic"])
+    let items = scan_library10(fx.clone(), "unknown-token-match", mut state)
+    match fx10_by_name(items.clone(), "com.vendor.Cryptic") {
+        .Some(it) => check(mut state, !item_safe(it.clone()), "unknown bundle id still refuses when its token matches process", ""),
+        .None => check(mut state, false, "unknown bundle id still refuses when its token matches process", ""),
+    }
+    fx10_set_state(fx.clone(), ["/Applications/UnknownApp.app/Contents/MacOS/UnknownApp"])
+    let items = scan_library10(fx.clone(), "unknown-bare-match", mut state)
+    match fx10_by_name(items.clone(), "UnknownApp") {
+        .Some(it) => check(mut state, !item_safe(it.clone()), "unknown bare cache still refuses when app name matches process", ""),
+        .None => check(mut state, false, "unknown bare cache still refuses when app name matches process", ""),
+    }
+
+    print_line("== browser-cache process mapping ==")
+    fx10_set_state(fx.clone(), ["/usr/bin/unrelatedd --serve"])
+    let (r, data) = fx10_run(fx.clone(), ["scan", "--json", "--include-global-caches", "--category", "browser-cache"], .None)
+    check(mut state, r.exit_code == 0 && data.is_some(), "browser-cache baseline scan exits 0", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 200u64)]}")
+    match data.clone() {
+        .Some(d) => {
+            match fx10_by_name(items_list_of(d.clone()), "company.thebrowser.Browser") {
+                .Some(it) => check(mut state, item_safe(it.clone()) && dom_bool(dom_get_or_null(it.clone(), "browser_running")) == .Some(false), "Arc browser cache safe when no Arc process running", ""),
+                .None => check(mut state, false, "Arc browser cache safe when no Arc process running", ""),
+            }
+        }
+        .None => (),
+    }
+    fx10_set_state(fx.clone(), ["/Applications/Arc.app/Contents/MacOS/Arc"])
+    let (r, data) = fx10_run(fx.clone(), ["scan", "--json", "--include-global-caches", "--category", "browser-cache"], .None)
+    check(mut state, r.exit_code == 0 && data.is_some(), "browser-cache mapped-process scan exits 0", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 200u64)]}")
+    match data.clone() {
+        .Some(d) => {
+            match fx10_by_name(items_list_of(d.clone()), "company.thebrowser.Browser") {
+                .Some(it) => {
+                    check(mut state, !item_safe(it.clone()) && dom_bool(dom_get_or_null(it.clone(), "browser_running")) == .Some(true), "Arc browser cache refused when mapped Arc process runs", "")
+                    let reason = item_reason(it.clone())
+                    check(mut state, std.text.lower(reason.clone()).contains("running"), "Arc browser cache reason says running", reason.clone())
+                }
+                .None => check(mut state, false, "Arc browser cache refused when mapped Arc process runs", ""),
+            }
+        }
+        .None => (),
+    }
+    print_line("== browser-cache deletion-time re-check uses mapping ==")
+    fx10_set_queue(fx.clone(), [["/usr/bin/unrelatedd --serve"], ["/Applications/Arc.app/Contents/MacOS/Arc"]])
+    let arc_target = fx10_p(fx.clone(), "company.thebrowser.Browser")
+    let (r, data) = fx10_run(fx.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "browser-cache", "--path", arc_target.clone()], .Some(fx.ps_queue.clone()))
+    check(mut state, r.exit_code == 1, "Arc deletion-flip apply exits 1", "rc=${r.exit_code}")
+    check(mut state, exists_lp(arc_target.clone()), "Arc browser cache SURVIVES deletion-time flip", "")
+    match data.clone() {
+        .Some(d) => {
+            match fx10_by_name(items_list_of(d.clone()), "company.thebrowser.Browser") {
+                .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(false), "Arc browser cache deleted flag false", ""),
+                .None => check(mut state, false, "Arc browser cache deleted flag false", ""),
+            }
+            let flip_msg = false
+            for e in dom_list(dom_get_or_null(d.clone(), "errors")) ?? [] {
+                let m = item_str(e.clone(), "message")
+                if m.contains("skipped at deletion time") && std.text.lower(m.clone()).contains("running") { flip_msg = true }
+            }
+            check(mut state, flip_msg, "Arc deletion-flip reports running refusal at deletion time", "")
+        }
+        .None => (),
+    }
+    let calls = fx10_queue_calls(fx.clone())
+    check(mut state, calls >= 2i64, "deletion re-check queried fresh process table", "calls=${calls}")
+
+    print_line("== library-caches deletion-time re-check uses mapping ==")
+    fx10_set_queue(fx.clone(), [["/usr/bin/unrelatedd --serve"], ["/Applications/Xcode.app/Contents/MacOS/Xcode"]])
+    let dt_target = fx10_p(fx.clone(), "com.apple.DeveloperTools")
+    let (r, data) = fx10_run(fx.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "library-caches", "--path", dt_target.clone()], .Some(fx.ps_queue.clone()))
+    check(mut state, r.exit_code == 1, "DeveloperTools deletion-flip apply exits 1", "rc=${r.exit_code}")
+    check(mut state, exists_lp(dt_target.clone()), "DeveloperTools cache SURVIVES deletion-time flip", "")
+    match data.clone() {
+        .Some(d) => {
+            match fx10_by_name(items_list_of(d.clone()), "com.apple.DeveloperTools") {
+                .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(false), "DeveloperTools deleted flag false after re-check", ""),
+                .None => check(mut state, false, "DeveloperTools deleted flag false after re-check", ""),
+            }
+            let flip_msg = false
+            for e in dom_list(dom_get_or_null(d.clone(), "errors")) ?? [] {
+                let m = item_str(e.clone(), "message")
+                if m.contains("skipped at deletion time") && std.text.lower(m.clone()).contains("appears to be running") { flip_msg = true }
+            }
+            check(mut state, flip_msg, "DeveloperTools deletion-flip reports running refusal at deletion time", "")
+        }
+        .None => (),
+    }
+    let calls = fx10_queue_calls(fx.clone())
+    check(mut state, calls >= 2i64, "library-caches deletion re-check queried fresh process table", "calls=${calls}")
+    print_line("== non-running DeveloperTools cache remains eligible and deletable (fixture) ==")
+    fx10_set_state(fx.clone(), ["/usr/bin/unrelatedd --serve"])
+    let (r, data) = fx10_run(fx.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "library-caches", "--path", dt_target.clone()], .None)
+    check(mut state, r.exit_code == 0, "DeveloperTools safe apply exits 0", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 200u64)]}")
+    check(mut state, !exists_lp(dt_target.clone()), "DeveloperTools fixture cache deleted when Xcode not running", "")
+    match data.clone() {
+        .Some(d) => {
+            match fx10_by_name(items_list_of(d.clone()), "com.apple.DeveloperTools") {
+                .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(true), "DeveloperTools deleted flag true on safe apply", ""),
+                .None => check(mut state, false, "DeveloperTools deleted flag true on safe apply", ""),
+            }
+        }
+        .None => (),
+    }
+    check(mut state, exists_lp(fx10_p(fx.clone(), "com.apple.Safari")), "unselected Safari cache untouched by targeted apply", "")
+
+    print_line("== process identity: self/ancestor exclusion + argv-aware matching ==")
+    fx10_set_state(fx.clone(), [
+        "/usr/bin/unrelatedd --serve",
+        "424101 1 /bin/zsh -c 'cat selection-canary2-deno-20261219.json; preview-canary2-deno'",
+        "424102 1 /bin/sh /path/launcher.sh selection-canary2-deno-20261219.json",
+    ])
+    let items = scan_library10(fx.clone(), "canary-argv-nonancestor", mut state)
+    match fx10_by_name(items.clone(), "deno") {
+        .Some(it) => check(mut state, item_safe(it.clone()), "non-ancestor shell with deno filename in argv does NOT refuse deno cache", ""),
+        .None => check(mut state, false, "non-ancestor shell with deno filename in argv does NOT refuse deno cache", ""),
+    }
+    fx10_set_state(fx.clone(), [
+        "424103 1 /Applications/TextEdit.app/Contents/MacOS/TextEdit /Users/w/Library/Caches/deno/foo",
+        "424104 1 /usr/bin/grep deno /tmp/notes.txt",
+        "424105 1 /usr/bin/open /Applications/Deno.app",
+    ])
+    let items = scan_library10(fx.clone(), "editor-grep-argv", mut state)
+    match fx10_by_name(items.clone(), "deno") {
+        .Some(it) => check(mut state, item_safe(it.clone()), "editor/grep/open merely mentioning deno as argv does NOT refuse deno cache", ""),
+        .None => check(mut state, false, "editor/grep/open merely mentioning deno as argv does NOT refuse deno cache", ""),
+    }
+    fx10_set_state(fx.clone(), ["__SELF_PID__ 1 /opt/homebrew/bin/deno run /tmp/self-launcher.ts"])
+    let items = scan_library10(fx.clone(), "own-pid-excluded", mut state)
+    match fx10_by_name(items.clone(), "deno") {
+        .Some(it) => check(mut state, item_safe(it.clone()), "scour own PID excluded from running-app scan", ""),
+        .None => check(mut state, false, "scour own PID excluded from running-app scan", ""),
+    }
+    fx10_set_state(fx.clone(), [
+        "__SELF_PID__ 424200 /usr/bin/unrelatedd --serve",
+        "424200 424199 /opt/homebrew/bin/deno run /tmp/ancestor-daemon.ts",
+        "424199 1 /bin/zsh -c 'launch selection-canary2-deno-20261219.json'",
+    ])
+    let items = scan_library10(fx.clone(), "ancestor-chain-excluded", mut state)
+    match fx10_by_name(items.clone(), "deno") {
+        .Some(it) => check(mut state, item_safe(it.clone()), "scour ancestor chain excluded from running-app scan", ""),
+        .None => check(mut state, false, "scour ancestor chain excluded from running-app scan", ""),
+    }
+    fx10_set_state(fx.clone(), ["424201 1 /opt/homebrew/bin/deno run /tmp/main.ts"])
+    let items = scan_library10(fx.clone(), "real-deno-binary", mut state)
+    match fx10_by_name(items.clone(), "deno") {
+        .Some(it) => check(mut state, !item_safe(it.clone()) && std.text.lower(item_reason(it.clone())).contains("running"), "real /opt/homebrew/bin/deno executable refuses deno cache", ""),
+        .None => check(mut state, false, "real /opt/homebrew/bin/deno executable refuses deno cache", ""),
+    }
+    fx10_set_state(fx.clone(), ["424202 1 /Applications/Deno.app/Contents/MacOS/DenoHelper"])
+    let items = scan_library10(fx.clone(), "deno-app-bundle-helper", mut state)
+    match fx10_by_name(items.clone(), "deno") {
+        .Some(it) => check(mut state, !item_safe(it.clone()), "executable inside matching Deno.app bundle refuses deno cache", ""),
+        .None => check(mut state, false, "executable inside matching Deno.app bundle refuses deno cache", ""),
+    }
+    fx10_set_state(fx.clone(), ["424203 1 /Applications/UnknownApp.app/Contents/MacOS/some-helper"])
+    let items = scan_library10(fx.clone(), "unknown-app-bundle-helper", mut state)
+    match fx10_by_name(items.clone(), "UnknownApp") {
+        .Some(it) => check(mut state, !item_safe(it.clone()), "matching .app bundle refuses UnknownApp cache even with helper basename", ""),
+        .None => check(mut state, false, "matching .app bundle refuses UnknownApp cache even with helper basename", ""),
+    }
+    fx10_set_state(fx.clone(), ["424204 1 /Applications/Xcode.app/Contents/MacOS/Xcode"])
+    let items = scan_library10(fx.clone(), "xcode-mapping-preserved", mut state)
+    match fx10_by_name(items.clone(), "com.apple.dt.Xcode") {
+        .Some(it) => check(mut state, !item_safe(it.clone()), "known Xcode mapping still refuses while Xcode runs", ""),
+        .None => check(mut state, false, "known Xcode mapping still refuses while Xcode runs", ""),
+    }
+    fx10_set_state(fx.clone(), ["424205 1 /usr/bin/python3 /Users/x/bin/deno"])
+    let items = scan_library10(fx.clone(), "interpreter-exact-script", mut state)
+    match fx10_by_name(items.clone(), "deno") {
+        .Some(it) => check(mut state, !item_safe(it.clone()), "interpreter running exact script basename 'deno' refuses deno cache", ""),
+        .None => check(mut state, false, "interpreter running exact script basename 'deno' refuses deno cache", ""),
+    }
+    fx10_set_state(fx.clone(), [
+        "424206 1 /usr/bin/python3 -c 'import deno'",
+        "424207 1 /usr/bin/python3 /path/selection-canary2-deno-20261219.json",
+        "424208 1 /usr/bin/node /path/deno_app.js",
+    ])
+    let items = scan_library10(fx.clone(), "interpreter-code-argv", mut state)
+    match fx10_by_name(items.clone(), "deno") {
+        .Some(it) => check(mut state, item_safe(it.clone()), "interpreter -c code / filename substring argv does NOT refuse deno cache", ""),
+        .None => check(mut state, false, "interpreter -c code / filename substring argv does NOT refuse deno cache", ""),
+    }
+
+    print_line("== deletion-time re-check uses same self/ancestor + argv guards ==")
+    let deno = fx10_p(fx.clone(), "deno")
+    remove_entry_h(deno.clone())
+    write_bytes_h("${deno}/data.bin", "deno cache\n", .Some(old))
+    utime_h(deno.clone(), old)
+    fx10_set_queue(fx.clone(), [
+        ["/usr/bin/unrelatedd --serve"],
+        ["__SELF_PID__ 1 /opt/homebrew/bin/deno run /tmp/self-delete.ts", "424210 1 /bin/zsh -c 'cat selection-canary2-deno-20261219.json'"],
+    ])
+    let (r, data) = fx10_run(fx.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "library-caches", "--path", deno.clone()], .Some(fx.ps_queue.clone()))
+    check(mut state, r.exit_code == 0, "self/argv-only deletion re-check exits 0", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 200u64)]}")
+    check(mut state, !exists_lp(deno.clone()), "deno cache deleted after clean re-check", "")
+    let calls = fx10_queue_calls(fx.clone())
+    check(mut state, calls >= 2i64, "deletion re-check queried fresh process table", "calls=${calls}")
+    write_bytes_h("${deno}/data.bin", "deno cache\n", .Some(old))
+    utime_h(deno.clone(), old)
+    fx10_set_queue(fx.clone(), [
+        ["/usr/bin/unrelatedd --serve"],
+        ["424211 1 /opt/homebrew/bin/deno run /tmp/flip.ts"],
+    ])
+    let (r, data) = fx10_run(fx.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "library-caches", "--path", deno.clone()], .Some(fx.ps_queue.clone()))
+    check(mut state, r.exit_code == 1, "real-deno deletion flip exits 1", "rc=${r.exit_code}")
+    check(mut state, exists_lp(deno.clone()), "deno cache SURVIVES deletion-time flip to real deno", "")
+    match data.clone() {
+        .Some(d) => {
+            let flip_msg = false
+            for e in dom_list(dom_get_or_null(d.clone(), "errors")) ?? [] {
+                let m = item_str(e.clone(), "message")
+                if m.contains("skipped at deletion time") && std.text.lower(m.clone()).contains("running") { flip_msg = true }
+            }
+            check(mut state, flip_msg, "real-deno deletion flip reports running refusal", "")
+        }
+        .None => (),
+    }
+
+    print_line("== internal symlink deletion + sizing pin (deno -> outside VDM) ==")
+    remove_entry_h(deno.clone())
+    let outside_dir = "${fx.home}/Library/Application Support/VDM/bin"
+    mkdir_all_h(outside_dir.clone())
+    let outside_file = "${outside_dir}/deno"
+    let outside_content = ""
+    loop (oi: i64 = 0) {
+        if oi >= 8192i64 { break oi }
+        outside_content.push("OUTSIDE-VDM-DENO-SENTINEL-")
+        continue(oi + 1)
+    }
+    write_bytes_h(outside_file.clone(), outside_content.clone(), .Some(old))
+    write_bytes_h("${deno}/data.bin", "deno cache\n", .Some(old))
+    let link_dir = "${deno}/node_compat_bin"
+    mkdir_all_h(link_dir.clone())
+    let link = "${link_dir}/node"
+    let _slx = try { std.os.symlink("../../../Application Support/VDM/bin/deno", link.clone())?; true } catch { std.os.Errno { .. } => false }
+    age_tree_old_h(deno.clone(), old)
+    fx10_set_state(fx.clone(), ["/usr/bin/unrelatedd --serve"])
+    let (r, data) = fx10_run(fx.clone(), ["scan", "--json", "--include-global-caches", "--category", "library-caches"], .None)
+    check(mut state, r.exit_code == 0 && data.is_some(), "symlink-pin scan exits 0", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 200u64)]}")
+    match data.clone() {
+        .Some(d) => {
+            match fx10_by_name(items_list_of(d.clone()), "deno") {
+                .Some(it) => {
+                    check(mut state, item_safe(it.clone()), "deno cache with outside symlink is safe when app not running", "")
+                    let ib = dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64
+                    check(mut state, ib < outside_content.len(), "sizing does not count outside symlink target bytes", "item_bytes=${ib} outside=${outside_content.len()}")
+                    check(mut state, dom_u64(dom_get_or_null(it.clone(), "file_count")) == .Some(1u64), "sizing counts only the in-target regular file, not the symlink target", "")
+                }
+                .None => check(mut state, false, "deno cache with outside symlink is safe when app not running", ""),
+            }
+        }
+        .None => (),
+    }
+    check(mut state, is_symlink_lp(link.clone()), "fixture symlink present before apply", "")
+    check(mut state, exists_lp(outside_file.clone()), "outside target present before apply", "")
+    let (r, data) = fx10_run(fx.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "library-caches", "--path", deno.clone()], .None)
+    check(mut state, r.exit_code == 0, "symlink-pin apply exits 0", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 200u64)]}")
+    check(mut state, !exists_lp(deno.clone()), "deno cache (including internal symlink) unlinked", "")
+    check(mut state, exists_lp(outside_file.clone()), "outside symlink target file intact after apply", "")
+    check(mut state, read_file_text(outside_file.clone()) == outside_content, "outside symlink target content not followed/deleted", "")
+    match data.clone() {
+        .Some(d) => {
+            let freed = dom_u64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) ?? 0u64
+            check(mut state, freed < outside_content.len(), "freed_bytes does not include outside symlink target bytes", "freed=${freed} outside=${outside_content.len()}")
+        }
+        .None => (),
+    }
+
+    if keep_fixtures {
+        print_line("fixtures kept: ${fx.dir}")
+    } else {
+        remove_entry_h(fx.dir.clone())
+    }
+    finish(mut state, "CONTRACT TESTS FAILED:", "CONTRACT TESTS PASSED (10 running-app mapping)")
+}

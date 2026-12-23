@@ -1,10 +1,9 @@
 name: CI
 
 # CI policy (updated Dec 20, 2026): CI runs on pull requests, pushes to
-# main, nightly, and manual dispatch, so the black-box contract suite and
-# the menu bar tests gate every change instead of running only when
-# someone remembers locally. Any future XCUI/UI job must still be
-# schedule/workflow_dispatch only.
+# main, nightly, and manual dispatch, so the black-box contract suite,
+# engine check/test/lint, and the Blood window-app tests gate every
+# change instead of running only when someone remembers locally.
 on:
   pull_request:
   push:
@@ -24,59 +23,56 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  macos-build-and-contract-tests:
-    name: Build + fixture contract tests (macOS)
+  blood-engine:
+    name: Build + fixture contract tests (Blood)
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Show Swift toolchain
-        run: swift --version
-
-      # Cache the SwiftPM build directories so repeat runs only rebuild
-      # what changed. Keyed on both package manifests; the restore-keys
-      # fallback still gives an incremental warm start after manifest edits.
-      - name: Cache SwiftPM builds
-        uses: actions/cache@v4
-        with:
-          path: |
-            implementations/swift-cpp/.build
-            apps/scour-menubar/.build
-          key: swiftpm-${{ runner.os }}-${{ hashFiles('implementations/swift-cpp/Package.swift', 'apps/scour-menubar/Package.swift') }}-${{ hashFiles('implementations/swift-cpp/Sources/**', 'apps/scour-menubar/Sources/**', 'apps/scour-menubar/Tests/**') }}
-          restore-keys: |
-            swiftpm-${{ runner.os }}-${{ hashFiles('implementations/swift-cpp/Package.swift', 'apps/scour-menubar/Package.swift') }}-
-            swiftpm-${{ runner.os }}-
-
-      # Contract-test seams (SCOUR_PS, SCOUR_SIMCTL, ...) are compile-gated
-      # behind SCOUR_TEST_SEAMS and are ignored by production release builds.
-      - name: Build scour engine (release, contract-test seams)
-        run: swift build -c release -Xswiftc -DSCOUR_TEST_SEAMS --package-path implementations/swift-cpp
-
-      - name: Locate built scour engine
-        id: engine
+      - name: Install Blood 0.0.19
         run: |
           set -euo pipefail
-          bin="$(swift build -c release -Xswiftc -DSCOUR_TEST_SEAMS --package-path implementations/swift-cpp --show-bin-path)/scour"
-          test -x "$bin"
-          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood toolchain install 0.0.19
+          blood toolchain default 0.0.19
+          blood --version
 
-      - name: Contract tests (fixtures only)
+      - name: Blood check/test/lint (engine + fixture entry + benchtools)
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          (cd implementations/blood && blood check && blood test && blood lint)
+          (cd implementations/blood/fixture && blood check)
+          (cd bench/benchtools && blood check && blood test)
+
+      - name: Build Blood engines (production + fixture-seams)
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          (cd implementations/blood && blood build --release -o "$RUNNER_TEMP/scour-blood")
+          (cd implementations/blood/fixture && blood build --release -o "$RUNNER_TEMP/scour-blood-fixture")
+          "$RUNNER_TEMP/scour-blood" --version
+          test -x "$RUNNER_TEMP/scour-blood-fixture"
+
+      - name: Build contract-test runner (Blood) + menu bar app
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          (cd bench/runner && blood check && blood test)
+          (cd bench/runner && blood build --release -o "$RUNNER_TEMP/scourtest")
+          (cd apps/scour-menubar-blood && blood check && blood test && blood build --release -o "$RUNNER_TEMP/scour-menubar-blood")
+
+      - name: Contract tests against Blood engine (fixtures only)
         env:
-          SCOUR_BIN: ${{ steps.engine.outputs.bin }}
+          SCOUR_BIN: ${{ runner.temp }}/scour-blood-fixture
         run: |
           set -euo pipefail
-          ./bench/contract-tests
-          shopt -s nullglob
-          for test_script in bench/contract-tests-*; do
-            if [ -x "$test_script" ]; then
-              "$test_script"
-            fi
+          for suite in main 05 06 07 08 09 10; do
+            "$RUNNER_TEMP/scourtest" "$suite"
           done
-
-      - name: Build menu bar app
-        run: swift build --package-path apps/scour-menubar
-
-      - name: Menu bar app tests
-        run: swift test --package-path apps/scour-menubar
+          "$RUNNER_TEMP/scourtest" 11 --production-binary "$RUNNER_TEMP/scour-blood"
+          "$RUNNER_TEMP/scourtest" 12 --production-binary "$RUNNER_TEMP/scour-blood"

@@ -1,0 +1,509 @@
+namespace scourtest
+
+// Contract tests for issue #6 — orphan app leftovers (port of
+// bench/contract-tests-06-orphan-leftovers). Fixtures only.
+
+pub struct Fixture06 {
+    pub binary: str,
+    pub dir: str,
+    pub home: str,
+    pub dev: str,
+    pub app_dir: str,
+    pub home_app_dir: str,
+    pub config: str,
+    pub victim: str,
+    pub safe_paths: Vec<str>,
+    pub installed_paths: Vec<str>,
+    pub installed_files: Vec<str>,
+    pub unsafe_paths: Map<str, str>,
+}
+
+pub fn make_app06(app_dir: str, name: str, bundle_id: str, display_name: str) -> str needs { std.os.Libc, std.sys.Fs } {
+    let app = "${app_dir}/${name}.app"
+    let pairs: Vec<(str, PlistValH)> = [
+        ("CFBundleIdentifier", .Str { value: bundle_id.clone() }),
+        ("CFBundleName", .Str { value: if display_name.is_empty() { name.clone() } else { display_name.clone() } }),
+        ("CFBundleDisplayName", .Str { value: if display_name.is_empty() { name.clone() } else { display_name.clone() } }),
+        ("CFBundleExecutable", .Str { value: name.clone() }),
+        ("CFBundlePackageType", .Str { value: "APPL" }),
+    ]
+    write_text_h("${app}/Contents/Info.plist", plist_xml_h(pairs))
+    app
+}
+
+pub fn fx06_new(binary: str) -> Fixture06 needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let dir = temp_dir_h("scour-06-fixture-")
+    let home = "${dir}/home"
+    let dev = "${home}/Developer"
+    let app_dir = "${dir}/Applications"
+    let home_app_dir = "${home}/Applications"
+    mkdir_all_h(dev.clone())
+    mkdir_all_h(app_dir.clone())
+    mkdir_all_h(home_app_dir.clone())
+    let config = "${dir}/config.toml"
+    write_text_h(config.clone(), "roots = [\"~/Developer\"]\ninclude_global_caches = false\nprotected = [\n  \"~/Library/Caches/com.acme.ProtectedApp\",\n]\n")
+    Fixture06 {
+        binary: binary.clone(), dir: dir.clone(), home: home.clone(), dev: dev.clone(),
+        app_dir, home_app_dir, config,
+        victim: "", safe_paths: [], installed_paths: [], installed_files: [], unsafe_paths: Map.new(),
+    }
+}
+
+pub fn fx06_p(fx: Fixture06, rel: str) -> str {
+    "${fx.home}/${rel}"
+}
+
+pub fn fx06_run(fx: Fixture06, args: Vec<str>, env_overrides: Vec<(str, str)>, expect_json: bool, mut state: CheckState) -> (RunResult, Option<std.json.Value>) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let env: Vec<(str, str)> = [
+        ("HOME", fx.home.clone()),
+        ("SCOUR_TEST_APP_DIRS", "${fx.app_dir}:${fx.home_app_dir}"),
+        ("SCOUR_FAKE_RUNNING_APPS", "com.acme.RunningApp"),
+        ("SCOUR_FAKE_TMUTIL_OUTPUT", ""),
+        ("SCOUR_TMUTIL", "/usr/bin/true"),
+    ]
+    for (k, v) in env_overrides { env.push((k.clone(), v.clone())) }
+    let cmd_args: Vec<str> = []
+    for a in args.clone() { cmd_args.push(a.clone()) }
+    let has_config = false
+    for a in args.clone() {
+        if a == "--config" || a.starts_with("--config=") { has_config = true }
+    }
+    if !has_config {
+        cmd_args.push("--config")
+        cmd_args.push(fx.config.clone())
+    }
+    let r = run_binary(fx.binary.clone(), cmd_args.clone(), env, "", 120.0)
+    let data: Option<std.json.Value> = .None
+    if expect_json && (r.exit_code == 0 || r.exit_code == 1) && r.stdout.trim().starts_with("{") {
+        match parse_dom(r.stdout.clone()) {
+            .Some(d) => data = .Some(d),
+            .None => check(mut state, false, "valid JSON for ${join_args(cmd_args.clone())}", "parse error"),
+        }
+    }
+    (r, data)
+}
+
+pub fn fx06_rel(path: str) -> str {
+    if path.starts_with("/private/tmp/") {
+        "/${path["/private/".len()..path.len()]}"
+    } else {
+        path.clone()
+    }
+}
+
+pub fn fx06_by_suffix(fx: Fixture06, items: Vec<std.json.Value>, suffix: str) -> Option<std.json.Value> {
+    let _ = fx
+    let suf = fx06_rel(suffix.clone())
+    for it in items {
+        if fx06_rel(item_str(it.clone(), "path")).ends_with(suf) {
+            return .Some(it.clone())
+        }
+    }
+    .None
+}
+
+pub fn old_epoch06() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1000000000i64 - 40i64 * 86400i64
+}
+
+pub fn fx06_write(path: str, content: str, mtime: i64) -> str needs { std.os.Libc, std.sys.Fs } {
+    write_bytes_h(path.clone(), content.clone(), .Some(mtime))
+    path.clone()
+}
+
+pub fn fx06_build_main(mut fx: Fixture06) needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let old = old_epoch06()
+    make_app06(fx.app_dir.clone(), "LiveApp", "com.acme.LiveApp", "LiveApp")
+    make_app06(fx.app_dir.clone(), "Google Chrome", "com.google.Chrome", "Google Chrome")
+    make_app06(fx.home_app_dir.clone(), "HomeApp", "com.acme.HomeApp", "HomeApp")
+    fx.victim = fx06_write("${fx.dir}/victim.txt", "victim-sentinel", old)
+    let safe: Vec<str> = []
+    for (rel, content) in [
+        ("Library/Application Support/com.acme.DeadApp", repeat_str("support-data", 20i64)),
+        ("Library/Caches/com.acme.DeadApp", repeat_str("cache-data", 20i64)),
+        ("Library/Preferences/com.acme.DeadApp.plist", repeat_str("prefs-plist", 20i64)),
+        ("Library/LaunchAgents/com.acme.DeadApp.plist", repeat_str("agent-plist", 20i64)),
+    ] {
+        if rel.ends_with(".plist") {
+            safe.push(fx06_write(fx06_p(fx.clone(), rel.clone()), content.clone(), old))
+        } else {
+            fx06_write("${fx.home}/${rel}/data.bin", content.clone(), old)
+            touch_tree_h("${fx.home}/${rel}", old)
+            safe.push("${fx.home}/${rel}")
+        }
+    }
+    let container = "${fx.home}/Library/Containers/com.acme.DeadApp"
+    fx06_write("${container}/Container.plist", repeat_str("container", 20i64), old)
+    touch_tree_h(container.clone(), old)
+    safe.push(container.clone())
+    let inner = "${fx.home}/Library/Caches/com.acme.WithInnerLink"
+    fx06_write("${inner}/data.bin", repeat_str("inner-data", 20i64), old)
+    let _sl = try { std.os.symlink(fx.victim.clone(), "${inner}/link-to-victim")?; true } catch { std.os.Errno { .. } => false }
+    touch_tree_h(inner.clone(), old)
+    safe.push(inner.clone())
+    fx.safe_paths = safe.clone()
+
+    let installed_paths: Vec<str> = []
+    let installed_files: Vec<str> = []
+    for rel in [
+        "Library/Application Support/com.acme.LiveApp",
+        "Library/Caches/com.acme.LiveApp",
+        "Library/Preferences/com.acme.LiveApp.plist",
+        "Library/Containers/com.acme.LiveApp",
+        "Library/LaunchAgents/com.acme.LiveApp.plist",
+        "Library/Caches/com.acme.HomeApp",
+        "Library/Application Support/LiveApp",
+    ] {
+        if rel.ends_with(".plist") {
+            let p = fx06_write("${fx.home}/${rel}", "installed-plist", old)
+            installed_paths.push(p.clone())
+            installed_files.push(p.clone())
+        } else {
+            let f = fx06_write("${fx.home}/${rel}/data.bin", repeat_str("installed-data", 20i64), old)
+            touch_tree_h("${fx.home}/${rel}", old)
+            installed_paths.push("${fx.home}/${rel}")
+            installed_files.push(f.clone())
+        }
+    }
+    fx.installed_paths = installed_paths
+    fx.installed_files = installed_files
+
+    let unsafe_map: Map<str, str> = Map.new()
+    for (key, rel) in [
+        ("related_helper", "Library/Caches/com.acme.LiveApp.helper"),
+        ("name_relation", "Library/Application Support/Google"),
+        ("unknown_bare", "Library/Application Support/UnknownVendorData"),
+        ("system", "Library/Caches/com.apple.SomeSystemThing"),
+        ("running", "Library/Caches/com.acme.RunningApp"),
+        ("protected", "Library/Caches/com.acme.ProtectedApp"),
+    ] {
+        fx06_write("${fx.home}/${rel}/data.bin", repeat_str("${key}-data", 20i64), old)
+        touch_tree_h("${fx.home}/${rel}", old)
+        unsafe_map.insert(key.clone(), "${fx.home}/${rel}")
+    }
+    let link_path = "${fx.home}/Library/Caches/com.acme.LinkApp"
+    mkdir_all_h(parent_of(link_path.clone()))
+    let _sl2 = try { std.os.symlink(fx.victim.clone(), link_path.clone())?; true } catch { std.os.Errno { .. } => false }
+    unsafe_map.insert("symlink", link_path.clone())
+    let zero = "${fx.home}/Library/Caches/com.acme.ZeroMtime"
+    fx06_write("${zero}/data.bin", "zero-mtime", 0i64)
+    touch_tree_h(zero.clone(), 0i64)
+    unsafe_map.insert("zero_mtime", zero.clone())
+    fx.unsafe_paths = unsafe_map
+}
+
+pub fn run_suite06(binary: str, keep_fixtures: bool) -> u8 needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock } {
+    let state = CheckState.new()
+    let fixtures: Vec<str> = []
+    let fx = fx06_new(binary.clone())
+    fixtures.push(fx.dir.clone())
+    fx06_build_main(mut fx)
+    let old = old_epoch06()
+
+    print_line("== dry-run scan identifies orphan leftovers conservatively ==")
+    let (r, data) = fx06_run(fx.clone(), ["scan", "--json", "--include-global-caches", "--category", "orphan-leftover"], [], true, mut state)
+    check(mut state, r.exit_code == 0, "scan exits 0", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 200u64)]}")
+    check(mut state, data.is_some(), "scan JSON parsed", "")
+    match data.clone() {
+        .Some(d) => {
+            check(mut state, dom_i64(dom_get_or_null(d.clone(), "schema_version")) == .Some(1i64), "schema_version == 1", "")
+            check(mut state, dom_str(dom_get_or_null(d.clone(), "command")) == .Some("scan") && dom_str(dom_get_or_null(d.clone(), "mode")) == .Some("report"), "scan report mode", "")
+            let items = items_list_of(d.clone())
+            let all_orphan = true
+            for it in items.clone() {
+                if item_str(it.clone(), "category") != "orphan-leftover" { all_orphan = false }
+            }
+            check(mut state, all_orphan, "all items are orphan-leftover", "")
+            let paths: Vec<str> = []
+            for it in items.clone() { paths.push(item_str(it.clone(), "path")) }
+            let sorted_paths = paths.clone()
+            sorted_paths.sort_by({ (a: str, b: str) -> std.Ordering => if byte_less_str(a.clone(), b.clone()) { .Less } else if a == b { .Equal } else { .Greater } })
+            check(mut state, paths == sorted_paths, "items sorted by path", "")
+            for p in fx.safe_paths.clone() {
+                let rel_display = rel_to_home(fx.home.clone(), p.clone())
+                match fx06_by_suffix(fx.clone(), items.clone(), p.clone()) {
+                    .Some(it) => {
+                        check(mut state, true, "safe candidate discovered: ${rel_display}", "")
+                        check(mut state, item_safe(it.clone()), "safe candidate is safe: ${rel_display}", item_reason(it.clone()))
+                        let owner = item_str(it.clone(), "owner_app_name")
+                        check(mut state, owner == "DeadApp" || owner == "WithInnerLink", "owner_app_name inferred", owner.clone())
+                        let obid = item_str(it.clone(), "owner_bundle_id")
+                        check(mut state, obid == "com.acme.DeadApp" || obid == "com.acme.WithInnerLink", "owner_bundle_id inferred", obid.clone())
+                        check(mut state, item_str(it.clone(), "match_basis") == "bundle-id", "match_basis is bundle-id", item_str(it.clone(), "match_basis"))
+                        check(mut state, (dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64) > 0u64, "bytes reported > 0", "")
+                    }
+                    .None => {
+                        check(mut state, false, "safe candidate discovered: ${rel_display}", "")
+                    }
+                }
+            }
+            match fx06_by_suffix(fx.clone(), items.clone(), fx06_p(fx.clone(), "Library/Application Support/com.acme.DeadApp")) {
+                .Some(it) => check(mut state, item_str(it.clone(), "owner_app_name") == "DeadApp" && item_str(it.clone(), "owner_bundle_id") == "com.acme.DeadApp", "DeadApp metadata exact", ""),
+                .None => (),
+            }
+            for p in fx.installed_paths.clone() {
+                match fx06_by_suffix(fx.clone(), items.clone(), p.clone()) {
+                    .Some(it) => check(mut state, !item_safe(it.clone()), "installed app data is protected: ${rel_to_home(fx.home.clone(), p.clone())}", item_reason(it.clone())),
+                    .None => check(mut state, false, "installed app data is protected: ${rel_to_home(fx.home.clone(), p.clone())}", ""),
+                }
+            }
+            for (key, reason_word) in [
+                ("related_helper", "related"),
+                ("name_relation", "ambiguous"),
+                ("unknown_bare", "ambiguous"),
+                ("system", "system"),
+                ("running", "running"),
+                ("protected", "protected"),
+                ("symlink", "symlink"),
+                ("zero_mtime", "age unknown"),
+            ] {
+                let upath = fx.unsafe_paths.lookup(key) ?? ""
+                match fx06_by_suffix(fx.clone(), items.clone(), upath.clone()) {
+                    .Some(it) => {
+                        check(mut state, !item_safe(it.clone()), "unsafe candidate refused: ${key}", item_reason(it.clone()))
+                        check(mut state, std.text.lower(item_reason(it.clone())).contains(reason_word), "unsafe reason explains ${key}", item_reason(it.clone()))
+                    }
+                    .None => {
+                        check(mut state, false, "unsafe candidate refused: ${key}", "")
+                    }
+                }
+                check(mut state, exists_lp(upath.clone()), "unsafe candidate still exists after scan: ${key}", "")
+            }
+            match fx06_by_suffix(fx.clone(), items.clone(), fx.unsafe_paths.lookup("unknown_bare") ?? "") {
+                .Some(it) => check(mut state, item_str(it.clone(), "match_basis") == "app-name" && dom_is_null_or_absent(it.clone(), "owner_bundle_id"), "bare-name match_basis app-name / null bundle id", ""),
+                .None => (),
+            }
+            match fx06_by_suffix(fx.clone(), items.clone(), fx.unsafe_paths.lookup("related_helper") ?? "") {
+                .Some(it) => check(mut state, item_str(it.clone(), "owner_bundle_id") == "com.acme.LiveApp.helper" && item_str(it.clone(), "match_basis") == "bundle-id", "related helper metadata reported", ""),
+                .None => (),
+            }
+            for p in fx.safe_paths.clone() {
+                check(mut state, exists_lp(p.clone()), "dry-run scan did not delete ${rel_to_home(fx.home.clone(), p.clone())}", "")
+            }
+        }
+        .None => (),
+    }
+
+    print_line("== human output includes audit metadata ==")
+    let (r, _) = fx06_run(fx.clone(), ["scan", "--include-global-caches", "--category", "orphan-leftover"], [], false, mut state)
+    check(mut state, r.exit_code == 0, "human scan exits 0", "rc=${r.exit_code}")
+    check(mut state, r.stdout.contains("owner=DeadApp"), "human output owner=DeadApp", "")
+    check(mut state, r.stdout.contains("bundle_id=com.acme.DeadApp"), "human output bundle_id", "")
+    check(mut state, r.stdout.contains("match_basis=bundle-id"), "human output match_basis", "")
+    check(mut state, r.stdout.contains("unsafe") && r.stdout.contains("safe  "), "human output marks safe/unsafe", "")
+    for p in fx.safe_paths.clone() {
+        check(mut state, exists_lp(p.clone()), "human dry-run scan did not delete anything", "")
+    }
+
+    print_line("== global confinement: without --include-global-caches nothing is discovered ==")
+    let (r, data) = fx06_run(fx.clone(), ["scan", "--json", "--include-global-caches"], [], true, mut state)
+    match data.clone() {
+        .Some(d) => {
+            let has_orphan = false
+            for it in items_list_of(d.clone()) {
+                if item_str(it.clone(), "category") == "orphan-leftover" { has_orphan = true }
+            }
+            check(mut state, !has_orphan, "orphan-leftover is opt-in (absent from default global scan)", "")
+        }
+        .None => (),
+    }
+    let (r, data) = fx06_run(fx.clone(), ["scan", "--json", "--category", "orphan-leftover"], [], true, mut state)
+    check(mut state, r.exit_code == 0, "confined scan exits 0", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => {
+            let orphan_items = false
+            for it in items_list_of(d.clone()) {
+                if item_str(it.clone(), "category") == "orphan-leftover" { orphan_items = true }
+            }
+            check(mut state, !orphan_items, "confined scan lists no orphan-leftover items", "")
+        }
+        .None => (),
+    }
+    let (r, data) = fx06_run(fx.clone(), ["clean", "--json", "--apply", "--permanent", "--category", "orphan-leftover"], [], true, mut state)
+    check(mut state, r.exit_code == 0, "confined apply exits 0", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => check(mut state, dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(0i64), "confined apply frees 0 bytes", ""),
+        .None => (),
+    }
+    for p in fx.safe_paths.clone() {
+        check(mut state, exists_lp(p.clone()), "confined apply did not delete fixture orphan", "")
+    }
+
+    print_line("== dry-run clean deletes nothing ==")
+    let (r, data) = fx06_run(fx.clone(), ["clean", "--json", "--include-global-caches", "--category", "orphan-leftover"], [], true, mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "dry-run clean exits 0", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => {
+            check(mut state, dom_str(dom_get_or_null(d.clone(), "mode")) == .Some("dry-run"), "clean without --apply is dry-run", "")
+            check(mut state, dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(0i64), "dry-run freed_bytes == 0", "")
+            for p in fx.safe_paths.clone() {
+                match fx06_by_suffix(fx.clone(), items_list_of(d.clone()), p.clone()) {
+                    .Some(it) => check(mut state, item_safe(it.clone()) && item_deleted(it.clone()).is_none(), "dry-run safe item not deleted", ""),
+                    .None => check(mut state, false, "dry-run safe item not deleted", ""),
+                }
+            }
+        }
+        .None => (),
+    }
+    for p in fx.safe_paths.clone() {
+        check(mut state, exists_lp(p.clone()), "dry-run clean left path intact: ${rel_to_home(fx.home.clone(), p.clone())}", "")
+    }
+    for p in fx.installed_files.clone() {
+        check(mut state, exists_lp(p.clone()), "dry-run clean left path intact: ${rel_to_home(fx.home.clone(), p.clone())}", "")
+    }
+    for k in fx.unsafe_paths.keys_view() {
+        check(mut state, exists_lp(fx.unsafe_paths.lookup(k.clone()) ?? ""), "dry-run clean left path intact: ${rel_to_home(fx.home.clone(), fx.unsafe_paths.lookup(k.clone()) ?? "")}", "")
+    }
+
+    print_line("== selection path refusal: installed / nested / unknown ==")
+    let live = fx06_p(fx.clone(), "Library/Caches/com.acme.LiveApp")
+    let (r, data) = fx06_run(fx.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "orphan-leftover", "--path", live.clone()], [], true, mut state)
+    check(mut state, r.exit_code == 1, "path-selected installed app data refused exits 1", "rc=${r.exit_code}")
+    check(mut state, exists_lp(live.clone()), "installed app data survives refused path apply", "")
+    match data.clone() {
+        .Some(d) => {
+            let in_errors = false
+            for e in dom_list(dom_get_or_null(d.clone(), "errors")) ?? [] {
+                if item_str(e.clone(), "path").contains(live.clone()) { in_errors = true }
+            }
+            // python checks `live in e["path"]` with raw path; live may be /var/... form
+            check(mut state, in_errors, "refused path reported in errors[]", "")
+            match fx06_by_suffix(fx.clone(), items_list_of(d.clone()), live.clone()) {
+                .Some(it) => check(mut state, dom_bool(dom_get_or_null(it.clone(), "selected")) == .Some(true) && !item_safe(it.clone()) && item_deleted(it.clone()) == .Some(false), "refused path item selected/safe=false/deleted=false", ""),
+                .None => check(mut state, false, "refused path item selected/safe=false/deleted=false", ""),
+            }
+        }
+        .None => (),
+    }
+    let nested = fx06_p(fx.clone(), "Library/Application Support/com.acme.DeadApp/data.bin")
+    let (r, data) = fx06_run(fx.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--path", nested.clone()], [], true, mut state)
+    check(mut state, r.exit_code == 1, "nested non-candidate path refused exits 1", "rc=${r.exit_code}")
+    check(mut state, exists_lp(nested.clone()), "nested path (and its parent) untouched", "")
+    for p in fx.safe_paths.clone() {
+        check(mut state, exists_lp(p.clone()), "selection refusal deleted no other orphan", "")
+    }
+
+    print_line("== fixture-only --apply deletes only safe orphan leftovers ==")
+    let (r, data) = fx06_run(fx.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "orphan-leftover"], [], true, mut state)
+    check(mut state, r.exit_code == 0, "orphan category apply exits 0", "rc=${r.exit_code} err=${r.stderr[0u64..std.num.min(r.stderr.len(), 200u64)]}")
+    match data.clone() {
+        .Some(d) => {
+            check(mut state, dom_str(dom_get_or_null(d.clone(), "mode")) == .Some("apply"), "apply mode reported", "")
+            check(mut state, (dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) ?? 0i64) > 0i64, "apply freed orphan bytes", "")
+            check(mut state, (dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "reclaimable_bytes")) ?? 0i64) > 0i64, "reclaimable bytes reported", "")
+        }
+        .None => (),
+    }
+    for p in fx.safe_paths.clone() {
+        check(mut state, !exists_lp(p.clone()), "safe orphan deleted: ${rel_to_home(fx.home.clone(), p.clone())}", "")
+    }
+    for p in fx.installed_files.clone() {
+        check(mut state, exists_lp(p.clone()), "installed app data intact: ${rel_to_home(fx.home.clone(), p.clone())}", "")
+    }
+    for k in fx.unsafe_paths.keys_view() {
+        let p = fx.unsafe_paths.lookup(k.clone()) ?? ""
+        check(mut state, exists_lp(p.clone()), "unsafe candidate intact: ${k}", "")
+    }
+    check(mut state, exists_lp(fx.victim.clone()), "symlink target victim intact after apply", "")
+    check(mut state, read_file_text(fx.victim.clone()) == "victim-sentinel", "symlink victim content unchanged", "")
+
+    print_line("== re-check at apply time: app installed after scan blocks deletion ==")
+    let fx2 = fx06_new(binary.clone())
+    fixtures.push(fx2.dir.clone())
+    let recheck = fx06_p(fx2.clone(), "Library/Caches/com.acme.RecheckApp")
+    fx06_write("${recheck}/data.bin", repeat_str("recheck-data", 20i64), old)
+    touch_tree_h(recheck.clone(), old)
+    let (r, data) = fx06_run(fx2.clone(), ["scan", "--json", "--include-global-caches", "--category", "orphan-leftover"], [("SCOUR_FAKE_RUNNING_APPS", "")], true, mut state)
+    match data.clone() {
+        .Some(d) => {
+            match fx06_by_suffix(fx2.clone(), items_list_of(d.clone()), recheck.clone()) {
+                .Some(it) => check(mut state, item_safe(it.clone()), "pre-install scan sees RecheckApp as safe orphan", ""),
+                .None => check(mut state, false, "pre-install scan sees RecheckApp as safe orphan", ""),
+            }
+        }
+        .None => (),
+    }
+    make_app06(fx2.app_dir.clone(), "RecheckApp", "com.acme.RecheckApp", "RecheckApp")
+    let (r, data) = fx06_run(fx2.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "orphan-leftover"], [("SCOUR_FAKE_RUNNING_APPS", "")], true, mut state)
+    check(mut state, r.exit_code == 0, "post-install apply exits 0", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => {
+            match fx06_by_suffix(fx2.clone(), items_list_of(d.clone()), recheck.clone()) {
+                .Some(it) => check(mut state, !item_safe(it.clone()), "fresh inventory re-check marks now-installed app unsafe", ""),
+                .None => check(mut state, false, "fresh inventory re-check marks now-installed app unsafe", ""),
+            }
+            check(mut state, dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(0i64), "now-installed app freed 0 bytes", "")
+        }
+        .None => (),
+    }
+    check(mut state, exists_lp(recheck.clone()), "now-installed app data survives apply", "")
+    let (r, data) = fx06_run(fx2.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "orphan-leftover", "--path", recheck.clone()], [("SCOUR_FAKE_RUNNING_APPS", "")], true, mut state)
+    check(mut state, r.exit_code == 1, "path-selected now-installed data refused exits 1", "rc=${r.exit_code}")
+    check(mut state, exists_lp(recheck.clone()), "path-selected now-installed data survives", "")
+
+    print_line("== incomplete/missing app inventory fails closed ==")
+    let fx3 = fx06_new(binary.clone())
+    fixtures.push(fx3.dir.clone())
+    let orphan3 = fx06_p(fx3.clone(), "Library/Caches/com.acme.DeadApp")
+    fx06_write("${orphan3}/data.bin", repeat_str("orphan-data", 20i64), old)
+    touch_tree_h(orphan3.clone(), old)
+    let bad_app = "${fx3.app_dir}/BadApp.app/Contents"
+    mkdir_all_h(bad_app.clone())
+    write_text_h("${bad_app}/Info.plist", "not a valid plist {{{")
+    let (r, data) = fx06_run(fx3.clone(), ["scan", "--json", "--include-global-caches", "--category", "orphan-leftover"], [], true, mut state)
+    check(mut state, r.exit_code == 0, "incomplete-inventory scan exits 0", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => {
+            match fx06_by_suffix(fx3.clone(), items_list_of(d.clone()), orphan3.clone()) {
+                .Some(it) => {
+                    check(mut state, !item_safe(it.clone()), "incomplete inventory fails closed", "")
+                    check(mut state, std.text.lower(item_reason(it.clone())).contains("inventory incomplete"), "reason names incomplete inventory", item_reason(it.clone()))
+                }
+                .None => check(mut state, false, "incomplete inventory fails closed", ""),
+            }
+        }
+        .None => (),
+    }
+    let (r, data) = fx06_run(fx3.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "orphan-leftover"], [], true, mut state)
+    check(mut state, r.exit_code == 0, "incomplete-inventory apply exits 0", "rc=${r.exit_code}")
+    check(mut state, exists_lp(orphan3.clone()), "orphan survives incomplete-inventory apply", "")
+
+    let fx4 = fx06_new(binary.clone())
+    fixtures.push(fx4.dir.clone())
+    let orphan4 = fx06_p(fx4.clone(), "Library/Caches/com.acme.DeadApp")
+    fx06_write("${orphan4}/data.bin", repeat_str("orphan-data", 20i64), old)
+    touch_tree_h(orphan4.clone(), old)
+    let missing_apps = "${fx4.dir}/NoSuchApps"
+    let (r, data) = fx06_run(fx4.clone(), ["scan", "--json", "--include-global-caches", "--category", "orphan-leftover"], [("SCOUR_TEST_APP_DIRS", missing_apps.clone())], true, mut state)
+    check(mut state, r.exit_code == 0, "missing app dir scan exits 0", "rc=${r.exit_code}")
+    match data.clone() {
+        .Some(d) => {
+            match fx06_by_suffix(fx4.clone(), items_list_of(d.clone()), orphan4.clone()) {
+                .Some(it) => check(mut state, !item_safe(it.clone()), "missing app directory fails closed", ""),
+                .None => check(mut state, false, "missing app directory fails closed", ""),
+            }
+        }
+        .None => (),
+    }
+    let (r, data) = fx06_run(fx4.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "orphan-leftover"], [("SCOUR_TEST_APP_DIRS", missing_apps.clone())], true, mut state)
+    check(mut state, exists_lp(orphan4.clone()), "orphan survives missing-app-dir apply", "")
+
+    print_line("== readable empty app directories establish absence ==")
+    let fx5 = fx06_new(binary.clone())
+    fixtures.push(fx5.dir.clone())
+    let orphan5 = fx06_p(fx5.clone(), "Library/Caches/com.acme.DeadApp")
+    fx06_write("${orphan5}/data.bin", repeat_str("orphan-data", 20i64), old)
+    touch_tree_h(orphan5.clone(), old)
+    let (r, data) = fx06_run(fx5.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "orphan-leftover"], [("SCOUR_FAKE_RUNNING_APPS", "")], true, mut state)
+    check(mut state, r.exit_code == 0, "empty-app-dir apply exits 0", "rc=${r.exit_code}")
+    check(mut state, !exists_lp(orphan5.clone()), "orphan deleted when app dirs are readable and empty", "")
+
+    if keep_fixtures {
+        print_line("fixtures kept: ${join_args(fixtures.clone())}")
+    } else {
+        for f in fixtures.clone() {
+            remove_entry_h(f.clone())
+        }
+    }
+    finish(mut state, "CONTRACT TESTS FAILED:", "CONTRACT TESTS PASSED")
+}

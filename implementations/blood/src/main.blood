@@ -1,0 +1,1520 @@
+namespace scour
+
+pub const SCOUR_VERSION: str = "0.1.0"
+
+pub const HELP_TEXT: str = r#"scour — fast, safe cleanup of macOS developer disk junk
+
+USAGE:
+    scour scan [--json] [--progress] [--category <list>] [--older-than <days>] [--root <dir>]... [<root>...] [--include-global-caches] [--config <path>]
+  scour clean [--json] [--apply] [--permanent] [--progress] [--selection-file <path>] [--path <path>]... [--category <list>] [--older-than <days>] [--root <dir>]... [<root>...] [--include-global-caches] [--config <path>]
+  scour analyze [--json] [--top <n>] [--depth <n>] [--config <path>] [<path>]
+  scour doctor [--json] [--config <path>]
+  scour optimize <task> [--json] [--apply] [--config <path>]
+  scour status [--json] [--config <path>]
+
+COMMANDS:
+  scan     Find reclaimable items and report sizes. Never modifies anything.
+  clean    Like scan, then move safe items to Trash only if --apply is given
+           (dry run by default; --permanent hard-deletes instead).
+  analyze  Read-only largest-paths tree over a target path (never modifies anything).
+  doctor   Check config, git, Full Disk Access, disk space, and known locations.
+  optimize Named, one-at-a-time maintenance tasks (dry run by default; see `scour optimize`).
+  status   Read-only system/disk pressure readout (volumes, memory, CPU, battery,
+           thermal, top scan-engine pressure sources). Never modifies anything.
+
+FLAGS:
+  --json                  Emit schema_version 1 JSON on stdout.
+  --category <list>       Comma-separated category ids (default: all enabled).
+  --older-than <days>     Only consider items whose newest file is at least <days> old (0 = no filter).
+  --root <dir>            Root to scan for project-local artifacts (repeatable; default from config).
+  <root>                  Positional root(s), equivalent to --root (e.g. `scour scan ~/Developer`).
+  --include-global-caches Also scan known cache/DerivedData locations and worktrees
+                          outside the named roots (global scope). Without it, --root
+                          confines the scan and --apply never deletes outside the roots.
+                          The pnpm store stays prune-only either way (`pnpm store prune`).
+  --fresh-build-days <n>  DerivedData/target/.build younger than <n> days are not safe
+                          by default (default from config, else 1).
+  --top <n>               analyze only: max children per level, largest first (1-100, default 10).
+  --depth <n>             analyze only: max tree depth (0-10, default 3).
+  --apply                 clean only: actually remove items. Without it, clean is a dry run.
+  --permanent             clean only: hard-delete instead of moving items to Trash.
+                          Without it, --apply moves items to Trash (recoverable; bytes
+                          are NOT freed until Trash is emptied, reported as trashed).
+                          git-worktree items always use `git worktree remove` and
+                          simulator items `simctl delete`: Trash cannot represent
+                          their tool-managed registration, so they are never trashed.
+                          Items already in Trash (category trash) are always
+                          permanently removed, since trashing them again frees nothing.
+  --progress              scan/clean: NDJSON progress events on stderr (stdout unchanged).
+  --selection-file <path> clean only: JSON selection {"schema_version":1,"paths":[...],"categories":[...]}.
+  --path <path>           clean only: one explicitly selected path (repeatable).
+  --config <path>         Config file (default ~/.config/scour/config.toml).
+  --version               Print version.
+  --help                  Print this help.
+
+SAFETY: dry-run by default; --apply trashes by default (recoverable, not
+freed) unless --permanent is given; discovery is confined to the named roots unless
+--include-global-caches is given; protected paths, dirty/unpushed git state,
+git-tracked paths, symlinks, and unknown-age items are never deleted. Analyze is read-only and
+confined to its target path: it never follows symlinks or crosses mounts.
+v1.1 categories (simulator, xctest-device, device-support, gradle-cache,
+maven-cache, bun-cache, library-caches, library-logs) are opt-in only:
+explicit --category plus --include-global-caches, Shutdown/recency checks
+for simulators, running-app refusal for Library caches.
+See docs/SPEC.md.
+"#
+
+pub struct Options {
+    pub command: str,
+    pub json: bool,
+    pub apply: bool,
+    pub permanent: bool,
+    pub progress: bool,
+    pub selection_file: Option<str>,
+    pub selection_paths: Vec<str>,
+    pub include_global_caches: bool,
+    pub fresh_build_days: Option<i64>,
+    pub categories_arg: Vec<str>,
+    pub has_category_arg: bool,
+    pub older_than: Option<i64>,
+    pub roots_arg: Vec<str>,
+    pub config_path: Option<str>,
+    pub analyze_targets: Vec<str>,
+    pub top: Option<i64>,
+    pub max_depth: Option<i64>,
+    pub optimize_task: Option<str>,
+}
+
+pub fn Options.new() -> Options {
+    Options {
+        command: "",
+        json: false,
+        apply: false,
+        permanent: false,
+        progress: false,
+        selection_file: .None,
+        selection_paths: [],
+        include_global_caches: false,
+        fresh_build_days: .None,
+        categories_arg: [],
+        has_category_arg: false,
+        older_than: .None,
+        roots_arg: [],
+        config_path: .None,
+        analyze_targets: [],
+        top: .None,
+        max_depth: .None,
+        optimize_task: .None,
+    }
+}
+
+pub fn fail_usage(message: str) needs { std.sys.Stdio, std.os.Libc } {
+    std.sys.Stdio.eprintln("scour: ${message}")
+    std.os.exit(2u8)
+}
+
+priv fn parse_i64_or_null(s: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+pub fn parse_args(args: Vec<str>) -> Options needs { std.sys.Stdio, std.os.Libc } {
+    let opts = Options.new()
+    let saw_command = false
+    loop (i: u64 = 0) {
+        if i >= args.len() { break i }
+        let arg = args[i].clone()
+        let adv: u64 = 1
+        if arg == "--version" {
+            print_stdout_no_nl("scour ${SCOUR_VERSION}")
+            std.os.exit(0u8)
+        } else if arg == "--help" || arg == "-h" || arg == "help" {
+            print_stdout_no_nl(HELP_TEXT)
+            std.os.exit(0u8)
+        } else if arg == "scan" || arg == "clean" || arg == "doctor" || arg == "analyze" || arg == "optimize" || arg == "status" {
+            if saw_command { fail_usage("multiple commands given") }
+            saw_command = true
+            opts.command = arg.clone()
+        } else if arg == "--json" {
+            opts.json = true
+        } else if arg == "--apply" {
+            opts.apply = true
+        } else if arg == "--permanent" {
+            opts.permanent = true
+        } else if arg == "--progress" {
+            opts.progress = true
+        } else if arg == "--selection-file" {
+            if i + 1 >= args.len() { fail_usage("--selection-file requires a value") }
+            opts.selection_file = .Some(args[i + 1].clone())
+            adv = 2
+        } else if arg == "--path" {
+            if i + 1 >= args.len() { fail_usage("--path requires a value") }
+            opts.selection_paths.push(args[i + 1].clone())
+            adv = 2
+        } else if arg == "--include-global-caches" {
+            opts.include_global_caches = true
+        } else if arg == "--fresh-build-days" {
+            if i + 1 >= args.len() { fail_usage("--fresh-build-days requires a non-negative integer") }
+            match parse_i64_or_null(args[i + 1]) {
+                .Some(v) if v >= 0 => opts.fresh_build_days = .Some(v),
+                _ => fail_usage("--fresh-build-days requires a non-negative integer"),
+            }
+            adv = 2
+        } else if arg == "--top" {
+            if i + 1 >= args.len() { fail_usage("--top requires an integer") }
+            match parse_i64_or_null(args[i + 1]) {
+                .Some(v) => opts.top = .Some(v),
+                .None => fail_usage("--top requires an integer"),
+            }
+            adv = 2
+        } else if arg == "--depth" {
+            if i + 1 >= args.len() { fail_usage("--depth requires an integer") }
+            match parse_i64_or_null(args[i + 1]) {
+                .Some(v) => opts.max_depth = .Some(v),
+                .None => fail_usage("--depth requires an integer"),
+            }
+            adv = 2
+        } else if arg == "--category" {
+            if i + 1 >= args.len() { fail_usage("--category requires a value") }
+            opts.has_category_arg = true
+            for part in args[i + 1].split(",") {
+                opts.categories_arg.push(part.clone())
+            }
+            adv = 2
+        } else if arg == "--older-than" {
+            if i + 1 >= args.len() { fail_usage("--older-than requires a non-negative integer") }
+            match parse_i64_or_null(args[i + 1]) {
+                .Some(v) if v >= 0 => opts.older_than = .Some(v),
+                _ => fail_usage("--older-than requires a non-negative integer"),
+            }
+            adv = 2
+        } else if arg == "--root" {
+            if i + 1 >= args.len() { fail_usage("--root requires a value") }
+            opts.roots_arg.push(args[i + 1].clone())
+            adv = 2
+        } else if arg == "--config" {
+            if i + 1 >= args.len() { fail_usage("--config requires a value") }
+            opts.config_path = .Some(args[i + 1].clone())
+            adv = 2
+        } else if arg.starts_with("--category=") {
+            opts.has_category_arg = true
+            let v = arg["--category=".len()..arg.len()].clone()
+            for part in v.split(",") {
+                opts.categories_arg.push(part.clone())
+            }
+        } else if arg.starts_with("--older-than=") {
+            let v = arg["--older-than=".len()..arg.len()].clone()
+            match parse_i64_or_null(v) {
+                .Some(n) if n >= 0 => opts.older_than = .Some(n),
+                _ => fail_usage("--older-than requires a non-negative integer"),
+            }
+        } else if arg.starts_with("--root=") {
+            opts.roots_arg.push(arg["--root=".len()..arg.len()].clone())
+        } else if arg.starts_with("--fresh-build-days=") {
+            let v = arg["--fresh-build-days=".len()..arg.len()].clone()
+            match parse_i64_or_null(v) {
+                .Some(n) if n >= 0 => opts.fresh_build_days = .Some(n),
+                _ => fail_usage("--fresh-build-days requires a non-negative integer"),
+            }
+        } else if arg.starts_with("--config=") {
+            opts.config_path = .Some(arg["--config=".len()..arg.len()].clone())
+        } else if arg.starts_with("--selection-file=") {
+            opts.selection_file = .Some(arg["--selection-file=".len()..arg.len()].clone())
+        } else if arg.starts_with("--path=") {
+            opts.selection_paths.push(arg["--path=".len()..arg.len()].clone())
+        } else if arg.starts_with("--top=") {
+            let v = arg["--top=".len()..arg.len()].clone()
+            match parse_i64_or_null(v) {
+                .Some(n) => opts.top = .Some(n),
+                .None => fail_usage("--top requires an integer"),
+            }
+        } else if arg.starts_with("--depth=") {
+            let v = arg["--depth=".len()..arg.len()].clone()
+            match parse_i64_or_null(v) {
+                .Some(n) => opts.max_depth = .Some(n),
+                .None => fail_usage("--depth requires an integer"),
+            }
+        } else if arg.starts_with("-") {
+            fail_usage("unknown flag '${arg}'")
+        } else if saw_command && opts.command == "analyze" {
+            opts.analyze_targets.push(arg.clone())
+        } else if saw_command && (opts.command == "scan" || opts.command == "clean") {
+            opts.roots_arg.push(arg.clone())
+        } else if saw_command && opts.command == "optimize" {
+            if opts.optimize_task.is_some() {
+                fail_usage("optimize runs exactly one task at a time; there is no 'optimize all'")
+            }
+            opts.optimize_task = .Some(arg.clone())
+        } else {
+            fail_usage("unknown command '${arg}'")
+        }
+        continue(i + adv)
+    }
+    if !saw_command {
+        print_stdout_no_nl(HELP_TEXT)
+        std.os.exit(0u8)
+    }
+    if opts.apply && opts.command != "clean" && opts.command != "optimize" {
+        fail_usage("--apply is only valid for clean/optimize")
+    }
+    if opts.permanent && opts.command != "clean" {
+        fail_usage("--permanent is only valid for clean")
+    }
+    let has_selection = opts.selection_file.is_some() || !opts.selection_paths.is_empty()
+    if opts.command == "doctor" && (opts.include_global_caches || opts.fresh_build_days.is_some()) {
+        fail_usage("--include-global-caches/--fresh-build-days are only valid for scan/clean")
+    }
+    if opts.command == "doctor" && (opts.progress || has_selection) {
+        fail_usage("--progress/--selection-file/--path are only valid for scan/clean")
+    }
+    if opts.command == "scan" && has_selection {
+        fail_usage("--selection-file/--path are only valid for clean")
+    }
+    if opts.command != "analyze" && (opts.top.is_some() || opts.max_depth.is_some()) {
+        fail_usage("--top/--depth are only valid for analyze")
+    }
+    if opts.command == "analyze" {
+        if opts.has_category_arg || opts.older_than.is_some() || opts.include_global_caches || opts.fresh_build_days.is_some() || opts.progress || has_selection {
+            fail_usage("--category/--older-than/--include-global-caches/--fresh-build-days/--progress/--selection-file/--path are only valid for scan/clean")
+        }
+        match opts.top {
+            .Some(t) if t < 1 || t > 100 => fail_usage("--top must be between 1 and 100"),
+            _ => (),
+        }
+        match opts.max_depth {
+            .Some(dep) if dep < 0 || dep > 10 => fail_usage("--depth must be between 0 and 10"),
+            _ => (),
+        }
+        let extra_targets = if opts.analyze_targets.is_empty() { opts.roots_arg.len() } else { 0u64 }
+        if opts.analyze_targets.len() + extra_targets > 1u64 {
+            fail_usage("analyze takes at most one target path")
+        }
+        if !opts.analyze_targets.is_empty() && !opts.roots_arg.is_empty() {
+            fail_usage("analyze takes at most one target path")
+        }
+    }
+    if opts.command == "status" {
+        if opts.include_global_caches || opts.fresh_build_days.is_some() || opts.has_category_arg || opts.older_than.is_some() || !opts.roots_arg.is_empty() {
+            fail_usage("--category/--older-than/--root/--include-global-caches/--fresh-build-days are only valid for scan/clean")
+        }
+        if opts.progress || has_selection {
+            fail_usage("--progress/--selection-file/--path are only valid for scan/clean")
+        }
+    }
+    for raw in opts.categories_arg.clone() {
+        match category_from_id(raw) {
+            .Some(_) => (),
+            .None => fail_usage("unknown category '${raw}'"),
+        }
+    }
+    if opts.command == "optimize" {
+        if opts.has_category_arg || opts.older_than.is_some() || !opts.roots_arg.is_empty()
+            || opts.include_global_caches || opts.fresh_build_days.is_some()
+            || opts.progress || has_selection {
+            fail_usage("scan/clean flags are not valid for optimize; use --json, --apply, and --config")
+        }
+        match opts.optimize_task.clone() {
+            .None => {
+                print_stdout_no_nl(OPTIMIZE_HELP_TEXT)
+                std.os.exit(0u8)
+            }
+            .Some(task_name) => {
+                match optimize_task_from_name(task_name.clone()) {
+                    .Some(_) => (),
+                    .None => {
+                        let excluded_note = if task_name == "rebuild-spotlight" || task_name == "purge-memory" {
+                            " (Spotlight rebuild and memory purge are deliberately excluded from scour)"
+                        } else { "" }
+                        fail_usage("unknown optimize task '${task_name}'${excluded_note}")
+                    }
+                }
+            }
+        }
+    }
+    opts
+}
+
+priv fn print_stdout_no_nl(text: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => () }
+    try { std.sys.Stdio.write_out("\n")? } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn age_threshold(category: Category, explicit: Option<i64>, config: ScourConfig, fresh_build_days: i64) -> i64 {
+    match explicit {
+        .Some(v) => return v,
+        .None => (),
+    }
+    match category {
+        .GitWorktree => config.git_worktree_days,
+        .ScratchClone => config.scratch_clone_days,
+        .DerivedData | .SwiftBuild | .RustTarget => fresh_build_days,
+        .Simulator => config.simulator_days,
+        .XctestDevice => config.xctest_device_days,
+        .DeviceSupport => config.device_support_days,
+        .LibraryCaches => config.library_caches_days,
+        .LibraryLogs => config.library_logs_days,
+        .Installer => INSTALLER_DEFAULT_DAYS,
+        _ => 0,
+    }
+}
+
+pub fn enabled_categories_from_config(config: ScourConfig) -> Vec<Category> {
+    let out: Vec<Category> = []
+    for c in default_categories() {
+        if !config.disabled_categories.contains(category_id(c)) {
+            out.push(c)
+        }
+    }
+    out
+}
+
+/// For each path, index of nearest containing path in same list, or -1.
+pub fn nearest_containing_indices(paths: Vec<str>) -> Vec<i64> {
+    let normalized: Vec<str> = []
+    for p in paths { normalized.push(ScourPaths.normalize(p)) }
+    let index_by: Map<str, i64> = Map.new()
+    let idx: u64 = 0
+    for p in normalized.clone() {
+        if index_by.lookup(p).is_none() {
+            index_by.insert(p.clone(), idx.to_i64())
+        }
+        idx = idx + 1
+    }
+    let result: Vec<i64> = []
+    let i: u64 = 0
+    for child in normalized.clone() {
+        let found: i64 = -1
+        if child != "/" {
+            let cursor = child.clone()
+            loop (round: u64 = 0) {
+                if cursor == "/" { break round }
+                let parent = ScourPaths.parent(cursor.clone())
+                if parent == cursor { break round }
+                match index_by.lookup(parent.clone()) {
+                    .Some(ai) => {
+                        if ai != i.to_i64() { found = ai }
+                    }
+                    .None => (),
+                }
+                if found >= 0 { break round }
+                cursor = parent
+                continue(round + 1)
+            }
+        }
+        if found < 0 {
+            match index_by.lookup("/") {
+                .Some(root_idx) => {
+                    if root_idx != i.to_i64() { found = root_idx }
+                }
+                .None => (),
+            }
+        }
+        result.push(found)
+        i = i + 1
+    }
+    result
+}
+
+/// Collect sized, evaluated items. Returns (items, errors, excluded, truncated).
+pub fn collect_items(roots: Vec<str>, enabled: Vec<Category>, config: ScourConfig, git: Option<str>, include_global: bool, fresh_build_days: i64, older_than: Option<i64>, deadline_ns: i64, mut reporter: ProgressReporter) -> (Vec<Item>, Vec<ScourErrorEntry>, Vec<ExcludedPath>, bool) needs { scour.Seams, scour.ParentPid, scour.RunningBundleIds, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let home = ScourPaths.home()
+    let discovery = Discovery.new(home.clone())
+    let excluded_collector = ExcludedCollector.new()
+    let first_root: Option<str> = if roots.is_empty() { .None } else { .Some(roots[0].clone()) }
+    ProgressReporter.phase_progress(mut reporter, "discover", first_root.clone())
+    for root in roots.clone() {
+        Discovery.scan_root(mut discovery, root.clone(), enabled.clone(), mut reporter)
+    }
+    let root_covers_home = false
+    for r in roots.clone() {
+        if ScourPaths.is_inside(home.clone(), r) { root_covers_home = true }
+    }
+    let global_discovery = include_global || root_covers_home
+    if global_discovery {
+        Discovery.scan_known_children(mut discovery, "${home}/Library/Developer/Xcode/DerivedData", .DerivedData, enabled.clone())
+        Discovery.scan_known_item(mut discovery, "${home}/Library/Caches/Homebrew", .HomebrewCache, enabled.clone())
+        Discovery.scan_known_item(mut discovery, "${home}/.cargo/registry/cache", .CargoCache, enabled.clone())
+        Discovery.scan_known_item(mut discovery, "${home}/.cargo/git/checkouts", .CargoCache, enabled.clone())
+        Discovery.scan_known_item(mut discovery, "${home}/.npm/_cacache", .NpmCache, enabled.clone())
+        Discovery.scan_known_item(mut discovery, "${home}/Library/pnpm/store", .PnpmStore, enabled.clone())
+        Discovery.scan_known_item(mut discovery, "${home}/.cache/uv", .PythonCache, enabled.clone())
+        Discovery.scan_known_item(mut discovery, "${home}/Library/Caches/pip", .PythonCache, enabled.clone())
+        Discovery.scan_ios_backups(mut discovery, home.clone(), enabled.clone(), roots.clone(), global_discovery)
+        Discovery.scan_tm_snapshots(mut discovery, enabled.clone(), roots.clone(), global_discovery)
+        Discovery.scan_device_children(mut discovery, "${home}/Library/Developer/CoreSimulator/Devices", .Simulator, enabled.clone())
+        Discovery.scan_xctest_devices(mut discovery, home.clone(), enabled.clone())
+        Discovery.scan_device_support(mut discovery, home.clone(), enabled.clone())
+        Discovery.scan_known_item(mut discovery, "${home}/.gradle/caches", .GradleCache, enabled.clone())
+        Discovery.scan_known_item(mut discovery, "${home}/.m2/repository", .MavenCache, enabled.clone())
+        Discovery.scan_known_item(mut discovery, "${home}/.bun/install/cache", .BunCache, enabled.clone())
+        Discovery.scan_library_children(mut discovery, "${home}/Library/Caches", .LibraryCaches, enabled.clone(), ["Homebrew", "pip"], false)
+        Discovery.scan_library_children(mut discovery, "${home}/Library/Logs", .LibraryLogs, enabled.clone(), [], true)
+        Discovery.scan_browser_caches(mut discovery, home.clone(), enabled.clone())
+        Discovery.scan_trash(mut discovery, home.clone(), enabled.clone())
+        Discovery.scan_installers(mut discovery, home.clone(), enabled.clone())
+    } else {
+        Discovery.scan_ios_backups(mut discovery, home.clone(), enabled.clone(), roots.clone(), global_discovery)
+        Discovery.scan_tm_snapshots(mut discovery, enabled.clone(), roots.clone(), global_discovery)
+    }
+    Discovery.scan_orphan_leftovers(mut discovery, home.clone(), enabled.clone(), roots.clone(), global_discovery)
+    Discovery.scan_scratch(mut discovery, config.scratch_dirs.clone(), enabled.clone(), roots.clone(), global_discovery)
+    Discovery.scan_worktrees(mut discovery, git.clone(), enabled.clone(), roots.clone(), global_discovery)
+    let errors: Vec<ScourErrorEntry> = []
+    for e in discovery.errors.clone() {
+        ProgressReporter.error_event(mut reporter, e.path.clone(), e.message.clone(), "discover")
+        errors.push(e.clone())
+    }
+    ExcludedCollector.add_all(mut excluded_collector, discovery.excluded.clone())
+    ProgressReporter.set_total_candidates(mut reporter, discovery.candidates.len().to_i64())
+    let contained_candidate_paths: Set<str> = Set.new()
+    let cand_paths: Vec<str> = []
+    for c in discovery.candidates.clone() { cand_paths.push(c.path.clone()) }
+    let cand_containers = nearest_containing_indices(cand_paths)
+    let ci: u64 = 0
+    for cand in discovery.candidates.clone() {
+        if cand_containers[ci] >= 0 { contained_candidate_paths.insert(cand.path.clone()) }
+        ci = ci + 1
+    }
+    ProgressReporter.phase_progress(mut reporter, "git-check", first_root.clone())
+
+    let evaluator = SafetyEvaluator.new(home.clone(), roots.clone(), config.protected_paths.clone(), config.scratch_dirs.clone(), global_discovery, git.clone(), config.simulator_days, config.xctest_device_days)
+    let candidate_repos: Vec<str> = []
+    for cand in discovery.candidates.clone() {
+        if category_is_repo_deleting(cand.category) {
+            match enclosing_repo(cand.path.clone(), home.clone()) {
+                .Some(repo) => candidate_repos.push(repo),
+                .None => (),
+            }
+        }
+    }
+    let prewarm_candidates: Vec<(str, Category)> = []
+    for cand in discovery.candidates.clone() {
+        prewarm_candidates.push((cand.path.clone(), cand.category))
+    }
+    SafetyEvaluator.prewarm(mut evaluator, candidate_repos, prewarm_candidates)
+
+    let now = now_epoch_sec()
+    let items: Vec<Item> = []
+    let truncated = false
+    for cand in discovery.candidates.clone() {
+        if deadline_ns > 0 && std.time.wall_ns() >= deadline_ns {
+            truncated = true
+            break
+        }
+        if cand.path == "/" || cand.path == home || roots.contains(cand.path) {
+            ProgressReporter.note_scanned(mut reporter, 0u64, .Some(ScourPaths.parent(cand.path)))
+            continue
+        }
+        if cand.category == .TimeMachineSnapshot {
+            let snap_name = ScourPaths.basename(cand.path)
+            let (parsed_epoch, date_known, rfc) = tm_parse_date(snap_name.clone())
+            let age_days: i64 = -1
+            match parsed_epoch {
+                .Some(e) => {
+                    let sec = now - e
+                    age_days = if sec < 0 { 0i64 } else { sec / 86400i64 }
+                }
+                .None => (),
+            }
+            match older_than {
+                .Some(explicit) if explicit > 0 => {
+                    if age_days < 0 || age_days < explicit {
+                        ProgressReporter.note_scanned(mut reporter, 0u64, .Some(ScourPaths.parent(cand.path)))
+                        continue
+                    }
+                }
+                _ => (),
+            }
+            let threshold = age_threshold(cand.category, older_than, config.clone(), fresh_build_days)
+            let (safe, reason) = SafetyEvaluator.evaluate(mut evaluator, cand.path.clone(), cand.category, age_days, threshold, false)
+            let inside_roots = false
+            for r in roots.clone() {
+                if ScourPaths.is_inside(cand.path, r) { inside_roots = true }
+            }
+            let item = Item.new(cand.path.clone(), cand.category, 0u64, 0u64, age_days, safe, reason, false)
+            item.scope = if inside_roots { "root" } else { "global" }
+            item.report_only = true
+            item.snapshot_name = .Some(snap_name.clone())
+            item.snapshot_date = rfc.clone()
+            item.snapshot_date_known = date_known
+            item.snapshot_size_known = false
+            match (date_known, rfc) {
+                (true, .Some(r)) => item.reason.push(" — snapshot date ${r}, size unknown (tmutil does not attribute size per snapshot; report `unknown` rather than estimating)"),
+                _ => item.reason.push(" — snapshot date unknown, size unknown"),
+            }
+            items.push(item)
+            ProgressReporter.note_scanned(mut reporter, 0u64, .Some(ScourPaths.parent(cand.path)))
+            continue
+        }
+        let stats: WalkStats = if cand.is_symlink {
+            let s = WalkStats.zero()
+            s.bytes = ScourPaths.allocated_bytes(cand.path)
+            s.newest_mtime = ScourPaths.mtime_sec(cand.path)
+            s
+        } else {
+            let coarse = ScourPaths.parent(cand.path)
+            let walked = walk_path(cand.path.clone(), mut reporter, coarse)
+            for e in walked.errors.clone() {
+                errors.push(ScourErrorEntry { path: e.clone(), message: "unreadable during walk" })
+                ProgressReporter.error_event(mut reporter, e.clone(), "unreadable during walk", "size")
+            }
+            ExcludedCollector.add_all(mut excluded_collector, walked.excluded.clone())
+            walked
+        }
+        let age_days: i64 = -1
+        if stats.newest_mtime > 0 {
+            let diff = (now - stats.newest_mtime) / 86400i64
+            age_days = if diff > 0 { diff } else { 0i64 }
+        }
+        if cand.category != .Trash && cand.category != .Installer {
+            match older_than {
+                .Some(explicit) if explicit > 0 => {
+                    if age_days < 0 || age_days < explicit {
+                        ProgressReporter.note_scanned(mut reporter, 0u64, .Some(ScourPaths.parent(cand.path)))
+                        continue
+                    }
+                }
+                _ => (),
+            }
+        }
+        let threshold = age_threshold(cand.category, older_than, config.clone(), fresh_build_days)
+        let (safe, reason) = SafetyEvaluator.evaluate(mut evaluator, cand.path.clone(), cand.category, age_days, threshold, false)
+        let inside_roots = false
+        for r in roots.clone() {
+            if ScourPaths.is_inside(cand.path, r) { inside_roots = true }
+        }
+        let item = Item.new(cand.path.clone(), cand.category, stats.bytes, stats.file_count, age_days, safe, reason, cand.is_symlink)
+        item.scope = if inside_roots { "root" } else { "global" }
+        item.prune_only = cand.category == .PnpmStore
+        item.report_only = category_is_report_only(cand.category)
+        if cand.category == .IosBackup {
+            let (dn, dn_known, bd, bd_known, _err): (Option<str>, bool, Option<str>, bool, Option<str>) = if cand.is_symlink {
+                (Option.None, false, Option.None, false, Option.Some("symlink backup; metadata not read"))
+            } else {
+                ios_parse_info_plist(cand.path.clone())
+            }
+            item.device_name = dn.clone()
+            item.device_name_known = dn_known
+            item.backup_date = bd.clone()
+            item.backup_date_known = bd_known
+            let enrichment = " — iOS backup"
+            match (dn_known, dn) {
+                (true, .Some(d)) => enrichment.push(" device \"${d}\""),
+                _ => enrichment.push(" device unknown"),
+            }
+            match (bd_known, bd) {
+                (true, .Some(d)) => enrichment.push(", date ${d}"),
+                _ => enrichment.push(", date unknown"),
+            }
+            enrichment.push(", size ${stats.bytes} bytes (${stats.file_count} files)")
+            enrichment.push(" — report-only; never auto-deleted")
+            item.reason.push(enrichment)
+        }
+        if cand.category == .Simulator || cand.category == .XctestDevice {
+            item.simulator_evidence = .Some(SimctlOracle.evidence(mut evaluator.sim_oracle, ScourPaths.basename(cand.path), cand.path.clone()))
+        }
+        if cand.category == .BrowserCache {
+            match browser_find(cand.path.clone(), home.clone()) {
+                .Some(loc) => {
+                    item.browser = .Some(loc.browser.clone())
+                    item.browser_running = .Some(browser_is_running(loc.browser.clone(), loc.bundle_id.clone(), mut evaluator.running_apps))
+                }
+                .None => (),
+            }
+        }
+        if cand.category == .Installer {
+            item.installer_type = installer_extension(cand.path.clone())
+        }
+        if cand.category == .OrphanLeftover {
+            match orphan_inference(cand.path.clone(), home.clone()) {
+                .Some(inf) => {
+                    item.owner_app_name = .Some(inf.app_name.clone())
+                    item.owner_bundle_id = inf.bundle_id.clone()
+                    item.match_basis = .Some(if inf.is_bundle_id { "bundle-id" } else { "app-name" })
+                }
+                .None => (),
+            }
+        }
+        let counted: u64 = if contained_candidate_paths.contains(cand.path) { 0u64 } else { stats.bytes }
+        items.push(item.clone())
+        ProgressReporter.note_scanned(mut reporter, counted, .Some(ScourPaths.parent(cand.path)))
+    }
+    ProgressReporter.phase_progress(mut reporter, "size", first_root)
+    items.sort_by({ (a: Item, b: Item) -> std.Ordering => if byte_order_less(a.path, b.path) { .Less } else if a.path == b.path { .Equal } else { .Greater } })
+    mark_contained(mut items)
+    let excluded = ExcludedCollector.all(excluded_collector)
+    (items, errors, excluded, truncated)
+}
+
+pub fn mark_contained(mut items: Vec<Item>) {
+    let paths: Vec<str> = []
+    for it in items.clone() { paths.push(it.path.clone()) }
+    let nearest = nearest_containing_indices(paths)
+    let item_paths = paths.clone()
+    let i: u64 = 0
+    for it in mut items {
+        let ni = nearest[i]
+        if ni >= 0 {
+            it.contained_by = .Some(item_paths[ni.to_u64()].clone())
+        }
+        i = i + 1
+    }
+    apply_containment_safety(mut items)
+}
+
+priv fn containment_root(item: Item, by_path: Map<str, Item>) -> str {
+    let cur_path = item.path.clone()
+    let seen: Set<str> = Set.new()
+    seen.insert(cur_path.clone())
+    loop (round: u64 = 0) {
+        let cur = match by_path.lookup(cur_path.clone()) {
+            .Some(c) => c,
+            .None => break cur_path,
+        }
+        let parent_path = match cur.contained_by {
+            .Some(pp) => pp,
+            .None => break cur_path,
+        }
+        if by_path.lookup(parent_path.clone()).is_none() { break cur_path }
+        if !seen.insert(parent_path.clone()) { break cur_path }
+        cur_path = parent_path
+        continue(round + 1)
+    }
+}
+
+priv fn path_component_distance(a: str, b: str) -> i64 {
+    let ac = a.split("/")
+    let bc = b.split("/")
+    let common: u64 = 0
+    let n = std.num.min(ac.len(), bc.len())
+    loop {
+        if common >= n { break }
+        if ac[common] != bc[common] { break }
+        common = common + 1
+        continue()
+    }
+    (ac.len() - common).to_i64() + (bc.len() - common).to_i64()
+}
+
+/// Containment family rule (#14, fail-closed): a family (item + everything
+/// joined by contained_by) is safe only if every member is safe on its
+/// own merits.
+pub fn apply_containment_safety(mut items: Vec<Item>) {
+    let by_path: Map<str, Item> = Map.new()
+    for it in items.clone() {
+        if by_path.lookup(it.path).is_none() {
+            by_path.insert(it.path.clone(), it.clone())
+        }
+    }
+    let families: Map<str, Vec<i64>> = Map.new()
+    let idx: u64 = 0
+    for it in items.clone() {
+        let root = containment_root(it, by_path)
+        match families.lookup(root.clone()) {
+            .Some(members) => {
+                let m = members.clone()
+                m.push(idx.to_i64())
+                families.insert(root, m)
+            }
+            .None => families.insert(root, [idx.to_i64()]),
+        }
+        idx = idx + 1
+    }
+    let own_safe: Vec<bool> = []
+    let own_reason: Vec<str> = []
+    for it in items.clone() {
+        own_safe.push(it.safe)
+        own_reason.push(it.reason.clone())
+    }
+    for root in families.keys_view() {
+        let members = families.lookup(root.clone()) ?? []
+        let root = root.clone()
+        let any_unsafe = false
+        for m in members.clone() {
+            if !own_safe[m.to_u64()] { any_unsafe = true }
+        }
+        if !any_unsafe { continue }
+        for m in members.clone() {
+            let mi = m.to_u64()
+            if !own_safe[mi] { continue }
+            let blocker: i64 = -1
+            let blocker_dist: i64 = 0
+            for cand in members.clone() {
+                if cand == m { continue }
+                let ci = cand.to_u64()
+                if own_safe[ci] { continue }
+                let d = path_component_distance(items[mi].path.clone(), items[ci].path.clone())
+                if blocker < 0 || d < blocker_dist || (d == blocker_dist && byte_order_less(items[ci].path.clone(), items[blocker.to_u64()].path.clone())) {
+                    blocker = cand
+                    blocker_dist = d
+                }
+            }
+            if blocker < 0 { continue }
+            let bi = blocker.to_u64()
+            let blocker_path = items[bi].path.clone()
+            let blocker_reason = own_reason[bi].clone()
+            let my_path = items[mi].path.clone()
+            items[mi].safe = false
+            if ScourPaths.is_inside(my_path.clone(), blocker_path.clone()) {
+                items[mi].reason = "contained in unsafe item ${blocker_path}: ${blocker_reason}; a contained item is never deleted while its containing item is unsafe"
+            } else if ScourPaths.is_inside(blocker_path.clone(), my_path.clone()) {
+                items[mi].reason = "contains unsafe item ${blocker_path}: ${blocker_reason}; an item is never deleted while an item it contains is unsafe"
+            } else {
+                items[mi].reason = "shares containing item ${root} with unsafe item ${blocker_path}: ${blocker_reason}; nested items are deleted only when every item in the containing item is safe"
+            }
+        }
+    }
+}
+
+pub struct DeleteOutcome {
+    pub deleted: bool,
+    pub verdict: str,
+    pub reason: str,
+    pub disposition: Option<str>,
+    pub trash_path: Option<str>,
+}
+
+/// Move an item to Trash (rename into Trash dir with collision suffix).
+/// Returns Some(dest) on success, None on failure (message via caller).
+/// On a cross-device rename failure (`EXDEV`) in production (no
+/// `SCOUR_TRASH_DIR` seam), falls back to `NSFileManager` via
+/// `scour.NativeTrash` (issue #51); any other failure — and any
+/// native failure — returns None (fail closed, never hard-delete).
+pub fn trash_item(path: str) -> Option<str> needs { scour.Seams, scour.NativeTrash, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
+    let seam_dir = seam_env("SCOUR_TRASH_DIR") ?? ""
+    let seam_gated = !seam_dir.is_empty()
+    let dir = if !seam_dir.is_empty() {
+        ScourPaths.absolutize(seam_dir)
+    } else {
+        "${ScourPaths.home()}/.Trash"
+    }
+    let made = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !made { return .None }
+    let base = ScourPaths.basename(path)
+    let dest = "${dir}/${base}"
+    let n: i64 = 2
+    loop (round: u64 = 0) {
+        if !ScourPaths.exists(dest.clone()) { break round }
+        dest = "${dir}/${base} ${n}"
+        n = n + 1
+        continue(round + 1)
+    }
+    let rename_errno: Option<i32> = try { std.os.rename(path.clone(), dest.clone())?; Option.None } catch { std.os.Errno { code } => Option.Some(code) }
+    match rename_errno {
+        .None => .Some(dest),
+        .Some(code) => trash_fallback(path.clone(), code, seam_gated),
+    }
+}
+
+/// Recursive removal without following symlinks (lstat each entry).
+pub fn remove_entry(path: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let mode = ScourPaths.mode_of(path) & S_IFMT
+    if mode == S_IFDIR {
+        match list_names(path) {
+            .Some(names) => {
+                for name in names {
+                    let child = if path == "/" { "/${name}" } else { "${path}/${name}" }
+                    if !remove_entry(child) { return false }
+                }
+            }
+            .None => return false,
+        }
+        let r = try { std.os.rmdir(path.clone())?; true } catch { std.os.Errno { .. } => false }
+        r
+    } else {
+        let r = try { std.os.unlink(path.clone())?; true } catch { std.os.Errno { .. } => false }
+        r
+    }
+}
+
+pub fn main_worktree_path(worktree: str, git: str) -> Option<str> needs { std.sys.Process } {
+    let r = run_command(git, ["-C", worktree.clone(), "worktree", "list", "--porcelain"], 10.0)
+    if r.timed_out || r.exit_code != 0 { return .None }
+    for line in r.stdout.split("\n") {
+        if line.starts_with("worktree ") {
+            return .Some(line["worktree ".len()..line.len()].clone())
+        }
+    }
+    .None
+}
+
+pub fn delete_item(item: Item, family: Vec<Item>, config: ScourConfig, roots: Vec<str>, include_global: bool, fresh_build_days: i64, explicit_older: Option<i64>, git: Option<str>, permanent: bool, mut errors: Vec<ScourErrorEntry>) -> DeleteOutcome needs { scour.Seams, scour.ParentPid, scour.RunningBundleIds, scour.NativeTrash, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if category_is_report_only(item.category) || item.report_only {
+        let reason = "report-only category ${category_id(item.category)}: never deleted by scour (no --apply path exists)"
+        errors.push(ScourErrorEntry { path: item.path.clone(), message: reason.clone() })
+        return DeleteOutcome { deleted: false, verdict: "skipped_unsafe", reason, disposition: .None, trash_path: .None }
+    }
+    let home = ScourPaths.home()
+    let evaluator = SafetyEvaluator.new(home.clone(), roots.clone(), config.protected_paths.clone(), config.scratch_dirs.clone(), include_global, git.clone(), config.simulator_days, config.xctest_device_days)
+    let threshold = age_threshold(item.category, explicit_older, config.clone(), fresh_build_days)
+    let (safe, reason) = SafetyEvaluator.evaluate(mut evaluator, item.path.clone(), item.category, item.age_days, threshold, true)
+    if !safe {
+        errors.push(ScourErrorEntry { path: item.path.clone(), message: "skipped at deletion time: ${reason}" })
+        return DeleteOutcome { deleted: false, verdict: "skipped_unsafe", reason: reason.clone(), disposition: .None, trash_path: .None }
+    }
+    for member in family.clone() {
+        if member.path == item.path { continue }
+        let member_threshold = age_threshold(member.category, explicit_older, config.clone(), fresh_build_days)
+        let (member_safe, member_reason) = SafetyEvaluator.evaluate(mut evaluator, member.path.clone(), member.category, member.age_days, member_threshold, true)
+        if !member_safe {
+            let family_reason = "nested item ${member.path} is unsafe at deletion time: ${member_reason}; nested items are deleted only when every item in the containing item is safe"
+            errors.push(ScourErrorEntry { path: item.path.clone(), message: "skipped at deletion time: ${family_reason}" })
+            return DeleteOutcome { deleted: false, verdict: "skipped_unsafe", reason: family_reason, disposition: .None, trash_path: .None }
+        }
+    }
+    if item.category == .GitWorktree {
+        match git.clone() {
+            .Some(git_str) => {
+                match main_worktree_path(item.path.clone(), git_str.clone()) {
+                    .Some(main) => {
+                        let r = run_command(git_str, ["-C", main, "worktree", "remove", item.path.clone()], 10.0)
+                        if !r.timed_out && r.exit_code == 0 && !ScourPaths.exists(item.path.clone()) {
+                            return DeleteOutcome { deleted: true, verdict: "deleted", reason: "", disposition: .Some("worktree-removed"), trash_path: .None }
+                        }
+                        errors.push(ScourErrorEntry { path: item.path.clone(), message: "git worktree remove failed" })
+                        return DeleteOutcome { deleted: false, verdict: "failed", reason: "git worktree remove failed", disposition: .None, trash_path: .None }
+                    }
+                    .None => (),
+                }
+            }
+            .None => (),
+        }
+    }
+    if item.category == .Simulator || item.category == .XctestDevice {
+        let udid = ScourPaths.basename(item.path)
+        let r = simctl_run(["delete", udid.clone()], 120.0)
+        if !r.timed_out && r.exit_code == 0 && !ScourPaths.exists(item.path.clone()) {
+            return DeleteOutcome { deleted: true, verdict: "deleted", reason: "", disposition: .Some("simulator-deleted"), trash_path: .None }
+        }
+        let msg = "simctl delete ${udid} failed"
+        errors.push(ScourErrorEntry { path: item.path.clone(), message: msg.clone() })
+        return DeleteOutcome { deleted: false, verdict: "failed", reason: msg, disposition: .None, trash_path: .None }
+    }
+    let hard_delete = permanent || item.category == .Trash
+    if hard_delete {
+        if remove_entry(item.path.clone()) && !ScourPaths.exists(item.path.clone()) {
+            return DeleteOutcome { deleted: true, verdict: "deleted", reason: "", disposition: .Some("deleted"), trash_path: .None }
+        }
+        if !ScourPaths.exists(item.path.clone()) {
+            return DeleteOutcome { deleted: true, verdict: "deleted", reason: "", disposition: .Some("deleted"), trash_path: .None }
+        }
+        errors.push(ScourErrorEntry { path: item.path.clone(), message: "delete failed: item still exists after removal attempt" })
+        return DeleteOutcome { deleted: false, verdict: "failed", reason: "item still exists after removal attempt", disposition: .None, trash_path: .None }
+    }
+    match trash_item(item.path.clone()) {
+        .Some(dest) => {
+            if !ScourPaths.exists(item.path.clone()) {
+                return DeleteOutcome { deleted: true, verdict: "trashed", reason: "", disposition: .Some("trashed"), trash_path: .Some(dest) }
+            }
+            errors.push(ScourErrorEntry { path: item.path.clone(), message: "delete failed: item still exists after removal attempt" })
+            DeleteOutcome { deleted: false, verdict: "failed", reason: "item still exists after removal attempt", disposition: .None, trash_path: .None }
+        }
+        .None => {
+            let msg = "delete failed: cannot move item to Trash"
+            errors.push(ScourErrorEntry { path: item.path.clone(), message: msg.clone() })
+            DeleteOutcome { deleted: false, verdict: "failed", reason: msg, disposition: .None, trash_path: .None }
+        }
+    }
+}
+
+pub fn human_scan(command: str, mode: str, items: Vec<Item>, errors: Vec<ScourErrorEntry>, excluded: Vec<ExcludedPath>) -> str {
+    let lines: Vec<str> = []
+    lines.push("scour ${command} (${mode})")
+    for scope in ["root", "global"] {
+        let scoped: Vec<Item> = []
+        for it in items.clone() {
+            if it.scope == scope { scoped.push(it.clone()) }
+        }
+        if scoped.is_empty() { continue }
+        lines.push("== scope: ${scope} ==")
+        for item in scoped {
+            let mark = if item.safe { "safe  " } else { "unsafe" }
+            let suffix = ""
+            match item.deleted {
+                .Some(false) => suffix.push(" not-deleted"),
+                .Some(true) => {
+                    if item.disposition == .Some("trashed") {
+                        suffix.push(" trashed (recoverable; not freed until Trash is emptied)")
+                    } else {
+                        suffix.push(" deleted")
+                    }
+                }
+                .None => (),
+            }
+            match item.contained_by {
+                .Some(cb) => suffix.push(" (contained in ${cb}; not counted separately)"),
+                .None => (),
+            }
+            let age_text = if item.age_days < 0 { "age-unknown" } else { "${item.age_days}d ago" }
+            let extra = ""
+            if item.category == .IosBackup {
+                match (item.device_name_known, item.device_name.clone()) {
+                    (true, .Some(dn)) => extra.push(" device=\"${dn}\""),
+                    _ => extra.push(" device=unknown"),
+                }
+                match (item.backup_date_known, item.backup_date.clone()) {
+                    (true, .Some(bd)) => extra.push(" date=${bd}"),
+                    _ => extra.push(" date=unknown"),
+                }
+            }
+            if item.category == .TimeMachineSnapshot {
+                match (item.snapshot_date_known, item.snapshot_date.clone()) {
+                    (true, .Some(sd)) => extra.push(" snapshot_date=${sd}"),
+                    _ => extra.push(" snapshot_date=unknown"),
+                }
+                if item.snapshot_size_known { extra.push(" size_known") } else { extra.push(" size=unknown") }
+            }
+            if item.category == .OrphanLeftover {
+                let owner = item.owner_app_name ?? "unknown"
+                let bid = item.owner_bundle_id ?? "none"
+                let basis = item.match_basis ?? "unknown"
+                suffix.push(" (owner=${owner}, bundle_id=${bid}, match_basis=${basis})")
+            }
+            lines.push("${mark} ${category_id(item.category)}\t${human_bytes(item.bytes)}\t${item.file_count} files\t${age_text}\t${item.path}\t— ${item.reason}${extra}${suffix}")
+        }
+    }
+    let counted: Vec<Item> = []
+    for it in items.clone() {
+        if it.contained_by.is_none() { counted.push(it.clone()) }
+    }
+    let total: u64 = 0
+    let reclaimable: u64 = 0
+    for it in counted.clone() {
+        total = total + it.bytes
+        if it.safe { reclaimable = reclaimable + it.bytes }
+    }
+    let counts = summary_counts(items.clone())
+    let totals_line = "${items.len()} items (${counted.len()} counted, ${items.len() - counted.len()} contained), ${human_bytes(total)} total, ${human_bytes(reclaimable)} reclaimable, ${human_bytes(counts.3)} freed"
+    if counts.4 > 0 {
+        totals_line.push(", ${human_bytes(counts.4)} trashed (recoverable; not freed until Trash is emptied)")
+    }
+    lines.push(totals_line)
+    for item in items.clone() {
+        if item.prune_only {
+            lines.push("pnpm store: ${human_bytes(item.bytes)} at ${item.path} — prune-only via `pnpm store prune`; reclaimable is prune-bounded/unknown and is not counted as reclaimable")
+        }
+    }
+    let ios_items: Vec<Item> = []
+    for it in counted.clone() {
+        if it.category == .IosBackup { ios_items.push(it.clone()) }
+    }
+    if !ios_items.is_empty() {
+        let by_device: Map<str, (i64, u64)> = Map.new()
+        let overall: u64 = 0
+        for it in ios_items.clone() {
+            let dev = if it.device_name_known {
+                match it.device_name.clone() { .Some(d) => d, .None => "unknown" }
+            } else { "unknown" }
+            match by_device.lookup(dev.clone()) {
+                .Some(e) => by_device.insert(dev.clone(), (e.0 + 1, e.1 + it.bytes)),
+                .None => by_device.insert(dev.clone(), (1i64, it.bytes)),
+            }
+            overall = overall + it.bytes
+        }
+        lines.push("iOS backups: ${ios_items.len()} backups, ${human_bytes(overall)} total (report-only; never auto-deleted)")
+        let devs: Vec<str> = []
+        for k in by_device.keys_view() { devs.push(k.clone()) }
+        devs.sort_by({ (a: str, b: str) -> std.Ordering => if byte_order_less(a, b) { .Less } else if a == b { .Equal } else { .Greater } })
+        for dev in devs {
+            let e = by_device.lookup(dev.clone()) ?? (0i64, 0u64)
+            lines.push("  device \"${dev}\": ${e.0} backups, ${human_bytes(e.1)}")
+        }
+        lines.push("  To remove, delete in Finder or run `rm -rf \"~/Library/Application Support/MobileSync/Backup/<UDID>\"` (not executed by scour)")
+    }
+    let tm_items: Vec<Item> = []
+    for it in counted.clone() {
+        if it.category == .TimeMachineSnapshot { tm_items.push(it.clone()) }
+    }
+    if !tm_items.is_empty() {
+        let total_b: u64 = 0
+        let known_b: u64 = 0
+        let unknown_count: u64 = 0
+        for it in tm_items.clone() {
+            total_b = total_b + it.bytes
+            if it.snapshot_size_known { known_b = known_b + it.bytes } else { unknown_count = unknown_count + 1 }
+        }
+        lines.push("Time Machine snapshots: ${tm_items.len()} snapshots, ${human_bytes(total_b)} counted (size ${unknown_count} unknown — tmutil does not attribute size per snapshot; report `unknown` rather than estimating)")
+        lines.push("  total footprint where determinable: ${human_bytes(known_b)} known, ${unknown_count} snapshots size unknown")
+        lines.push("  To thin (requires privilege, not executed by scour): `sudo tmutil thinlocalsnapshots / 1000000000 4` or `sudo tmutil deletelocalsnapshots <date>`")
+    }
+    for item in items.clone() {
+        if item.report_only && item.category != .IosBackup && item.category != .TimeMachineSnapshot {
+            lines.push("report-only ${category_id(item.category)}: ${item.path} — ${item.reason}")
+        }
+    }
+    if !excluded.is_empty() {
+        lines.push("== excluded mounted/phantom paths (not walked, not counted in totals) ==")
+        for ex in excluded {
+            lines.push("excluded\t${ex.path}\t— ${ex.reason}")
+        }
+    }
+    for e in errors {
+        lines.push("error: ${e.path}: ${e.message}")
+    }
+    join_strs(lines, "\n")
+}
+
+pub fn run_doctor(json: bool, config_path: str) -> u8 needs { scour.Seams, scour.NativeStatus, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let home = ScourPaths.home()
+    let config_detail = ""
+    let config_status = "ok"
+    let config_exists = ScourPaths.exists(config_path)
+    let cfg_load: Option<ScourConfig> = try { .Some(ScourConfig.load(config_path.clone())?) } catch {
+        ConfigError { message } => {
+            config_status = "fail"
+            config_detail = message.clone()
+            Option.None
+        }
+    }
+    let config = ScourConfig.defaults(home.clone())
+    match cfg_load {
+        .Some(c) => {
+            config = c
+            config_detail = if config_exists {
+                "${config_path} loaded, ${config.protected_paths.len()} protected paths"
+            } else {
+                "no config file at ${config_path}; defaults used"
+            }
+            if config.protected_paths.is_empty() {
+                config_status = "warn"
+                config_detail.push("; WARNING: protected list is empty — no paths are protected from deletion")
+            }
+        }
+        .None => (),
+    }
+    let checks: Vec<DoctorCheck> = []
+    checks.push(DoctorCheck { name: "config", status: config_status.clone(), detail: config_detail.clone() })
+
+    match find_git() {
+        .Some(git) => {
+            let r = run_command(git.clone(), ["--version"], 5.0)
+            let first = r.stdout.split("\n")[0].clone()
+            let first_text = if first.is_empty() { "git" } else { first }
+            checks.push(DoctorCheck { name: "git", status: if r.exit_code == 0 { "ok" } else { "fail" }, detail: "${first_text} found at ${git}" })
+        }
+        .None => checks.push(DoctorCheck { name: "git", status: "fail", detail: "git not found in PATH; git-guarded items will be treated as unsafe" }),
+    }
+
+    let library_paths = ["${home}/Library", "${home}/Library/Developer/Xcode/DerivedData", "${home}/Library/Caches"]
+    let unreadable: Vec<str> = []
+    let any_library_exists = false
+    for p in library_paths {
+        if ScourPaths.exists(p) {
+            any_library_exists = true
+            match list_names(p) {
+                .Some(_) => (),
+                .None => unreadable.push(p.clone()),
+            }
+        }
+    }
+    if unreadable.is_empty() && any_library_exists {
+        checks.push(DoctorCheck { name: "full-disk-access", status: "ok", detail: "Library paths readable (shallow check: top-level listings only; deeper TCC denials may still block scans — per-path errors will be reported during scan)" })
+    } else if !ScourPaths.exists("${home}/Library") {
+        checks.push(DoctorCheck { name: "full-disk-access", status: "warn", detail: "no Library directory under ${home} (shallow check: top-level listings only)" })
+    } else {
+        checks.push(DoctorCheck { name: "full-disk-access", status: "warn", detail: "some Library paths unreadable: ${join_strs(unreadable, ", ")} (shallow check: top-level listings only)" })
+    }
+
+    match native_volume("/") {
+        .Some(v) => {
+            let free_gib = v.free_bytes.to_f64() / 1073741824.0
+            let detail = "${std.text.fmt_f64_fixed(free_gib, 2u64)} GiB free on /"
+            checks.push(DoctorCheck { name: "disk-free", status: if free_gib >= 1.0 { "ok" } else { "warn" }, detail })
+        }
+        .None => checks.push(DoctorCheck { name: "disk-free", status: "warn", detail: "could not determine free disk space" }),
+    }
+
+    let known = [
+        "${home}/Library/Developer/Xcode/DerivedData",
+        "${home}/Library/Caches/Homebrew",
+        "${home}/.cargo/registry/cache",
+        "${home}/.npm/_cacache",
+        "${home}/Library/pnpm/store",
+        "${home}/.cache/uv",
+        "${home}/Library/Caches/pip",
+        "${home}/Library/Application Support/MobileSync/Backup",
+        "${home}/Library/Developer/CoreSimulator/Devices",
+        "${home}/Library/Developer/Xcode/iOS DeviceSupport",
+        "${home}/.gradle/caches",
+        "${home}/.m2/repository",
+        "${home}/.bun/install/cache",
+        "${home}/Library/Caches",
+        "${home}/Library/Logs",
+    ]
+    let present: u64 = 0
+    for k in known {
+        if ScourPaths.exists(k) { present = present + 1 }
+    }
+    checks.push(DoctorCheck { name: "category-locations", status: if present > 0 { "ok" } else { "warn" }, detail: "${present} of ${known.len()} known cache/DerivedData locations present under ${home}" })
+
+    if simctl_available() {
+        checks.push(DoctorCheck { name: "simulator", status: "ok", detail: "simctl available; simulator/xctest-device categories are opt-in (--category + --include-global-caches) and require known Shutdown state past the recency threshold" })
+    } else {
+        checks.push(DoctorCheck { name: "simulator", status: "warn", detail: "simctl unavailable; simulator devices are reported with unknown state and are never safe (fail-closed)" })
+    }
+
+    let backup_root = ios_backup_root(home.clone())
+    if ScourPaths.exists(backup_root.clone()) {
+        match list_names(backup_root.clone()) {
+            .Some(names) => {
+                let count: u64 = 0
+                for n in names {
+                    if !n.starts_with(".") { count = count + 1 }
+                }
+                checks.push(DoctorCheck { name: "ios-backup", status: "ok", detail: "iOS backups: ${count} backups under ${backup_root} (report-only; never auto-deleted; see `scour scan --category ios-backup --include-global-caches --json`)" })
+            }
+            .None => checks.push(DoctorCheck { name: "ios-backup", status: "warn", detail: "iOS backup location ${backup_root} present but unreadable" }),
+        }
+    } else {
+        checks.push(DoctorCheck { name: "ios-backup", status: "ok", detail: "iOS backups: none found under ${backup_root} (report-only)" })
+    }
+    match find_tmutil() {
+        .Some(tmutil) => {
+            let (names, err) = tm_list_snapshots(tmutil.clone())
+            match err {
+                .Some(e) => checks.push(DoctorCheck { name: "time-machine-snapshot", status: "warn", detail: "tmutil found at ${tmutil} but listlocalsnapshots failed: ${e} (report-only)" }),
+                .None => checks.push(DoctorCheck { name: "time-machine-snapshot", status: "ok", detail: "Time Machine snapshots: ${names.len()} local snapshots via tmutil (report-only; thin via `sudo tmutil thinlocalsnapshots / …`; see `scour scan --category time-machine-snapshot --include-global-caches --json`) — sizes unknown, not estimated" }),
+            }
+        }
+        .None => {
+            match seam_env("SCOUR_FAKE_TMUTIL_OUTPUT") {
+                .Some(_) => checks.push(DoctorCheck { name: "time-machine-snapshot", status: "ok", detail: "Time Machine snapshots: fake tmutil output via SCOUR_FAKE_TMUTIL_OUTPUT (report-only test fixture)" }),
+                .None => checks.push(DoctorCheck { name: "time-machine-snapshot", status: "warn", detail: "tmutil not found; Time Machine snapshot discovery unavailable (report-only; install Xcode Command Line Tools or ensure /usr/bin/tmutil is executable)" }),
+            }
+        }
+    }
+
+    if json {
+        print_stdout(doctor_json(checks.clone(), []))
+    } else {
+        let out = "scour doctor\n"
+        for c in checks.clone() {
+            out.push("${c.status}\t${c.name}\t${c.detail}\n")
+        }
+        if config_status == "fail" {
+            out.push("error: ${config_detail}\n")
+        }
+        let trimmed = out[0u64..out.len() - 1].clone()
+        print_stdout(trimmed)
+    }
+    let any_fail = false
+    for c in checks {
+        if c.status == "fail" { any_fail = true }
+    }
+    if any_fail { 1u8 } else { 0u8 }
+}
+
+pub fn run_all(args: Vec<str>) -> u8 needs { scour.Seams, scour.ParentPid, scour.RunningBundleIds, scour.NativeTrash, scour.NativeStatus, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let opts = parse_args(args)
+    let home = ScourPaths.home()
+    let config_path = match opts.config_path.clone() {
+        .Some(cp) => ScourPaths.absolutize(cp),
+        .None => "${home}/.config/scour/config.toml",
+    }
+
+    if opts.command == "doctor" {
+        return run_doctor(opts.json, config_path)
+    }
+    if opts.command == "analyze" {
+        let target: Option<str> = if !opts.analyze_targets.is_empty() {
+            .Some(opts.analyze_targets[0].clone())
+        } else if !opts.roots_arg.is_empty() {
+            .Some(opts.roots_arg[0].clone())
+        } else {
+            .None
+        }
+        let top = match opts.top { .Some(t) => t, .None => 10i64 }
+        let depth = match opts.max_depth { .Some(dv) => dv, .None => 3i64 }
+        return run_analyze(opts.json, target, top, depth, config_path)
+    }
+
+    // Load config (exit 2 on error) for status/optimize/scan/clean.
+    let config_opt: Option<ScourConfig> = try { .Some(ScourConfig.load(config_path.clone())?) } catch {
+        ConfigError { message } => {
+            std.sys.Stdio.eprintln("scour: ${message}")
+            Option.None
+        }
+    }
+    let config = match config_opt {
+        .Some(c) => c,
+        .None => return 2u8,
+    }
+
+    if opts.command == "status" {
+        return run_status(opts.json, config, find_git())
+    }
+    if opts.command == "optimize" {
+        match opts.optimize_task.clone() {
+            .Some(task_name) => return run_optimize(task_name, opts.json, opts.apply, config),
+            .None => return 0u8,
+        }
+    }
+
+    let roots: Vec<str> = if opts.roots_arg.is_empty() {
+        config.roots.clone()
+    } else {
+        let rs: Vec<str> = []
+        for r in opts.roots_arg.clone() { rs.push(ScourPaths.absolutize(r)) }
+        rs
+    }
+    let enabled: Vec<Category> = if opts.has_category_arg {
+        let wanted: Set<str> = Set.new()
+        for c in opts.categories_arg.clone() { wanted.insert(c.clone()) }
+        let out: Vec<Category> = []
+        for c in all_categories() {
+            if wanted.contains(category_id(c)) { out.push(c) }
+        }
+        out
+    } else {
+        enabled_categories_from_config(config.clone())
+    }
+    let git = find_git()
+    let root_covers_home = false
+    for r in roots.clone() {
+        if ScourPaths.is_inside(home.clone(), r) { root_covers_home = true }
+    }
+    let effective_include_global = opts.include_global_caches || config.include_global_caches || root_covers_home
+    let effective_fresh: i64 = match opts.fresh_build_days { .Some(f) => f, .None => config.fresh_build_days }
+
+    // Selection parsed before any discovery/deletion (exit 2 malformed).
+    let selection_opt: Option<Option<Selection>> = try { .Some(Selection.load(opts.selection_file.clone(), opts.selection_paths.clone())?) } catch {
+        SelectionError { message } => {
+            std.sys.Stdio.eprintln("scour: ${message}")
+            Option.None
+        }
+    }
+    let selection: Option<Selection> = match selection_opt {
+        .Some(s) => s,
+        .None => return 2u8,
+    }
+
+    let mode = if opts.command == "scan" { "report" } else if opts.apply { "apply" } else { "dry-run" }
+    let reporter = ProgressReporter.new(opts.progress, opts.command.clone(), mode.clone())
+    let (items, errors, excluded_paths, _trunc) = collect_items(
+        roots.clone(), enabled.clone(), config.clone(), git.clone(),
+        effective_include_global, effective_fresh, opts.older_than, 0i64, mut reporter,
+    )
+
+    let unknown_selected_paths: Vec<str> = []
+    match selection.clone() {
+        .Some(sel) => {
+            let item_path_set: Set<str> = Set.new()
+            for idx in 0..items.len() {
+                let norm = ScourPaths.normalize(items[idx].path.clone())
+                item_path_set.insert(norm.clone())
+                let by_path = sel.path_set.contains(norm)
+                let by_category = sel.categories.contains(items[idx].category)
+                items[idx].path_selected = by_path
+                items[idx].selected = .Some(by_path || (by_category && items[idx].safe))
+            }
+            for p in sel.paths.clone() {
+                if !item_path_set.contains(ScourPaths.normalize(p.clone())) {
+                    unknown_selected_paths.push(p.clone())
+                }
+            }
+        }
+        .None => (),
+    }
+
+    if opts.command == "clean" && opts.apply {
+        let delete_total: i64 = match selection.clone() {
+            .Some(_) => {
+                let n: i64 = 0
+                for it in items.clone() {
+                    if it.selected == .Some(true) { n = n + 1 }
+                }
+                n
+            }
+            .None => {
+                let n: i64 = 0
+                for it in items.clone() {
+                    if it.safe { n = n + 1 }
+                }
+                n
+            }
+        }
+        ProgressReporter.set_delete_total(mut reporter, delete_total)
+        let deleted_by_path: Map<str, bool> = Map.new()
+        let disposition_by_path: Map<str, str> = Map.new()
+        let trash_path_by_path: Map<str, str> = Map.new()
+        let items_by_path: Map<str, Item> = Map.new()
+        for it in items.clone() {
+            if items_by_path.lookup(it.path).is_none() {
+                items_by_path.insert(it.path.clone(), it.clone())
+            }
+        }
+        let family_by_root: Map<str, Vec<Item>> = Map.new()
+        for it in items.clone() {
+            let root_key = containment_root_family(it, items_by_path)
+            match family_by_root.lookup(root_key.clone()) {
+                .Some(members) => {
+                    let mm = members.clone()
+                    mm.push(it.clone())
+                    family_by_root.insert(root_key, mm)
+                }
+                .None => family_by_root.insert(root_key, [it.clone()]),
+            }
+        }
+        let ordered_indices: Vec<u64> = []
+        for idx in 0..items.len() {
+            if items[idx].contained_by.is_none() { ordered_indices.push(idx) }
+        }
+        for idx in 0..items.len() {
+            if items[idx].contained_by.is_some() { ordered_indices.push(idx) }
+        }
+        for idx in ordered_indices {
+            let item = items[idx].clone()
+            let is_contained = item.contained_by.is_some()
+            if is_contained {
+                let ancestor = item.contained_by.clone()
+                match ancestor {
+                    .Some(anc) => {
+                        if deleted_by_path.lookup(anc.clone()) == .Some(true) {
+                            items[idx].deleted = .Some(true)
+                            let disp = disposition_by_path.lookup(anc.clone())
+                            items[idx].disposition = disp.clone()
+                            let tp = trash_path_by_path.lookup(anc.clone())
+                            items[idx].trash_path = tp.clone()
+                            ProgressReporter.item_delete_started(mut reporter, item.clone())
+                            if disp == .Some("trashed") {
+                                ProgressReporter.item_trashed(mut reporter, item.clone(), 0u64, tp.clone())
+                            } else {
+                                ProgressReporter.item_deleted(mut reporter, item.clone(), 0u64)
+                            }
+                            deleted_by_path.insert(item.path.clone(), true)
+                            match disp {
+                                .Some(d) => disposition_by_path.insert(item.path.clone(), d),
+                                .None => (),
+                            }
+                            match tp {
+                                .Some(t) => trash_path_by_path.insert(item.path.clone(), t),
+                                .None => (),
+                            }
+                            continue
+                        }
+                    }
+                    .None => (),
+                }
+            }
+            match selection.clone() {
+                .Some(_) => {
+                    if item.selected != .Some(true) {
+                        items[idx].deleted = .Some(false)
+                        deleted_by_path.insert(item.path.clone(), false)
+                        continue
+                    }
+                    if !item.safe {
+                        errors.push(ScourErrorEntry { path: item.path.clone(), message: "selected item refused (unsafe): ${item.reason}" })
+                        ProgressReporter.item_skipped_unsafe_item(mut reporter, item.clone(), item.reason.clone())
+                        items[idx].deleted = .Some(false)
+                        deleted_by_path.insert(item.path.clone(), false)
+                        continue
+                    }
+                }
+                .None => {
+                    if !item.safe {
+                        items[idx].deleted = .Some(false)
+                        deleted_by_path.insert(item.path.clone(), false)
+                        continue
+                    }
+                }
+            }
+            ProgressReporter.item_delete_started(mut reporter, item.clone())
+            let family_key = containment_root_family(item.clone(), items_by_path)
+            let family = family_by_root.lookup(family_key) ?? [item.clone()]
+            let outcome = delete_item(item.clone(), family, config.clone(), roots.clone(), effective_include_global, effective_fresh, opts.older_than, git.clone(), opts.permanent, mut errors)
+            items[idx].deleted = .Some(outcome.deleted)
+            items[idx].disposition = outcome.disposition.clone()
+            items[idx].trash_path = outcome.trash_path.clone()
+            deleted_by_path.insert(item.path.clone(), outcome.deleted)
+            match outcome.disposition.clone() {
+                .Some(d) => disposition_by_path.insert(item.path.clone(), d),
+                .None => (),
+            }
+            match outcome.trash_path.clone() {
+                .Some(t) => trash_path_by_path.insert(item.path.clone(), t),
+                .None => (),
+            }
+            match outcome.verdict.clone() {
+                "trashed" => ProgressReporter.item_trashed(mut reporter, item.clone(), item.bytes, outcome.trash_path.clone()),
+                "deleted" => ProgressReporter.item_deleted(mut reporter, item.clone(), item.bytes),
+                "failed" => ProgressReporter.item_delete_failed(mut reporter, item.clone(), outcome.reason.clone()),
+                "skipped_unsafe" => ProgressReporter.item_skipped_unsafe_item(mut reporter, item.clone(), outcome.reason.clone()),
+                _ => (),
+            }
+        }
+        match selection.clone() {
+            .Some(_) => {
+                let sorted_unknown = unknown_selected_paths.clone()
+                sorted_unknown.sort_by({ (a: str, b: str) -> std.Ordering => if byte_order_less(a, b) { .Less } else if a == b { .Equal } else { .Greater } })
+                for p in sorted_unknown {
+                    let reason = "selected path was not discovered as a candidate (unknown, unsafe, or outside scope); refused"
+                    errors.push(ScourErrorEntry { path: p.clone(), message: reason.clone() })
+                    ProgressReporter.item_skipped_unsafe(mut reporter, p.clone(), .None, 0u64, reason)
+                }
+            }
+            .None => (),
+        }
+    }
+
+    if selection.is_some() && mode == "dry-run" {
+        for item in items.clone() {
+            if item.path_selected && !item.safe {
+                errors.push(ScourErrorEntry { path: item.path.clone(), message: "selected item refused (unsafe): ${item.reason}" })
+            }
+        }
+        let sorted_unknown = unknown_selected_paths.clone()
+        sorted_unknown.sort_by({ (a: str, b: str) -> std.Ordering => if byte_order_less(a, b) { .Less } else if a == b { .Equal } else { .Greater } })
+        for p in sorted_unknown {
+            errors.push(ScourErrorEntry { path: p.clone(), message: "selected path was not discovered as a candidate (unknown, unsafe, or outside scope); refused" })
+        }
+    }
+
+    let deleted_count: i64 = 0
+    for it in items.clone() {
+        if it.deleted == .Some(true) { deleted_count = deleted_count + 1 }
+    }
+    ProgressReporter.finish(mut reporter, items.clone(), deleted_count)
+
+    let older_days: i64 = match opts.older_than { .Some(v) => v, .None => 0i64 }
+    if opts.json {
+        let text = scan_json(opts.command.clone(), mode.clone(), roots.clone(), enabled.clone(), older_days, effective_include_global, items.clone(), errors.clone(), selection.clone(), excluded_paths.clone(), opts.permanent)
+        print_stdout(text)
+    } else {
+        print_stdout(human_scan(opts.command.clone(), mode.clone(), items.clone(), errors.clone(), excluded_paths.clone()))
+    }
+    if errors.is_empty() { 0u8 } else { 1u8 }
+}
+
+priv fn containment_root_family(item: Item, by_path: Map<str, Item>) -> str {
+    let cur_path = item.path.clone()
+    match by_path.lookup(cur_path.clone()) {
+        .Some(_) => (),
+        .None => return cur_path,
+    }
+    let seen: Set<str> = Set.new()
+    seen.insert(cur_path.clone())
+    loop (round: u64 = 0) {
+        let cur = match by_path.lookup(cur_path.clone()) {
+            .Some(c) => c,
+            .None => break cur_path,
+        }
+        let parent_path = match cur.contained_by.clone() {
+            .Some(pp) => pp,
+            .None => break cur_path,
+        }
+        if by_path.lookup(parent_path.clone()).is_none() { break cur_path }
+        if !seen.insert(parent_path.clone()) { break cur_path }
+        cur_path = parent_path.clone()
+        continue(round + 1)
+    }
+}
+
+/// Production entry: seam layer is Empty (env overrides ignored).
+/// ParentPid.Native, RunningBundleIds.Native, and NativeTrash.System
+/// are provided here only (never in the fixture entry); main
+/// deliberately does not list those services in its needs.
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.FsSys, scour.Seams } {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, scour.ParentPid.Native, scour.ObjCRt, scour.RunningBundleIds.Native, scour.NativeTrash.System, scour.NativeStatus.Native } {
+        run_all(std.os.args())
+    }
+}

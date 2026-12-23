@@ -195,3 +195,113 @@ the SPEC must be amended first:
 9. **Argument parsing** is hand-rolled (no ArgumentParser dependency) so the
    package builds offline with zero external dependencies; exit-code and
    unknown-flag/category semantics match SPEC.
+
+## Blood v2 head-to-head (2026-12-22, Phase 2)
+
+Blood 0.0.19 port in `implementations/blood/` (pure Blood, no C++ walker,
+`std.os.lstat` blocks accounting, sequential walk + sequential git
+prewarm). Same fixture, machine, and harness as above (Apple M1 Max,
+macOS 27.0.1, medium fixture regenerated 2026-12-22: 136,400 generated
+files). Warm cache, 10 runs, built-in timing loop (no hyperfine here):
+
+| Benchmark | Swift v1 (min/med/mean) | Blood v2 (min/med/mean) | Notes |
+|---|---|---|---|
+| `scour scan --json --include-global-caches` | 1057.7 / 1091.5 / 1089.3 ms | 1475.4 / 1667.6 / 1749.9 ms | Blood ~1.4× slower |
+| `scour --version` (cold start) | 9.1 / 9.6 / 9.6 ms | 6.8 / 7.3 / 7.3 ms | Blood faster |
+| `du -s` fixture home (baseline) | 294.9 / 301.1 / 301.3 ms | 288.9 / 299.1 / 308.4 ms | same machine state |
+| Peak RSS (one full scan) | 17,448,960 B (~16.6 MiB) | 5,619,712 B (~5.4 MiB) | Blood ~⅓ |
+| Release binary size | 879,016 B | 1,295,960 B | Blood larger (runtime+std) |
+
+Correctness before speed: the Blood binary passes **all 12 contract
+suites** (5,572 checks: main 3721, 05: 307, 06: 190, 07: 322, 08: 676,
+09: 137, 10: 178, 11: 105, 12: 81) against the same fixtures with the
+fixture-seams entry (`scour.Seams.Fixture`, the Blood equivalent of
+Swift's `-DSCOUR_TEST_SEAMS` gate; production ignores `SCOUR_*` env).
+
+Where Blood time goes: profiling with `SCOUR_GIT=/bin/true` showed git
+subprocess time is not the gap; the sequential `lstat` walker (vs the
+C++ `getattrlistbulk` + thread-pool walker) and sequential discovery
+dominate. Known next optimizations, in expected-value order:
+
+1. Parallel walker via `std.tasks` scoped forks (directory-stealing),
+   preserving deterministic output ordering (items are path-sorted;
+   error/excluded lists must be merged deterministically).
+2. `getattrlistbulk` via Blood FFI `extern service` if (1) is not enough.
+3. Parallel git prewarm via `std.sys.run_batch` (small win here;
+   matters more on repo-dense roots, and removes the `status`
+   400 ms-budget flake risk under load).
+
+Ergonomics: Blood engine is ~5,900 LOC of `.blood` in a single package
+with zero dependencies (`blood build --release`, no SwiftPM/C++ toolchain
+steps) vs Swift+C++ two-target build.
+
+## Cold-cache follow-up (2026-12-22, issue #55)
+
+**Status: genuine cold numbers were NOT obtained on this machine — purge is
+unavailable.** The scripted cold path is in place and verified to fail
+loudly; fresh warm hyperfine numbers are recorded below. A cold re-run needs
+a machine/session with passwordless sudo (see blocker).
+
+Tooling changes in `bench/bench.sh` (this issue):
+
+- **hyperfine installed:** `brew install hyperfine` → hyperfine 2.0.0 at
+  `/opt/homebrew/bin/hyperfine`. The hyperfine path now passes
+  `--shell=default` (2.x rejects shell syntax such as `>` redirects
+  otherwise) and parses both the 1.x (`benchmarks[].times`) and 2.x
+  (`results[].measurements[].time_wall_clock`) JSON schemas.
+- **RSS grep portability fix:** the RSS section used `grep -E`, which is
+  bgrep on this machine (`bgrep: error parsing flag -E`). It now resolves
+  `/usr/bin/grep` at runtime and uses portable `-e` patterns
+  (`maximum resident`, `elapsed`); the RSS line prints again (verified).
+- **Cold mode completed:** `BENCH_COLD=1 SCOUR_PURGE=1` already existed for
+  the hyperfine path (`--prepare "sudo purge"`); it is now
+  `sudo -n purge` so it can never block on a password prompt. The built-in
+  fallback timing loop now also purges before each warmup and each timed
+  run (`sudo -n purge`, 30 s timeout, warning on failure). Effectiveness is
+  probed once up front (`sudo -n true`); the scan label reports
+  `(cold)` only when purging is actually in effect, else `(warm)`.
+
+Blocker (precise): on this machine `sudo -n true` fails with
+`sudo: a password is required`, so `sudo purge` cannot run
+non-interactively. A `BENCH_COLD=1 SCOUR_PURGE=1` run therefore prints
+`WARNING: BENCH_COLD=1 but passwordless sudo purge unavailable; running
+WARM` and produces warm numbers — verified for both the hyperfine and
+fallback paths (both completed without hanging, scan labelled `(warm)`).
+No cold numbers are claimed; do not read the cold-request rows below as
+cold-cache data.
+
+Fresh warm hyperfine run (2026-12-22, Blood binary built from
+`implementations/blood` to `/tmp/scour-55`, 1,378,773 bytes; medium fixture
+freshly generated to `/tmp/bench55`: 136,400 generated files, fixture home
+2.8 MiB; Apple M1 Max (10 CPU), macOS 27.0.1, arm64):
+
+```
+BENCH_FIXTURE=/tmp/bench55 BENCH_SCALE=medium BENCH_RUNS=5 \
+  bash bench/bench.sh /tmp/scour-55
+```
+
+| Benchmark | Blood v2 warm (2026-12-22, loop, 10 runs) | Blood v2 warm (this run, hyperfine 2.0.0, 5 runs) |
+|---|---|---|
+| `scour scan --json --include-global-caches` (min/med/mean) | 1475.4 / 1667.6 / 1749.9 ms | 919.5 / 967.1 / 980.0 ms |
+| `scour --version` (min/med/mean) | 6.8 / 7.3 / 7.3 ms | 3.4 / 3.7 / 3.8 ms (hyperfine warns <5 ms timings are approximate) |
+| `du -s` fixture home (min/med/mean) | 288.9 / 299.1 / 308.4 ms | 346.4 / 390.7 / 387.8 ms |
+| Peak RSS (one full scan) | 5,619,712 B (~5.4 MiB) | 6,356,992 B (~6.1 MiB) |
+
+**Read these as indicative only.** The machine was heavily loaded by
+concurrent agents during the runs (`uptime` 1-minute load average 386→445,
+5-minute 139→164 across the recorded set), and run-to-run variance was
+large: an earlier 3-run hyperfine set the same evening measured scan
+min/median/mean 2799.7 / 3535.1 / 3925.3 ms, while the recorded 5-run set
+measured 919.5 / 967.1 / 980.0 ms and a `BENCH_COLD=1` (warm fallback) 3-run
+set measured 792.9 / 898.4 / 876.1 ms. The `du` baseline moved with machine
+state as well. RSS (~6 MiB) and binary size are stable across sets.
+
+To finish issue #55's cold-cache gate, re-run on a quiet machine with
+passwordless sudo:
+
+```
+BENCH_FIXTURE=<medium fixture> BENCH_SCALE=medium BENCH_RUNS=5 \
+  BENCH_COLD=1 SCOUR_PURGE=1 bash bench/bench.sh /path/to/scour
+```
+
+and append the `(cold)` rows alongside the warm table above.

@@ -1,0 +1,270 @@
+namespace scour
+
+pub struct GitVerdict {
+    pub ok: bool,
+    pub reason: str,
+}
+
+pub struct TrackedVerdict {
+    pub clear: bool,
+    pub reason: str,
+}
+
+priv fn git_args(repo: str, tail: Vec<str>) -> Vec<str> {
+    let mut_args: Vec<str> = ["-C", repo.clone()]
+    for a in tail { mut_args.push(a.clone()) }
+    mut_args
+}
+
+priv fn git_run(git: str, repo: str, tail: Vec<str>) -> CommandResult needs { std.sys.Process } {
+    run_command(git, git_args(repo.clone(), tail), 10.0)
+}
+
+/// One git invocation as a `std.sys.Command` (10s budget, stdout captured),
+/// identical to what `git_run` executes sequentially.
+pub fn git_command(git: str, repo: str, tail: Vec<str>) -> std.sys.Command {
+    std.sys.Command {
+        program: git.clone(),
+        args: git_args(repo.clone(), tail),
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 10000000000u64,
+    }
+}
+
+/// The full repo-guard quartet, in `git_evaluate` order: status, stash
+/// list, remote, unpushed rev-list.
+pub fn git_guard_commands(git: str, repo: str) -> Vec<std.sys.Command> {
+    [
+        git_command(git.clone(), repo.clone(), ["status", "--porcelain"]),
+        git_command(git.clone(), repo.clone(), ["stash", "list"]),
+        git_command(git.clone(), repo.clone(), ["remote"]),
+        git_command(git.clone(), repo.clone(), ["rev-list", "--branches", "--not", "--remotes"]),
+    ]
+}
+
+priv fn tracked_tail(relative_path: str) -> Vec<str> {
+    let tail: Vec<str> = ["ls-files", "-z"]
+    if !relative_path.is_empty() {
+        tail.push("--")
+        tail.push(":(icase,literal)${relative_path}")
+    }
+    tail
+}
+
+pub fn git_tracked_command(git: str, repo: str, relative_path: str) -> std.sys.Command {
+    git_command(git.clone(), repo.clone(), tracked_tail(relative_path.clone()))
+}
+
+priv fn untracked_tail(relative_path: str) -> Vec<str> {
+    let tail: Vec<str> = ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
+    if !relative_path.is_empty() {
+        tail.push("--")
+        tail.push(":(icase,literal)${relative_path}")
+    }
+    tail
+}
+
+pub fn git_untracked_command(git: str, repo: str, relative_path: str) -> std.sys.Command {
+    git_command(git.clone(), repo.clone(), untracked_tail(relative_path.clone()))
+}
+
+priv fn trim_nonempty(s: str) -> bool {
+    !s.trim().is_empty()
+}
+
+priv fn git_status_failure(repo: str, r: CommandResult) -> Option<GitVerdict> {
+    if r.timed_out || r.exit_code != 0 {
+        return .Some(GitVerdict { ok: false, reason: "git status failed in ${repo}; failing closed" })
+    }
+    if trim_nonempty(r.stdout) {
+        return .Some(GitVerdict { ok: false, reason: "uncommitted or untracked changes in ${repo}" })
+    }
+    .None
+}
+
+priv fn git_stash_failure(repo: str, r: CommandResult) -> Option<GitVerdict> {
+    if r.timed_out || r.exit_code != 0 {
+        return .Some(GitVerdict { ok: false, reason: "git stash list failed in ${repo}; failing closed" })
+    }
+    if trim_nonempty(r.stdout) {
+        return .Some(GitVerdict { ok: false, reason: "stash entries exist in ${repo}" })
+    }
+    .None
+}
+
+priv fn git_remote_failure(repo: str, r: CommandResult) -> Option<GitVerdict> {
+    if r.timed_out || r.exit_code != 0 {
+        return .Some(GitVerdict { ok: false, reason: "git remote failed in ${repo}; failing closed" })
+    }
+    if !trim_nonempty(r.stdout) {
+        return .Some(GitVerdict { ok: false, reason: "repository ${repo} has no remote; treated as unpushed" })
+    }
+    .None
+}
+
+priv fn git_unpushed_failure(repo: str, r: CommandResult) -> Option<GitVerdict> {
+    if r.timed_out || r.exit_code != 0 {
+        return .Some(GitVerdict { ok: false, reason: "unpushed-commit check failed in ${repo}; failing closed" })
+    }
+    if trim_nonempty(r.stdout) {
+        return .Some(GitVerdict { ok: false, reason: "unpushed commits in ${repo}" })
+    }
+    .None
+}
+
+/// Repo-guard verdict from the quartet's four results, in the same
+/// short-circuit order as sequential `git_evaluate`: the first failing
+/// stage wins, all-clean reads clean. Batch callers run all four
+/// speculatively and map outputs back through here, so verdicts and
+/// reason strings are identical to the sequential path.
+pub fn git_evaluate_verdict(repo: str, status: CommandResult, stash: CommandResult, remotes: CommandResult, unpushed: CommandResult) -> GitVerdict {
+    match git_status_failure(repo.clone(), status) {
+        .Some(v) => return v,
+        .None => (),
+    }
+    match git_stash_failure(repo.clone(), stash) {
+        .Some(v) => return v,
+        .None => (),
+    }
+    match git_remote_failure(repo.clone(), remotes) {
+        .Some(v) => return v,
+        .None => (),
+    }
+    match git_unpushed_failure(repo.clone(), unpushed) {
+        .Some(v) => return v,
+        .None => (),
+    }
+    GitVerdict { ok: true, reason: "git state clean and pushed" }
+}
+
+/// Full repo-wide git guard (whole-checkout categories only): clean status
+/// (incl. untracked), no stash, has a remote, no unpushed commits.
+/// Any failure/timeout fails closed. Runs stages one at a time and stops
+/// at the first failure; `git_evaluate_verdict` is the shared mapping.
+pub fn git_evaluate(repo: str, git: Option<str>) -> GitVerdict needs { std.sys.Process } {
+    let git_str = match git {
+        .Some(g) => g,
+        .None => return GitVerdict { ok: false, reason: "git not available; failing closed" },
+    }
+    let status = git_run(git_str, repo, ["status", "--porcelain"])
+    match git_status_failure(repo.clone(), status) {
+        .Some(v) => return v,
+        .None => (),
+    }
+    let stash = git_run(git_str, repo, ["stash", "list"])
+    match git_stash_failure(repo.clone(), stash) {
+        .Some(v) => return v,
+        .None => (),
+    }
+    let remotes = git_run(git_str, repo, ["remote"])
+    match git_remote_failure(repo.clone(), remotes) {
+        .Some(v) => return v,
+        .None => (),
+    }
+    let unpushed = git_run(git_str, repo, ["rev-list", "--branches", "--not", "--remotes"])
+    match git_unpushed_failure(repo.clone(), unpushed) {
+        .Some(v) => return v,
+        .None => (),
+    }
+    GitVerdict { ok: true, reason: "git state clean and pushed" }
+}
+
+/// Every enclosing repo root for `path` (dirs containing `.git`), nearest
+/// first, searching upward no higher than `home` (inclusive).
+pub fn enclosing_repos(path: str, home: str) -> Vec<str> needs { std.os.Libc } {
+    let repos: Vec<str> = []
+    let norm_home = ScourPaths.normalize(home)
+    let cur = ScourPaths.normalize(path)
+    loop (round: u64 = 0) {
+        if ScourPaths.exists("${cur}/.git") { repos.push(cur.clone()) }
+        if cur == norm_home || cur == "/" { break round }
+        let parent = ScourPaths.parent(cur)
+        if parent == cur { break round }
+        cur = parent
+        continue(round + 1)
+    }
+    repos
+}
+
+pub fn enclosing_repo(path: str, home: str) -> Option<str> needs { std.os.Libc } {
+    let repos = enclosing_repos(path, home)
+    if repos.is_empty() { .None } else { .Some(repos[0].clone()) }
+}
+
+/// Tracked-file verdict from one `ls-files` result. Shared by the
+/// sequential check and batched prewarm; timeout/non-zero fails closed.
+pub fn git_tracked_verdict(repo: str, result: CommandResult) -> TrackedVerdict {
+    if result.timed_out || result.exit_code != 0 {
+        return TrackedVerdict { clear: false, reason: "git tracked-file check failed in ${repo}; failing closed" }
+    }
+    if !result.stdout.is_empty() {
+        return TrackedVerdict { clear: false, reason: "git-tracked files inside — not disposable (tracked in ${repo})" }
+    }
+    TrackedVerdict { clear: true, reason: "" }
+}
+
+pub fn git_check_tracked(repo: str, relative_path: str, git: Option<str>) -> TrackedVerdict needs { std.sys.Process } {
+    let git_str = match git {
+        .Some(g) => g,
+        .None => return TrackedVerdict { clear: false, reason: "git not available; cannot verify path is not git-tracked; failing closed" },
+    }
+    let result = run_command(git_str, git_args(repo.clone(), tracked_tail(relative_path.clone())), 10.0)
+    git_tracked_verdict(repo.clone(), result)
+}
+
+/// Untracked-file verdict from one `status --porcelain` result. Shared by
+/// the sequential check and batched prewarm; timeout/non-zero fails closed.
+pub fn git_untracked_verdict(repo: str, result: CommandResult) -> TrackedVerdict {
+    if result.timed_out || result.exit_code != 0 {
+        return TrackedVerdict { clear: false, reason: "git untracked-file check failed in ${repo}; failing closed" }
+    }
+    if !result.stdout.is_empty() {
+        return TrackedVerdict { clear: false, reason: "non-ignored untracked or modified files inside — not disposable (in ${repo})" }
+    }
+    TrackedVerdict { clear: true, reason: "" }
+}
+
+pub fn git_check_untracked(repo: str, relative_path: str, git: Option<str>) -> TrackedVerdict needs { std.sys.Process } {
+    let git_str = match git {
+        .Some(g) => g,
+        .None => return TrackedVerdict { clear: false, reason: "git not available; cannot verify path contains no non-ignored untracked files; failing closed" },
+    }
+    let result = run_command(git_str, git_args(repo.clone(), untracked_tail(relative_path.clone())), 10.0)
+    git_untracked_verdict(repo.clone(), result)
+}
+
+test "git guard verdict short-circuits in stage order" {
+    let clean = CommandResult { exit_code: 0, stdout: "", timed_out: false }
+    let dirty = CommandResult { exit_code: 0, stdout: " M x", timed_out: false }
+    let broken = CommandResult { exit_code: 1, stdout: "", timed_out: false }
+    let timed = CommandResult { exit_code: -1, stdout: "", timed_out: true }
+    let had_remote = CommandResult { exit_code: 0, stdout: "origin", timed_out: false }
+    let v = git_evaluate_verdict("/r".clone(), dirty.clone(), broken.clone(), clean.clone(), clean.clone())
+    assert v.ok == false
+    assert v.reason == "uncommitted or untracked changes in /r"
+    let v2 = git_evaluate_verdict("/r".clone(), clean.clone(), broken.clone(), clean.clone(), clean.clone())
+    assert v2.reason == "git stash list failed in /r; failing closed"
+    let v3 = git_evaluate_verdict("/r".clone(), clean.clone(), clean.clone(), clean.clone(), clean.clone())
+    assert v3.reason == "repository /r has no remote; treated as unpushed"
+    let v4 = git_evaluate_verdict("/r".clone(), timed.clone(), clean.clone(), had_remote.clone(), clean.clone())
+    assert v4.reason == "git status failed in /r; failing closed"
+    let v5 = git_evaluate_verdict("/r".clone(), clean.clone(), clean.clone(), had_remote.clone(), clean.clone())
+    assert v5.ok
+    assert v5.reason == "git state clean and pushed"
+    let v6 = git_evaluate_verdict("/r".clone(), clean.clone(), clean.clone(), had_remote.clone(), CommandResult { exit_code: 0, stdout: "abc", timed_out: false })
+    assert v6.reason == "unpushed commits in /r"
+}
+
+test "tracked and untracked verdicts fail closed" {
+    let clean = CommandResult { exit_code: 0, stdout: "", timed_out: false }
+    let hit = CommandResult { exit_code: 0, stdout: "a/b", timed_out: false }
+    let timed = CommandResult { exit_code: -1, stdout: "", timed_out: true }
+    assert git_tracked_verdict("/r".clone(), clean.clone()).clear
+    assert git_tracked_verdict("/r".clone(), hit.clone()).reason == "git-tracked files inside — not disposable (tracked in /r)"
+    assert git_tracked_verdict("/r".clone(), timed.clone()).reason == "git tracked-file check failed in /r; failing closed"
+    assert git_untracked_verdict("/r".clone(), clean.clone()).clear
+    assert git_untracked_verdict("/r".clone(), hit.clone()).reason == "non-ignored untracked or modified files inside — not disposable (in /r)"
+    assert git_untracked_verdict("/r".clone(), timed.clone()).reason == "git untracked-file check failed in /r; failing closed"
+}

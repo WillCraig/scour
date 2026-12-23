@@ -1,0 +1,417 @@
+.TH SCOUR 1 "December 23, 2026" "scour 0.1.0" "User Commands"
+.SH NAME
+scour \- fast, safe cleanup of macOS developer disk junk
+.SH SYNOPSIS
+.B scour scan
+.RB [ \-\-json ]
+.RB [ \-\-progress ]
+.RB [ \-\-category
+.IR list ]
+.RB [ \-\-older\-than
+.IR days ]
+.RB [ \-\-root
+.IR dir ]
+.RI [ root ...]
+.RB [ \-\-include\-global\-caches ]
+.RB [ \-\-fresh\-build\-days
+.IR n ]
+.RB [ \-\-config
+.IR path ]
+.PP
+.B scour clean
+.RB [ \-\-json ]
+.RB [ \-\-apply ]
+.RB [ \-\-permanent ]
+.RB [ \-\-progress ]
+.RB [ \-\-selection\-file
+.IR path ]
+.RB [ \-\-path
+.IR path ]
+.RB [ \-\-category
+.IR list ]
+.RB [ \-\-older\-than
+.IR days ]
+.RB [ \-\-root
+.IR dir ]
+.RI [ root ...]
+.RB [ \-\-include\-global\-caches ]
+.RB [ \-\-fresh\-build\-days
+.IR n ]
+.RB [ \-\-config
+.IR path ]
+.PP
+.B scour analyze
+.RB [ \-\-json ]
+.RB [ \-\-top
+.IR n ]
+.RB [ \-\-depth
+.IR n ]
+.RB [ \-\-config
+.IR path ]
+.RI [ path ]
+.PP
+.B scour doctor
+.RB [ \-\-json ]
+.RB [ \-\-config
+.IR path ]
+.PP
+.B scour optimize
+.I task
+.RB [ \-\-json ]
+.RB [ \-\-apply ]
+.RB [ \-\-config
+.IR path ]
+.PP
+.B scour status
+.RB [ \-\-json ]
+.RB [ \-\-config
+.IR path ]
+.PP
+.B scour
+.RB [ \-\-help " | " \-h ]
+.RB [ \-\-version ]
+.SH DESCRIPTION
+.B scour
+finds reclaimable developer disk junk on macOS: Xcode DerivedData and
+\&.xcresult bundles, Swift .build and Rust target directories, node_modules,
+stale git worktrees and scratch clones, and known package-manager and
+Library caches. Sizes are allocated bytes on disk.
+.PP
+Running
+.B scour
+with no command prints help and exits 0.
+.B scour \-\-version
+prints the version and exits 0. The same help text is printed for
+any subcommand given
+.B \-\-help
+or
+.BR \-h .
+.PP
+Discovery is confined to the named roots (positional roots or
+.BR \-\-root ,
+else config roots, else ~/Developer). Known cache locations and
+worktrees outside the named roots (global scope) are included only with
+the explicit
+.B \-\-include\-global\-caches
+opt\-in. With
+.BR \-\-json ,
+.BR scan ,
+.BR clean ,
+.BR doctor ,
+.BR analyze ,
+.BR optimize ,
+and
+.B status
+emit a schema_version 1 JSON document on stdout; see
+.I SPEC.md
+in the scour source tree for the full schema.
+.SH COMMANDS
+.TP
+.B scan
+Find reclaimable items and report sizes. Never modifies anything.
+.TP
+.B clean
+Like scan, then remove the safe items only if
+.B \-\-apply
+is given. Dry run by default. With
+.BR \-\-apply ,
+items are moved to Trash by default (recoverable; reported as trashed,
+not freed) unless
+.B \-\-permanent
+is given. Git worktree items are removed with
+.B git worktree remove
+and simulator items with
+.BR simctl\ delete ,
+never via Trash.
+.TP
+.B analyze
+Read\-only largest\-paths tree over exactly one target path (default:
+the current directory). Never modifies anything; there is no deletion
+from within analyze, and
+.B \-\-apply
+is a usage error.
+.TP
+.B doctor
+Check the environment: config file validity and protected paths, git
+availability, Full Disk Access (a shallow, top\-level check), free disk
+space, and known category locations. Never modifies anything. An empty
+protected list is reported as a warning, not silently accepted.
+.TP
+.B optimize
+Run one named maintenance task (see OPTIMIZE TASKS below). Dry run by
+default; cache\-clearing tasks delete only with
+.BR \-\-apply .
+Privileged or system\-managed tasks are report\-only: scour reports the
+command instead of running it and never invokes sudo. Only one task
+runs at a time; there is no "optimize all".
+.TP
+.B status
+Read\-only status readout: local disk volumes and free space, memory
+pressure, CPU load averages, battery and thermal state when exposed,
+and the top scan\-engine pressure sources. Never modifies anything;
+no daemon, polling, or notifications.
+.SH OPTIONS
+.TP
+.BI \-\-json
+Emit a schema_version 1 JSON document on stdout instead of the
+human\-readable output. Applies to scan, clean, analyze, doctor,
+optimize, and status.
+.TP
+.BI \-\-category " list"
+Comma\-separated category ids to include (see CATEGORIES below).
+Default: all enabled categories. Applies to scan and clean only.
+Unknown category ids are usage errors (exit 2).
+.TP
+.BI \-\-older\-than " days"
+Only consider items whose newest modification time is at least
+.I days
+old; 0 means no age filter. Applies to scan and clean. The default
+threshold depends on category; an explicit value above 0 also excludes
+items of unknown age, which cannot prove they are old enough.
+.TP
+.BI \-\-root " dir"
+Root directory to scan for project\-local artifacts. May be repeated
+and combined with positional roots. Applies to scan and clean.
+.TP
+.I root
+Positional root directory or directories, equivalent to
+.BR \-\-root
+(e.g. \fBscour scan ~/Developer\fR). Applies to scan and clean.
+.TP
+.B \-\-include\-global\-caches
+Also include global scope: known cache and DerivedData locations under
+$HOME, scratch dirs, and secondary worktrees outside the named roots.
+Without it, discovery is confined to the named roots and
+.B clean \-\-apply
+refuses to delete anything outside them. Naming a global\-only category
+with
+.B \-\-category
+does not by itself imply this opt\-in. Applies to scan and clean.
+.TP
+.BI \-\-fresh\-build\-days " n"
+Minimum age, in whole days, for derived\-data, swift\-build, and
+rust\-target items to be considered safe by default (default: config
+value, else 1). Younger items are listed but never safe. An explicit
+.B \-\-older\-than
+overrides it. Applies to scan and clean.
+.TP
+.BI \-\-top " n"
+analyze only: maximum children kept per tree level, largest first
+(1\-100, default 10). Out\-of\-range values are usage errors (exit 2).
+.TP
+.BI \-\-depth " n"
+analyze only: maximum tree depth (0\-10, default 3); 0 reports only the
+target aggregate. Out\-of\-range values are usage errors (exit 2).
+.TP
+.I path
+analyze only: the single target path to explore (default: the current
+directory).
+.B \-\-root
+is accepted as a synonym here, staying within that target path only.
+.TP
+.B \-\-apply
+clean only: actually remove items. Without it, clean is a dry run.
+On other commands except optimize it is a usage error (exit 2);
+analyze is always report\-only. For optimize, applies the named task.
+.TP
+.B \-\-permanent
+clean only: hard\-delete instead of moving items to Trash. Trashed
+bytes are reported separately and are not freed until Trash is
+emptied. Exceptions even with Trash semantics: git\-worktree items use
+.B git worktree remove ,
+simulator and XCTest device items use
+.BR simctl\ delete ,
+and items already in Trash (category trash) are permanently removed.
+.TP
+.B \-\-progress
+scan and clean only: emit NDJSON progress events (schema_version 1)
+on stderr. Stdout is unchanged; with
+.B \-\-json
+it still carries exactly one JSON document.
+.TP
+.BI \-\-selection\-file " path"
+clean only: non\-interactive selection from a JSON file of the form
+{\&"schema_version"\&: 1, \&"paths"\&: [...], \&"categories"\&: [...]}.
+Malformed selection input exits 2 and deletes nothing.
+.TP
+.BI \-\-path " path"
+clean only: one explicitly selected item path. May be repeated;
+equivalent to adding the path to a selection file.
+.TP
+.BI \-\-config " path"
+Config file path (default: ~/.config/scour/config.toml). Applies to
+all commands.
+.TP
+.BR \-h ", " \-\-help
+Print help.
+.TP
+.B \-\-version
+Print the version (top level only).
+.PP
+Unknown flags are errors: a message is printed to stderr and the exit
+status is 2. Flags that do not apply to the given command are usage
+errors, in particular
+.B \-\-apply
+outside clean/optimize, and
+.BR \-\-top /\-\-depth
+outside analyze.
+.SH CATEGORIES
+Category ids accepted by
+.BR \-\-category :
+.TP
+.B derived\-data
+Xcode DerivedData (global scope).
+.TP
+.B xcresult
+\&.xcresult bundles under the roots.
+.TP
+.B swift\-build
+SwiftPM .build directories.
+.TP
+.B rust\-target
+Cargo target directories (sibling Cargo.toml required).
+.TP
+.B node\-modules
+node_modules directories (sibling package.json required).
+.TP
+.B next\-build
+\&.next directories (sibling package.json or next.config required).
+.TP
+.B git\-worktree
+Stale registered git worktrees.
+.TP
+.B scratch\-clone
+Clean scratch clones under configured scratch dirs.
+.TP
+.B homebrew\-cache
+~/Library/Caches/Homebrew (global scope).
+.TP
+.B cargo\-cache
+Cargo registry and git caches (global scope).
+.TP
+.B npm\-cache
+~/.npm/_cacache (global scope).
+.TP
+.B pnpm\-store
+pnpm store (global scope). Prune\-only: never safe and never
+wholesale\-deleted; reclaim with \fBpnpm store prune\fR.
+.TP
+.B python\-cache
+uv and pip caches (global scope).
+.TP
+.B simulator
+CoreSimulator devices (global scope, opt\-in only).
+.TP
+.B ios\-backup
+iOS device backups (global scope, report\-only).
+.TP
+.B time\-machine\-snapshot
+Time Machine local snapshots (global scope, report\-only).
+.TP
+.B xctest\-device
+XCTest devices (global scope, opt\-in only).
+.TP
+.B device\-support
+iOS DeviceSupport versions (global scope, opt\-in only).
+.TP
+.B gradle\-cache
+~/.gradle/caches (global scope, opt\-in only).
+.TP
+.B maven\-cache
+~/.m2/repository (global scope, opt\-in only).
+.TP
+.B bun\-cache
+~/.bun/install/cache (global scope, opt\-in only).
+.TP
+.B library\-caches
+Per\-app caches in ~/Library/Caches (global scope, opt\-in only;
+caches of running apps are refused).
+.TP
+.B library\-logs
+Per\-app logs in ~/Library/Logs (global scope, opt\-in only).
+.TP
+.B browser\-cache
+Explicit per\-browser cache directories only (global scope); never
+history, cookies, sessions, logins, or bookmarks.
+.TP
+.B trash
+Direct children of ~/.Trash (global scope, opt\-in only). Requires an
+explicit
+.B \-\-older\-than
+greater than 0; without one, every item is unsafe.
+.TP
+.B installer
+\&.dmg, .pkg, and .iso files directly in ~/Downloads or ~/Desktop
+(global scope).
+.TP
+.B orphan\-leftover
+Direct children of enumerated Library locations whose owning app is
+absent from /Applications and ~/Applications (global scope, opt\-in
+only). scour is not an uninstaller: installed apps and their data are
+never touched.
+.PP
+Opt\-in categories are excluded from the default set: they are
+discovered only when named explicitly with
+.B \-\-category
+and global scope is enabled. See
+.I SPEC.md
+for per\-category age defaults and safety rules.
+.SH OPTIMIZE TASKS
+Tasks accepted by
+.BR scour\ optimize :
+.TP
+.B flush\-dns
+Flush the macOS DNS cache. Requires privilege; report\-only.
+.TP
+.B rebuild\-launch\-services
+Rebuild the Launch Services database. Report\-only.
+.TP
+.B clear\-font\-caches
+Clear user font caches.
+.TP
+.B reset\-quicklook\-cache
+Reset the user Quick Look thumbnail/preview cache.
+.TP
+.B clear\-icon\-cache
+Clear user icon caches.
+.PP
+Without
+.BR \-\-apply ,
+no task deletes or modifies anything. Cache deletions are confined to
+fixed user cache paths under $HOME/Library/Caches, honor protected
+config paths, and refuse symlinks. Spotlight index rebuild and
+inactive\-memory purge are deliberately never offered as tasks.
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+Completed with partial failures (e.g. some items could not be read or
+deleted; details are in the errors field/report).
+.TP
+.B 2
+Usage or config error.
+.SH FILES
+.TP
+.I ~/.config/scour/config.toml
+Configuration file: roots, protected paths, scratch dirs, age
+thresholds, and the global\-caches opt\-in. Check it with
+.BR scour\ doctor .
+.SH SAFETY
+scour clean is a dry run by default; it removes items only with
+.BR \-\-apply ,
+and by default moves them to Trash rather than deleting them.
+Protected paths from the config, symlinks, paths containing tracked
+git files, dirty or unpushed whole checkouts (git\-worktree and
+scratch\-clone), items of unknown age, and paths outside the named
+roots (without the global opt\-in) are never deleted. Guards are
+checked again at deletion time and fail closed if a check cannot be
+completed. The pnpm store is prune\-only. analyze and scan never
+modify anything, and no command starts a daemon: a scheduled report
+is an external scheduler invoking \fBscour scan \-\-json\fR (see
+packaging/scheduled/ in the source tree).
+.SH SEE ALSO
+.I SPEC.md
+in the scour source tree: the full CLI contract, JSON schemas,
+category rules, and safety invariants.

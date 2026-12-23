@@ -1,0 +1,532 @@
+namespace scour
+
+/// Named, one-at-a-time maintenance tasks (issue #7). Dry run by default;
+/// report-only tasks never execute anything (no sudo, ever).
+@derive(std.Eq, std.Copy)
+pub enum OptimizeTask {
+    FlushDns,
+    RebuildLaunchServices,
+    ClearFontCaches,
+    ResetQuickLookCache,
+    ClearIconCache,
+}
+
+pub fn optimize_task_from_name(name: str) -> Option<OptimizeTask> {
+    match name {
+        "flush-dns" => .Some(.FlushDns),
+        "rebuild-launch-services" => .Some(.RebuildLaunchServices),
+        "clear-font-caches" => .Some(.ClearFontCaches),
+        "reset-quicklook-cache" => .Some(.ResetQuickLookCache),
+        "clear-icon-cache" => .Some(.ClearIconCache),
+        _ => .None,
+    }
+}
+
+pub fn optimize_task_name(t: OptimizeTask) -> str {
+    match t {
+        .FlushDns => "flush-dns",
+        .RebuildLaunchServices => "rebuild-launch-services",
+        .ClearFontCaches => "clear-font-caches",
+        .ResetQuickLookCache => "reset-quicklook-cache",
+        .ClearIconCache => "clear-icon-cache",
+    }
+}
+
+pub fn optimize_task_description(t: OptimizeTask) -> str {
+    match t {
+        .FlushDns => "Flushes the macOS DNS cache.",
+        .RebuildLaunchServices => "Rebuilds the Launch Services database (app/UTI associations).",
+        .ClearFontCaches => "Clears user font cache directories so macOS rebuilds them.",
+        .ResetQuickLookCache => "Clears the user Quick Look thumbnail/preview cache.",
+        .ClearIconCache => "Clears user icon cache data so macOS rebuilds icons.",
+    }
+}
+
+pub fn optimize_task_useful_when(t: OptimizeTask) -> str {
+    match t {
+        .FlushDns => "After network or hosts changes when stale DNS resolution is suspected.",
+        .RebuildLaunchServices => "After installing or moving many apps, or when Open With lists are stale/duplicated.",
+        .ClearFontCaches => "Corrupt or missing fonts, Font Book issues, or after font-library changes.",
+        .ResetQuickLookCache => "Stale or wrong previews/thumbnails in Finder.",
+        .ClearIconCache => "Wrong, generic, or stale Finder icons after app updates or moves.",
+    }
+}
+
+pub fn optimize_task_risk(t: OptimizeTask) -> str {
+    match t {
+        .FlushDns => "Low risk; transient. Usually requires administrator privileges, so scour only reports the command.",
+        .RebuildLaunchServices => "Low risk; macOS rebuilds/repairs associations. May briefly affect default-app resolution. System-managed database: report-only.",
+        .ClearFontCaches => "Low risk; fonts re-cache on demand. Brief first-use lag.",
+        .ResetQuickLookCache => "Low risk; previews regenerate on demand.",
+        .ClearIconCache => "Low risk; icons regenerate. Brief Finder/icon lag possible.",
+    }
+}
+
+pub fn optimize_task_report_only(t: OptimizeTask) -> bool {
+    match t {
+        .FlushDns | .RebuildLaunchServices => true,
+        _ => false,
+    }
+}
+
+pub fn optimize_task_requires_privilege(t: OptimizeTask) -> bool {
+    match t {
+        .FlushDns => true,
+        _ => false,
+    }
+}
+
+pub fn optimize_task_manual_command(t: OptimizeTask) -> Option<str> {
+    match t {
+        .FlushDns => .Some("sudo dscacheutil -flushcache && sudo killall -HUP mDNSResponder"),
+        .RebuildLaunchServices => .Some("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -kill -r -domain local -domain system -domain user"),
+        _ => .None,
+    }
+}
+
+pub fn optimize_task_targets(t: OptimizeTask) -> Vec<Vec<str>> {
+    match t {
+        .ClearFontCaches => [
+            ["Library", "Caches", "com.apple.FontRegistry"],
+            ["Library", "Caches", "com.apple.ATS"],
+        ],
+        .ResetQuickLookCache => [["Library", "Caches", "com.apple.QuickLook.thumbnailcache"]],
+        .ClearIconCache => [["Library", "Caches", "com.apple.iconservices.store"]],
+        _ => [],
+    }
+}
+
+pub const OPTIMIZE_HELP_TEXT: str = r#"scour optimize — named, one-at-a-time maintenance tasks (dry run by default)
+
+USAGE:
+    scour optimize <task> [--json] [--apply] [--config <path>]
+    scour optimize --help
+
+TASKS:
+    flush-dns               Flush the macOS DNS cache (requires privilege; report-only)
+    rebuild-launch-services Rebuild the Launch Services database (report-only)
+    clear-font-caches       Clear user font caches
+    reset-quicklook-cache   Reset user Quick Look thumbnail/preview cache
+    clear-icon-cache        Clear user icon caches
+
+Only one task runs at a time; there is no "optimize all". Without --apply
+nothing is deleted or modified. Tasks that need privilege or touch
+system-managed databases report the command instead of running it — scour
+never invokes sudo. Cache deletions are confined to fixed user cache paths
+under $HOME/Library/Caches, honor protected config paths, refuse symlinks,
+and re-check guard conditions immediately before deletion.
+
+Excluded on purpose (never offered as scour tasks): Spotlight index rebuild
+and inactive-memory purge. See docs/SPEC.md.
+"#
+
+pub struct OptimizeTargetResult {
+    pub path: str,
+    pub action: str,
+    pub safe: bool,
+    pub reason: str,
+    pub exists: bool,
+    pub bytes: u64,
+    pub file_count: u64,
+    pub deleted: bool,
+}
+
+pub struct OptimizePreflight {
+    pub safe: bool,
+    pub reason: str,
+    pub exists: bool,
+    pub is_directory: bool,
+    pub bytes: u64,
+    pub file_count: u64,
+    pub probe_failed: bool,
+}
+
+priv fn preflight_fail(reason: str, exists: bool, probe_failed: bool) -> OptimizePreflight {
+    OptimizePreflight { safe: false, reason: reason.clone(), exists, is_directory: false, bytes: 0u64, file_count: 0u64, probe_failed }
+}
+
+/// (conflictPids, error). Non-empty lsof stdout is authoritative
+/// (lsof can exit 1 with matches under +D on macOS).
+pub fn open_owner_probe(path: str) -> (Option<str>, Option<str>) needs { std.sys.Process, std.os.Libc } {
+    if !is_executable_file("/usr/sbin/lsof") {
+        return (.None, .Some("owner-conflict probe unavailable (/usr/sbin/lsof missing); refusing"))
+    }
+    let r = run_command("/usr/sbin/lsof", ["-t", "+D", path.clone()], 30.0)
+    if r.timed_out {
+        return (.None, .Some("owner-conflict probe failed to start: timeout; refusing"))
+    }
+    let out = r.stdout.trim().clone()
+    if !out.is_empty() {
+        let pids = ""
+        let count: u64 = 0
+        for tok in out.split("\n") {
+            for t2 in tok.split(" ") {
+                let t = t2.trim().clone()
+                if t.is_empty() { continue }
+                if count >= 5u64 { break }
+                if count > 0u64 { pids.push(", ") }
+                pids.push(t)
+                count = count + 1
+            }
+        }
+        return (.Some(pids), .None)
+    }
+    if r.exit_code == 1 || r.exit_code == 0 {
+        return (.None, .None)
+    }
+    (.None, .Some("owner-conflict probe failed (lsof exit ${r.exit_code}); refusing"))
+}
+
+/// Recursive scan without following symlinks or crossing devices.
+/// Returns (bytes, files, error?).
+pub fn optimize_scan_tree(path: str, expected_dev: u64, recheck: bool) -> (u64, u64, Option<str>) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
+    let p = ScourPaths.normalize(path)
+    let st = match ScourPaths.lstat(p) {
+        .Some(s) => s,
+        .None => return (0u64, 0u64, .Some("cannot stat ${p}")),
+    }
+    let dev = match device_probe(p.clone(), recheck).dev {
+        .Some(dv) => dv,
+        .None => return (0u64, 0u64, .Some("cannot determine filesystem device identity for ${p}; refusing (fail-closed)")),
+    }
+    if dev != expected_dev {
+        return (0u64, 0u64, .Some("crosses mount point at ${p}; refusing"))
+    }
+    let mode = std.sys.stat_mode(st) & S_IFMT
+    if mode != S_IFDIR {
+        let bl = std.sys.stat_blocks(st)
+        let bytes = if bl > 0 { bl.to_u64() * 512u64 } else { 0u64 }
+        return (bytes, 1u64, .None)
+    }
+    let mut_bytes: u64 = 0
+    let mut_files: u64 = 0
+    match list_names(p.clone()) {
+        .Some(names) => {
+            for name in names {
+                let child = if p == "/" { "/${name}" } else { "${p}/${name}" }
+                let (b, f, err) = optimize_scan_tree(child, expected_dev, recheck)
+                match err {
+                    .Some(e) => return (0u64, 0u64, .Some(e)),
+                    .None => {
+                        mut_bytes = mut_bytes + b
+                        mut_files = mut_files + f
+                    }
+                }
+            }
+        }
+        .None => return (0u64, 0u64, .Some("cannot read directory ${p}: unreadable")),
+    }
+    (mut_bytes, mut_files, .None)
+}
+
+pub fn optimize_preflight(target: str, home: str, config: ScourConfig, probe_owner: bool, recheck: bool) -> OptimizePreflight needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process } {
+    let norm_home = ScourPaths.normalize(home)
+    let p = ScourPaths.normalize(target)
+    let caches_base = ScourPaths.normalize("${norm_home}/Library/Caches")
+    if norm_home == "/" || p == "/" {
+        return preflight_fail("refusing to target filesystem root", true, false)
+    }
+    if !ScourPaths.is_inside(p, caches_base) || p == caches_base {
+        return preflight_fail("target is outside the fixed user cache root ${caches_base}; failing closed", true, false)
+    }
+    let home_mode = ScourPaths.mode_of(norm_home)
+    if home_mode == 0u16 || (home_mode & S_IFMT) != S_IFDIR {
+        return preflight_fail("home directory is missing or not a directory; failing closed", false, false)
+    }
+    if ScourPaths.is_symlink(norm_home) {
+        return preflight_fail("home directory is a symlink; refusing to traverse", true, false)
+    }
+    if is_core_device_path(p, norm_home) {
+        return preflight_fail("${CORE_DEVICE_REASON} — refusing to target CoreDevice", ScourPaths.exists(p), false)
+    }
+    let home_dev = match device_probe(norm_home.clone(), recheck).dev {
+        .Some(dv) => dv,
+        .None => return preflight_fail("home filesystem device identity could not be determined; failing closed", true, false),
+    }
+    for prot in config.protected_paths.clone() {
+        let pr = ScourPaths.normalize(prot)
+        if ScourPaths.is_inside(p, pr) {
+            return preflight_fail("protected by config rule ${pr}", ScourPaths.exists(p), false)
+        }
+        if ScourPaths.is_inside(pr, p) {
+            return preflight_fail("contains protected path ${pr}", ScourPaths.exists(p), false)
+        }
+    }
+    // Walk ancestors from $HOME; symlinked components never traversed.
+    let skip = if norm_home == "/" { 0u64 } else { 1u64 }
+    let relative_str = p[norm_home.len() + skip..p.len()].clone()
+    let relative = relative_str.split("/")
+    let current = norm_home.clone()
+    let idx: u64 = 0
+    for comp in relative {
+        current = if current == "/" { "/${comp}" } else { "${current}/${comp}" }
+        let st_mode = ScourPaths.mode_of(current.clone())
+        if st_mode == 0u16 {
+            return preflight_fail("not present; nothing to do", false, false)
+        }
+        let mode = st_mode & S_IFMT
+        if mode == S_IFLNK {
+            return preflight_fail("path component ${current} is a symlink; refusing to traverse", true, false)
+        }
+        if is_core_device_path(current.clone(), norm_home) {
+            return preflight_fail("${CORE_DEVICE_REASON} — refusing to target CoreDevice", true, false)
+        }
+        if idx < relative.len() - 1 {
+            if mode != S_IFDIR {
+                return preflight_fail("path ancestor ${current} is not a directory; refusing", false, false)
+            }
+            match device_probe(current.clone(), recheck).dev {
+                .Some(dv) => {
+                    if dv != home_dev {
+                        return preflight_fail("path ancestor ${current} crosses a mount point; refusing", true, false)
+                    }
+                }
+                .None => return preflight_fail("cannot determine filesystem device identity for ${current}; refusing (fail-closed)", true, false),
+            }
+            idx = idx + 1
+            continue
+        }
+        // Final component.
+        if mode != S_IFDIR {
+            return preflight_fail("target is not a directory; refusing", true, false)
+        }
+        match device_probe(current.clone(), recheck).dev {
+            .Some(dv) => {
+                if dv != home_dev {
+                    return preflight_fail("target crosses a mount point; refusing", true, false)
+                }
+            }
+            .None => return preflight_fail("cannot determine filesystem device identity for ${current}; refusing (fail-closed)", true, false),
+        }
+        if probe_owner {
+            let (conflict, error) = open_owner_probe(current.clone())
+            match conflict {
+                .Some(pid_info) => return preflight_fail("target is in use by running process(es) ${pid_info}; refusing", true, false),
+                .None => (),
+            }
+            match error {
+                .Some(perr) => return preflight_fail(perr, true, true),
+                .None => (),
+            }
+        }
+        let (bts, files, tree_err) = optimize_scan_tree(current.clone(), home_dev, recheck)
+        match tree_err {
+            .Some(te) => return preflight_fail("unsafe to remove: ${te}", true, true),
+            .None => (),
+        }
+        return OptimizePreflight {
+            safe: true,
+            reason: "user cache directory; removable with --apply",
+            exists: true,
+            is_directory: true,
+            bytes: bts,
+            file_count: files,
+            probe_failed: false,
+        }
+    }
+    preflight_fail("not present; nothing to do", false, false)
+}
+
+/// Delete a tree without following symlinks, re-probing device identity
+/// before every removal. Returns Some(error message) on failure.
+pub fn optimize_remove_tree(path: str, expected_dev: u64, recheck: bool) -> Option<str> needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
+    let p = ScourPaths.normalize(path)
+    let st = match ScourPaths.lstat(p.clone()) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let dev = match device_probe(p.clone(), recheck).dev {
+        .Some(dv) => dv,
+        .None => return .Some("cannot determine filesystem device identity at ${p}; refusing (fail-closed)"),
+    }
+    if dev != expected_dev {
+        return .Some("refusing to cross mount point at ${p}")
+    }
+    let mode = std.sys.stat_mode(st) & S_IFMT
+    if mode == S_IFDIR {
+        match list_names(p.clone()) {
+            .Some(names) => {
+                for name in names {
+                    let child = if p == "/" { "/${name}" } else { "${p}/${name}" }
+                    match optimize_remove_tree(child, expected_dev, recheck) {
+                        .Some(e) => return .Some(e),
+                        .None => (),
+                    }
+                }
+            }
+            .None => return .Some("cannot read directory ${p}: unreadable"),
+        }
+        let rm_result: Option<str> = try { std.os.rmdir(p.clone())?; Option.None } catch { std.os.Errno { .. } => Option.Some("rmdir failed for ${p}") }
+        match rm_result {
+            .Some(e) => return .Some(e),
+            .None => (),
+        }
+        return .None
+    }
+    let unlink_result: Option<str> = try { std.os.unlink(p.clone())?; Option.None } catch { std.os.Errno { .. } => Option.Some("unlink failed for ${p}") }
+    unlink_result
+}
+
+pub fn optimize_json(task: OptimizeTask, mode: str, results: Vec<OptimizeTargetResult>, errors: Vec<ScourErrorEntry>) -> str needs { std.sys.Clock } {
+    let sorted: Vec<OptimizeTargetResult> = []
+    for r in results { sorted.push(r.clone()) }
+    sorted.sort_by({ (a: OptimizeTargetResult, b: OptimizeTargetResult) -> std.Ordering => if byte_order_less(a.path, b.path) { .Less } else if a.path == b.path { .Equal } else { .Greater } })
+    let total_bytes: u64 = 0
+    let freed: u64 = 0
+    for r in sorted {
+        if r.action == "would_remove" || r.action == "removed" { total_bytes = total_bytes + r.bytes }
+        if r.deleted { freed = freed + r.bytes }
+    }
+    let lines: Vec<str> = []
+    lines.push("{")
+    lines.push("  \"schema_version\": 1,")
+    lines.push("  \"tool\": { \"name\": \"scour\", \"version\": \"0.1.0\", \"implementation\": \"${TOOL_IMPLEMENTATION}\" },")
+    lines.push("  \"command\": \"optimize\",")
+    lines.push("  \"task\": ${json_escape(optimize_task_name(task))},")
+    lines.push("  \"mode\": ${json_escape(mode)},")
+    lines.push("  \"generated_at\": ${json_escape(now_rfc3339())},")
+    lines.push("  \"description\": ${json_escape(optimize_task_description(task))},")
+    lines.push("  \"useful_when\": ${json_escape(optimize_task_useful_when(task))},")
+    lines.push("  \"risk\": ${json_escape(optimize_task_risk(task))},")
+    lines.push("  \"requires_privilege\": ${bool_str2(optimize_task_requires_privilege(task))},")
+    lines.push("  \"report_only\": ${bool_str2(optimize_task_report_only(task))},")
+    match optimize_task_manual_command(task) {
+        .Some(cmd) => lines.push("  \"manual_command\": ${json_escape(cmd)},"),
+        .None => lines.push("  \"manual_command\": null,"),
+    }
+    lines.push("  \"targets\": [")
+    let idx: u64 = 0
+    for r in sorted.clone() {
+        let line = "    { \"path\": ${json_escape(r.path)}, \"action\": ${json_escape(r.action)}, \"safe\": ${bool_str2(r.safe)}, \"reason\": ${json_escape(r.reason)}, \"exists\": ${bool_str2(r.exists)}, \"bytes\": ${r.bytes}, \"file_count\": ${r.file_count}, \"deleted\": ${bool_str2(r.deleted)} }"
+        if idx + 1 < sorted.len() { line.push(",") }
+        lines.push(line)
+        idx = idx + 1
+    }
+    lines.push("  ],")
+    lines.push("  \"summary\": { \"target_count\": ${sorted.len()}, \"total_bytes\": ${total_bytes}, \"freed_bytes\": ${freed} },")
+    let err_parts: Vec<str> = []
+    for e in errors {
+        err_parts.push("{\"path\": ${json_escape(e.path)}, \"message\": ${json_escape(e.message)}}")
+    }
+    lines.push("  \"errors\": [${join_strs(err_parts, ", ")}]")
+    lines.push("}")
+    join_strs(lines, "\n")
+}
+
+pub fn run_optimize(task_name: str, json: bool, apply: bool, config: ScourConfig) -> u8 needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let task = match optimize_task_from_name(task_name) {
+        .Some(t) => t,
+        .None => {
+            std.sys.Stdio.eprintln("scour: unknown optimize task '${task_name}'")
+            return 2u8
+        }
+    }
+    let mode = if apply { "apply" } else { "dry-run" }
+    let home = ScourPaths.home()
+    let results: Vec<OptimizeTargetResult> = []
+    let errors: Vec<ScourErrorEntry> = []
+    if !optimize_task_report_only(task) {
+        for components in optimize_task_targets(task) {
+            let joined = ""
+            let first = true
+            for c in components {
+                if !first { joined.push("/") }
+                first = false
+                joined.push(c.clone())
+            }
+            let target = ScourPaths.normalize("${home}/${joined}")
+            let pre = optimize_preflight(target.clone(), home.clone(), config.clone(), true, false)
+            if pre.probe_failed {
+                errors.push(ScourErrorEntry { path: target.clone(), message: pre.reason.clone() })
+            }
+            if !pre.exists {
+                results.push(OptimizeTargetResult { path: target.clone(), action: "absent", safe: true, reason: pre.reason.clone(), exists: false, bytes: 0u64, file_count: 0u64, deleted: false })
+                continue
+            }
+            if !pre.safe {
+                results.push(OptimizeTargetResult { path: target.clone(), action: "skipped", safe: false, reason: pre.reason.clone(), exists: true, bytes: 0u64, file_count: 0u64, deleted: false })
+                continue
+            }
+            if !apply {
+                results.push(OptimizeTargetResult { path: target.clone(), action: "would_remove", safe: true, reason: pre.reason.clone(), exists: true, bytes: pre.bytes, file_count: pre.file_count, deleted: false })
+                continue
+            }
+            let recheck = optimize_preflight(target.clone(), home.clone(), config.clone(), true, true)
+            if recheck.probe_failed {
+                errors.push(ScourErrorEntry { path: target.clone(), message: recheck.reason.clone() })
+            }
+            if !recheck.safe || !recheck.exists {
+                if recheck.exists && recheck.reason != "not present; nothing to do" {
+                    errors.push(ScourErrorEntry { path: target.clone(), message: "skipped at deletion time: ${recheck.reason}" })
+                }
+                results.push(OptimizeTargetResult { path: target.clone(), action: "skipped", safe: false, reason: "re-check refused: ${recheck.reason}", exists: recheck.exists, bytes: 0u64, file_count: 0u64, deleted: false })
+                continue
+            }
+            let home_dev = match device_probe(ScourPaths.normalize(home.clone()), true).dev {
+                .Some(dv) => dv,
+                .None => {
+                    errors.push(ScourErrorEntry { path: target.clone(), message: "home filesystem device identity unavailable before deletion" })
+                    results.push(OptimizeTargetResult { path: target.clone(), action: "failed", safe: true, reason: "home filesystem device identity unavailable before deletion; failing closed", exists: true, bytes: 0u64, file_count: 0u64, deleted: false })
+                    continue
+                }
+            }
+            match optimize_remove_tree(target.clone(), home_dev, true) {
+                .Some(msg) => {
+                    let full = "delete failed: ${msg}"
+                    errors.push(ScourErrorEntry { path: target.clone(), message: full.clone() })
+                    results.push(OptimizeTargetResult { path: target.clone(), action: "failed", safe: true, reason: full, exists: ScourPaths.exists(target.clone()), bytes: recheck.bytes, file_count: recheck.file_count, deleted: false })
+                }
+                .None => {
+                    if ScourPaths.exists(target.clone()) {
+                        let msg = "delete failed: target still exists after removal attempt"
+                        errors.push(ScourErrorEntry { path: target.clone(), message: msg.clone() })
+                        results.push(OptimizeTargetResult { path: target.clone(), action: "failed", safe: true, reason: msg, exists: true, bytes: recheck.bytes, file_count: recheck.file_count, deleted: false })
+                    } else {
+                        results.push(OptimizeTargetResult { path: target.clone(), action: "removed", safe: true, reason: "removed user cache directory", exists: false, bytes: recheck.bytes, file_count: recheck.file_count, deleted: true })
+                    }
+                }
+            }
+        }
+    }
+    if json {
+        let text = optimize_json(task, mode, results.clone(), errors.clone())
+        print_stdout(text)
+    } else {
+        let out = "scour optimize ${optimize_task_name(task)} (${mode})\n"
+        out.push("  what: ${optimize_task_description(task)}\n")
+        out.push("  useful when: ${optimize_task_useful_when(task)}\n")
+        out.push("  risk: ${optimize_task_risk(task)}\n")
+        if optimize_task_report_only(task) {
+            if optimize_task_requires_privilege(task) {
+                out.push("  report-only: requires privilege; no sudo is ever invoked\n")
+            } else {
+                out.push("  report-only: system-managed; not executed by scour\n")
+            }
+            match optimize_task_manual_command(task) {
+                .Some(cmd) => out.push("  manual command (not run): ${cmd}\n"),
+                .None => (),
+            }
+        }
+        let sorted: Vec<OptimizeTargetResult> = []
+        for r in results.clone() { sorted.push(r.clone()) }
+        sorted.sort_by({ (a: OptimizeTargetResult, b: OptimizeTargetResult) -> std.Ordering => if byte_order_less(a.path, b.path) { .Less } else if a.path == b.path { .Equal } else { .Greater } })
+        for r in sorted {
+            let mark = if r.action == "skipped" || r.action == "failed" { "unsafe" } else { "ok    " }
+            out.push("${mark} ${r.action}\t${r.path}\t${r.reason}\n")
+        }
+        let total: u64 = 0
+        let freed: u64 = 0
+        for r in results {
+            if r.action == "would_remove" || r.action == "removed" { total = total + r.bytes }
+            if r.deleted { freed = freed + r.bytes }
+        }
+        out.push("${results.len()} targets, ${human_bytes(total)} total, ${human_bytes(freed)} freed\n")
+        for e in errors {
+            out.push("error: ${e.path}: ${e.message}\n")
+        }
+        // print_stdout adds a newline; strip the trailing one we added.
+        let trimmed = out[0u64..out.len() - 1].clone()
+        print_stdout(trimmed)
+    }
+    if errors.is_empty() { 0u8 } else { 1u8 }
+}

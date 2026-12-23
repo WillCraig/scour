@@ -1,0 +1,309 @@
+namespace scour
+
+pub struct SimDeviceInfo {
+    pub state: str,
+    pub runtime: Option<str>,
+    pub name: Option<str>,
+    pub last_used_epoch: Option<i64>,
+}
+
+/// Simulator/XCTest discovery oracle (issue #4). State comes from
+/// `simctl list devices --json`; a missing/failing/malformed response
+/// leaves every device unknown (fail-closed). `device.plist` corroborates
+/// last-used/runtime/name only, never state.
+pub struct SimctlOracle {
+    pub loaded: bool,
+    pub devices: Map<str, SimDeviceInfo>,
+    pub booted_runtimes: Set<str>,
+}
+
+pub fn SimctlOracle.new() -> SimctlOracle {
+    SimctlOracle { loaded: false, devices: Map.new(), booted_runtimes: Set.new() }
+}
+
+pub fn simctl_override_executable() -> Option<str> needs { scour.Seams, std.sys.Env } {
+    let v = seam_env("SCOUR_SIMCTL") ?? ""
+    if v.is_empty() { .None } else { .Some(v) }
+}
+
+pub fn simctl_available() -> bool needs { scour.Seams, std.sys.Env, std.os.Libc } {
+    match simctl_override_executable() {
+        .Some(exe) => is_executable_file(exe),
+        .None => is_executable_file("/usr/bin/xcrun"),
+    }
+}
+
+pub fn simctl_run(args: Vec<str>, timeout_seconds: f64) -> CommandResult needs { scour.Seams, std.sys.Env, std.sys.Process, std.os.Libc } {
+    match simctl_override_executable() {
+        .Some(exe) => run_command(exe, args, timeout_seconds),
+        .None => {
+            let all: Vec<str> = ["simctl"]
+            for a in args { all.push(a.clone()) }
+            run_command("/usr/bin/xcrun", all, timeout_seconds)
+        }
+    }
+}
+
+pub fn SimctlOracle.load(mut o: SimctlOracle) needs { scour.Seams, std.sys.Env, std.sys.Process, std.os.Libc } {
+    if o.loaded { return }
+    o.loaded = true
+    let result = simctl_run(["list", "devices", "--json"], 20.0)
+    if result.timed_out || result.exit_code != 0 { return }
+    let dom = try { std.json.decode_value_bytes(result.stdout, 256u64)? } catch { std.json.Bad { .. } => return }
+    match dom {
+        .Object { keys, values } => {
+            let top: Map<str, std.json.Value> = Map.new()
+            let ks: [str] = keys.view_of()
+            let vs: [std.json.Value] = values.view_of()
+            for i in 0..ks.len() { top.insert(ks[i].clone(), vs[i].clone()) }
+            match top.lookup("devices") {
+                .Some(.Object { keys: gk, values: gv }) => {
+                    let gks: [str] = gk.view_of()
+                    let gvs: [std.json.Value] = gv.view_of()
+                    for gi in 0..gks.len() {
+                        let runtime_id = gks[gi].clone()
+                        match gvs[gi].clone() {
+                            .List { items } => {
+                                let runtime_has_booted = false
+                                for el in items.view_of() {
+                                    match el.clone() {
+                                        .Object { keys: dk, values: dv } => {
+                                            let udid: Option<str> = .None
+                                            let state: Option<str> = .None
+                                            let runtime: Option<str> = .None
+                                            let name: Option<str> = .None
+                                            let last_used: Option<i64> = .None
+                                            let dks: [str] = dk.view_of()
+                                            let dvs: [std.json.Value] = dv.view_of()
+                                            for di in 0..dks.len() {
+                                                let key = dks[di].clone()
+                                                let val = dvs[di].clone()
+                                                if key == "udid" {
+                                                    match val { .Str { value } => udid = .Some(value.clone()), _ => () }
+                                                } else if key == "state" {
+                                                    match val { .Str { value } => state = .Some(value.clone()), _ => () }
+                                                } else if key == "runtime" {
+                                                    match val { .Str { value } => runtime = .Some(value.clone()), _ => () }
+                                                } else if key == "name" {
+                                                    match val { .Str { value } => name = .Some(value.clone()), _ => () }
+                                                } else if key == "lastUsedAt" {
+                                                    match val {
+                                                        .Str { value } => last_used = parse_plist_date(value.clone()),
+                                                        .Number { value } => {
+                                                            let f = try { std.num.parse_f64(value.text)? } catch { std.Malformed { .. } => -1.0 }
+                                                            if f >= 0.0 { last_used = .Some(f.to_i64()) }
+                                                        }
+                                                        _ => (),
+                                                    }
+                                                }
+                                            }
+                                            match (udid, state) {
+                                                (.Some(u), .Some(st)) => {
+                                                    if st == "Booted" { runtime_has_booted = true }
+                                                    let rt: Option<str> = match runtime {
+                                                        .Some(r) => Option.Some(r.clone()),
+                                                        .None => Option.Some(runtime_id.clone()),
+                                                    }
+                                                    o.devices.insert(u, SimDeviceInfo { state: st, runtime: rt, name, last_used_epoch: last_used })
+                                                }
+                                                _ => (),
+                                            }
+                                        }
+                                        _ => (),
+                                    }
+                                }
+                                if runtime_has_booted {
+                                    o.booted_runtimes.insert(runtime_id.clone())
+                                }
+                            }
+                            _ => (),
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
+        _ => (),
+    }
+}
+
+priv fn simctl_plist(path: str) -> Option<(Option<i64>, Option<str>, Option<str>)> needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if ScourPaths.is_symlink(path) { return .None }
+    let plist_path = "${path}/device.plist"
+    match plist_dict(plist_path) {
+        .Some(m) => {
+            let last = plist_date_epoch(m, "lastUsedAt")
+            let runtime = plist_str(m, "runtime")
+            let name = plist_str(m, "name")
+            .Some((last, runtime, name))
+        }
+        .None => .None,
+    }
+}
+
+pub fn SimctlOracle.evidence(mut o: SimctlOracle, udid: str, path: str) -> SimulatorEvidence needs { scour.Seams, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    SimctlOracle.load(mut o)
+    let info = o.devices.lookup(udid)
+    let plist = simctl_plist(path)
+    let ev = SimulatorEvidence {
+        udid: udid.clone(),
+        state: .None,
+        state_known: false,
+        last_used_at: .None,
+        runtime: .None,
+        name: .None,
+    }
+    match info {
+        .Some(inf) => {
+            ev.state = .Some(inf.state.clone())
+            ev.state_known = true
+            ev.runtime = inf.runtime.clone()
+            ev.name = inf.name.clone()
+            let epoch: Option<i64> = match inf.last_used_epoch {
+                .Some(e) => Option.Some(e),
+                .None => match plist {
+                    .Some((pe, _, _)) => pe,
+                    .None => Option.None,
+                },
+            }
+            match epoch {
+                .Some(e) => ev.last_used_at = .Some(rfc3339_of_epoch_sec(e)),
+                .None => (),
+            }
+        }
+        .None => {
+            match plist {
+                .Some((pe, pr, pn)) => {
+                    match pe {
+                        .Some(e) => ev.last_used_at = .Some(rfc3339_of_epoch_sec(e)),
+                        .None => (),
+                    }
+                    ev.runtime = pr
+                    ev.name = pn
+                }
+                .None => (),
+            }
+        }
+    }
+    ev
+}
+
+/// Returns Some(reason) when the device must be refused; None = passes
+/// the simulator-specific checks (generic guards still apply).
+pub fn SimctlOracle.refusal(mut o: SimctlOracle, udid: str, path: str, threshold_days: i64) -> Option<str> needs { scour.Seams, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock } {
+    SimctlOracle.load(mut o)
+    let info = match o.devices.lookup(udid) {
+        .Some(inf) => inf,
+        .None => return .Some("simulator state unknown for ${udid} (not reported by simctl); failing closed"),
+    }
+    if info.state != "Shutdown" {
+        return .Some("simulator state is ${info.state} for ${udid}; only Shutdown devices are eligible")
+    }
+    match info.runtime {
+        .Some(rt) => {
+            if o.booted_runtimes.contains(rt) {
+                return .Some("runtime ${rt} has a booted device; refusing devices on a runtime in use")
+            }
+        }
+        .None => (),
+    }
+    let last_used: Option<i64> = match info.last_used_epoch {
+        .Some(e) => Option.Some(e),
+        .None => match simctl_plist(path) {
+            .Some((pe, _, _)) => pe,
+            .None => Option.None,
+        },
+    }
+    match last_used {
+        .Some(epoch) => {
+            let age = std.num.max(0i64, (now_epoch_sec() - epoch) / 86400i64)
+            if age < threshold_days {
+                return .Some("simulator last used ${age}d ago (threshold ${threshold_days}d); too recent")
+            }
+        }
+        .None => (),
+    }
+    .None
+}
+
+// MARK: DeviceSupport versions
+
+/// First dotted-numeric token in a DeviceSupport directory name.
+pub fn device_support_parse(basename: str) -> Option<Vec<i64>> {
+    for token in basename.split(" ") {
+        let parts = token.split(".")
+        if parts.len() < 2u64 { continue }
+        let ok = true
+        let vals: Vec<i64> = []
+        for part in parts {
+            if part.is_empty() { ok = false; break }
+            let bytes: [u8] = part
+            for b in bytes {
+                if b < 48u8 || b > 57u8 { ok = false }
+            }
+            if !ok { break }
+            let v = try { std.num.parse_i64(part)? } catch { std.Malformed { .. } | std.Overflow { .. } => std.i64.MIN }
+            if v == std.i64.MIN { ok = false; break }
+            vals.push(v)
+        }
+        if ok { return .Some(vals) }
+    }
+    .None
+}
+
+pub fn device_support_compare(a: Vec<i64>, b: Vec<i64>) -> i64 {
+    let n = std.num.max(a.len(), b.len())
+    loop (i: u64 = 0) {
+        if i >= n { break 0i64 }
+        let x = if i < a.len() { a[i] } else { 0i64 }
+        let y = if i < b.len() { b[i] } else { 0i64 }
+        if x != y { break if x < y { -1i64 } else { 1i64 } }
+        continue(i + 1)
+    }
+}
+
+pub fn device_support_newest(home: str) -> Option<Vec<i64>> needs { std.sys.Fs } {
+    let base = "${home}/Library/Developer/Xcode/iOS DeviceSupport"
+    let entries = try { std.sys.Fs.list(base)? } catch { std.sys.IoError { .. } => return .None }
+    let best: Option<Vec<i64>> = .None
+    for e in entries {
+        match device_support_parse(e.name) {
+            .Some(v) => {
+                match best {
+                    .Some(bv) => {
+                        if device_support_compare(v, bv) > 0 { best = .Some(v) }
+                    }
+                    .None => best = .Some(v),
+                }
+            }
+            .None => (),
+        }
+    }
+    best
+}
+
+/// UDID-shaped directory names only (8-4-4-4-12 hex).
+pub fn is_udid(name: str) -> bool {
+    let parts = name.split("-")
+    if parts.len() != 5u64 { return false }
+    let lengths: Vec<u64> = [8u64, 4u64, 4u64, 4u64, 12u64]
+    for i in 0..5u64 {
+        let part = parts[i]
+        if part.len() != lengths[i] { return false }
+        let bytes: [u8] = part
+        for b in bytes {
+            let hex = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+            if !hex { return false }
+        }
+    }
+    true
+}
+
+test "udid and version" {
+    assert is_udid("11111111-1111-1111-1111-111111111111")
+    assert !is_udid("not-a-udid")
+    assert device_support_parse("iPad13,1 27.2.1 (24B156)") == .Some([27i64, 2i64, 1i64])
+    assert device_support_parse("15.0 (20A362)") == .Some([15i64, 0i64])
+    assert device_support_parse("random") == .None
+    assert device_support_compare([27i64, 2i64], [27i64, 2i64, 1i64]) < 0
+}

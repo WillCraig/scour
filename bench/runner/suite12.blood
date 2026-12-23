@@ -1,0 +1,555 @@
+namespace scourtest
+
+// Contract tests for git-tracked-path refusal (port of
+// bench/contract-tests-12-git-tracked). Fixtures only.
+
+pub const REAL_GIT12: str = "/usr/bin/git"
+
+pub fn git_env12() -> Vec<str> needs { std.sys.Env } {
+    env_pairs_with([
+        ("GIT_AUTHOR_NAME", "scour fixture"),
+        ("GIT_AUTHOR_EMAIL", "fixture@example.invalid"),
+        ("GIT_COMMITTER_NAME", "scour fixture"),
+        ("GIT_COMMITTER_EMAIL", "fixture@example.invalid"),
+        ("GIT_AUTHOR_DATE", "2026-12-01T00:00:00Z"),
+        ("GIT_COMMITTER_DATE", "2026-12-01T00:00:00Z"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+    ])
+}
+
+pub fn run_git12(args: Vec<str>, cwd: str) -> (bool, str) needs { std.sys.Process, std.sys.Env } {
+    let full: Vec<str> = ["-C", cwd.clone()]
+    for a in args { full.push(a.clone()) }
+    let cmd = std.sys.Command {
+        program: REAL_GIT12.clone(),
+        args: full,
+        cwd: "",
+        env: .Some(git_env12()),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return (false, "") }
+    if out.timed_out { return (false, out.stdout.clone()) }
+    match out.status {
+        std.sys.Exit.Code { code } => (code == 0u8, out.stdout.clone()),
+        _ => (false, out.stdout.clone()),
+    }
+}
+
+pub fn git12(args: Vec<str>, cwd: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let (ok, _) = run_git12(args, cwd)
+    ok
+}
+
+pub fn init_repo12(path: str, files: Vec<(str, str)>, ignore: Option<str>, push: bool, remote_root: str) -> bool needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs } {
+    mkdir_all_h(path.clone())
+    if !git12(["init", "-q", "-b", "main"], path.clone()) { return false }
+    git12(["config", "user.email", "fixture@example.invalid"], path.clone())
+    git12(["config", "user.name", "scour fixture"], path.clone())
+    match ignore.clone() {
+        .Some(ig) => write_text_h("${path}/.gitignore", ig.clone()),
+        .None => (),
+    }
+    for (rel, content) in files {
+        write_text_h("${path}/${rel}", content.clone())
+    }
+    if !git12(["add", "-A"], path.clone()) { return false }
+    if !git12(["commit", "-q", "--allow-empty", "-m", "fixture"], path.clone()) { return false }
+    if push {
+        let name = "${basename_of(path.clone())}.git"
+        let base = if remote_root.is_empty() { "${parent_of(path.clone())}/remotes" } else { remote_root.clone() }
+        mkdir_all_h(base.clone())
+        let bare = "${base}/${name}"
+        if exists_lp(bare.clone()) { remove_entry_h(bare.clone()) }
+        let cmd = std.sys.Command {
+            program: REAL_GIT12.clone(),
+            args: ["init", "--bare", "-q", "-b", "main", bare.clone()],
+            cwd: "",
+            env: .Some(git_env12()),
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            timeout_ns: 0u64,
+        }
+        let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return false }
+        match out.status {
+            std.sys.Exit.Code { code } => {
+                if code != 0u8 { return false }
+            }
+            _ => return false,
+        }
+        if !git12(["remote", "add", "origin", bare.clone()], path.clone()) { return false }
+        if !git12(["push", "-q", "origin", "main"], path.clone()) { return false }
+    }
+    true
+}
+
+pub fn force_track12(path: str, files: Vec<(str, str)>) -> bool needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs } {
+    for (rel, content) in files.clone() {
+        write_text_h("${path}/${rel}", content.clone())
+    }
+    let add_args: Vec<str> = ["add", "-f"]
+    for (rel, _) in files { add_args.push(rel.clone()) }
+    if !git12(add_args, path.clone()) { return false }
+    git12(["commit", "-q", "-m", "track fixture files"], path.clone())
+}
+
+pub struct Fixture12 {
+    pub dir: str,
+    pub home: str,
+    pub root: str,
+    pub remotes: str,
+    pub config: str,
+}
+
+pub fn fx12_new(prefix: str) -> Fixture12 needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let dir = temp_dir_h(prefix)
+    let home = "${dir}/home"
+    let root = "${home}/Developer"
+    let remotes = "${dir}/remotes"
+    mkdir_all_h(root.clone())
+    mkdir_all_h(remotes.clone())
+    let config = "${dir}/config.toml"
+    write_text_h(config.clone(), "roots = [\"~/Developer\"]\nscratch_dirs = [\"~/Developer/scratch-runs\", \"~/Developer/gitlink-parent/scratch\"]\n")
+    Fixture12 { dir: dir.clone(), home: home.clone(), root: root.clone(), remotes, config }
+}
+
+pub fn fx12_p(fx: Fixture12, rel: str) -> str {
+    "${fx.home}/${rel}"
+}
+
+pub fn fx12_repo(fx: Fixture12, rel: str, files: Vec<(str, str)>, ignore: Option<str>, push: bool) -> str needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs } {
+    let path = fx12_p(fx.clone(), rel.clone())
+    init_repo12(path.clone(), files.clone(), ignore.clone(), push, fx.remotes.clone())
+    path
+}
+
+pub fn fx12_run(binary: str, fx: Fixture12, args: Vec<str>, extra_env: Vec<(str, str)>, expect_json: bool, mut state: CheckState) -> (RunResult, Option<std.json.Value>) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let env: Vec<(str, str)> = [
+        ("HOME", fx.home.clone()),
+        ("SCOUR_TMUTIL", "/usr/bin/true"),
+        ("SCOUR_FAKE_TMUTIL_OUTPUT", ""),
+    ]
+    for (k, v) in extra_env { env.push((k.clone(), v.clone())) }
+    let cmd_args: Vec<str> = []
+    for a in args.clone() { cmd_args.push(a.clone()) }
+    if !args.is_empty() && (args[0] == "scan" || args[0] == "clean") {
+        let has_config = false
+        let has_root = false
+        for a in args.clone() {
+            if a == "--config" { has_config = true }
+            if a == "--root" || a.starts_with("--root=") { has_root = true }
+        }
+        if !has_config {
+            cmd_args.push("--config")
+            cmd_args.push(fx.config.clone())
+        }
+        if !has_root {
+            cmd_args.push("--root")
+            cmd_args.push(fx.root.clone())
+        }
+    }
+    let r = run_binary(binary.clone(), cmd_args.clone(), env, "", 180.0)
+    let data: Option<std.json.Value> = .None
+    if expect_json && r.stdout.trim().starts_with("{") {
+        match parse_dom(r.stdout.clone()) {
+            .Some(d) => data = .Some(d),
+            .None => check(mut state, false, "valid JSON for ${join_args(cmd_args.clone())}", "parse error"),
+        }
+    }
+    (r, data)
+}
+
+pub fn fx12_rel(path: str) -> str {
+    if path.starts_with("/private/tmp/") {
+        "/tmp/${path["/private/tmp/".len()..path.len()]}"
+    } else {
+        path.clone()
+    }
+}
+
+pub fn fx12_by_suffix(items: Vec<std.json.Value>, suffix: str) -> Option<std.json.Value> {
+    let suf = fx12_rel(suffix.clone())
+    for it in items {
+        if fx12_rel(item_str(it.clone(), "path")).ends_with(suf) {
+            return .Some(it.clone())
+        }
+    }
+    .None
+}
+
+pub fn expect_item12(mut state: CheckState, items: Vec<std.json.Value>, suffix: str, safe: bool, label: str, reason_contains: Option<str>, reason_excludes: Option<str>, category: Option<str>) -> Option<std.json.Value> needs { std.sys.Stdio } {
+    let it = match fx12_by_suffix(items.clone(), suffix.clone()) {
+        .Some(v) => v,
+        .None => {
+            check(mut state, false, "${label}: item present", suffix.clone())
+            return .None
+        }
+    }
+    check(mut state, item_safe(it.clone()) == safe, "${label}: safe=${if safe { "true" } else { "false" }}", "")
+    match category.clone() {
+        .Some(cat) => check(mut state, item_str(it.clone(), "category") == cat, "${label}: category=${cat}", item_str(it.clone(), "category")),
+        .None => (),
+    }
+    let reason = item_reason(it.clone())
+    match reason_contains.clone() {
+        .Some(rc) => check(mut state, reason.contains(rc.clone()), "${label}: reason contains ${rc}", reason.clone()),
+        .None => (),
+    }
+    match reason_excludes.clone() {
+        .Some(re) => check(mut state, !reason.contains(re.clone()), "${label}: reason excludes ${re}", reason.clone()),
+        .None => (),
+    }
+    .Some(it.clone())
+}
+
+pub fn fx12_write(path: str, text: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    write_text_h(path.clone(), text.clone())
+}
+
+pub fn setup_main_fixture12() -> Fixture12 needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let fx = fx12_new("scour-tracked-")
+    let old = std.time.wall_ns() / 1000000000i64 - 40i64 * 86400i64
+
+    fx12_repo(fx.clone(), "Developer/tracked-node", [("package.json", "{}\n"), ("node_modules/lib/index.js", "tracked dep\n")], .None, true)
+
+    fx12_write("${fx.home}/Developer/untracked-node/package.json", "{}\n")
+    fx12_write("${fx.home}/Developer/untracked-node/node_modules/x/index.js", "x\n")
+    age_tree_old_h("${fx.home}/Developer/untracked-node", old)
+
+    fx12_repo(fx.clone(), "Developer/ignored-node", [("package.json", "{}\n")], .Some("node_modules/\n"), true)
+    fx12_write("${fx.home}/Developer/ignored-node/node_modules/x/index.js", "x\n")
+    age_tree_old_h("${fx.home}/Developer/ignored-node", old)
+
+    let excluded = fx12_repo(fx.clone(), "Developer/excluded-node", [("package.json", "{}\n")], .None, true)
+    fx12_write("${excluded}/.git/info/exclude", "node_modules/\n")
+    fx12_write("${excluded}/node_modules/x/index.js", "x\n")
+    age_tree_old_h(excluded.clone(), old)
+
+    let vis = fx12_repo(fx.clone(), "Developer/visible-untracked-node", [("package.json", "{}\n")], .None, true)
+    fx12_write("${vis}/node_modules/x/index.js", "x\n")
+
+    let partial = fx12_repo(fx.clone(), "Developer/partial-node", [("package.json", "{}\n")], .Some("node_modules/\n"), true)
+    force_track12(partial.clone(), [("node_modules/tracked.js", "tracked\n")])
+    fx12_write("${partial}/node_modules/untracked.js", "untracked ignored\n")
+    age_tree_old_h(partial.clone(), old)
+
+    let staged = fx12_repo(fx.clone(), "Developer/staged-node", [("package.json", "{}\n")], .Some("node_modules/\n"), true)
+    fx12_write("${staged}/node_modules/added.js", "staged\n")
+    git12(["add", "-f", "node_modules/added.js"], staged.clone())
+
+    let deleted = fx12_repo(fx.clone(), "Developer/deleted-worktree-node", [("package.json", "{}\n")], .None, true)
+    force_track12(deleted.clone(), [("node_modules/deleted.js", "tracked then deleted\n")])
+    let _u = try { std.os.unlink("${deleted}/node_modules/deleted.js")?; true } catch { std.os.Errno { .. } => false }
+    fx12_write("${deleted}/node_modules/.keepdir", "")
+    git12(["add", "-f", "node_modules/.keepdir"], deleted.clone())
+
+    fx12_repo(fx.clone(), "Developer/tracked-rust", [("Cargo.toml", "[package]\nname='x'\n"), ("target/debug/out", "tracked rust output\n")], .None, true)
+    fx12_repo(fx.clone(), "Developer/tracked-swift", [("Package.swift", "// swift\n"), (".build/debug/out", "tracked swift output\n")], .None, true)
+    fx12_repo(fx.clone(), "Developer/tracked-next", [("package.json", "{}\n"), ("next.config.js", "module.exports={}\n"), (".next/server/app.js", "tracked next output\n")], .None, true)
+    fx12_repo(fx.clone(), "Developer/tracked-xcresults", [("results/Task[1].xcresult/data.txt", "tracked xcresult\n")], .None, true)
+
+    let parent = fx12_repo(fx.clone(), "Developer/nested-parent", [("root.txt", "parent\n")], .None, true)
+    let inner_clean = fx12_repo(fx.clone(), "Developer/nested-parent/inner-clean", [("package.json", "{}\n")], .Some("node_modules/\n"), true)
+    fx12_write("${inner_clean}/node_modules/x/index.js", "x\n")
+    age_tree_old_h(inner_clean.clone(), old)
+    let inner_tracked = fx12_repo(fx.clone(), "Developer/nested-parent/inner-tracked", [("package.json", "{}\n"), ("node_modules/x/index.js", "tracked inner\n")], .None, true)
+    let _ = inner_tracked
+    git12(["add", "inner-clean"], parent.clone())
+    git12(["add", "inner-tracked"], parent.clone())
+    git12(["commit", "-q", "-m", "add nested repos as gitlinks"], parent.clone())
+    git12(["push", "-q", "origin", "main"], parent.clone())
+
+    let gl_parent = fx12_repo(fx.clone(), "Developer/gitlink-node", [("package.json", "{}\n")], .None, true)
+    let sub_node = fx12_repo(fx.clone(), "Developer/gitlink-node/node_modules", [], .None, true)
+    let _ = sub_node
+    git12(["add", "node_modules"], gl_parent.clone())
+    git12(["commit", "-q", "-m", "track nested repo as node_modules gitlink"], gl_parent.clone())
+    git12(["push", "-q", "origin", "main"], gl_parent.clone())
+
+    let wt_main_tracked = fx12_repo(fx.clone(), "Developer/wt-main-tracked", [("package.json", "{}\n"), ("node_modules/x/index.js", "tracked in main\n")], .None, true)
+    let wt_tracked = "${fx.home}/Developer/worktrees-tracked/wt-node"
+    mkdir_all_h(parent_of(wt_tracked.clone()))
+    git12(["worktree", "add", "-q", wt_tracked.clone(), "HEAD"], wt_main_tracked.clone())
+    age_tree_old_h(wt_tracked.clone(), old)
+
+    let wt_main_clean = fx12_repo(fx.clone(), "Developer/wt-main-clean", [("package.json", "{}\n")], .Some("node_modules/\n"), true)
+    let wt_clean = "${fx.home}/Developer/worktrees-clean/wt-node"
+    mkdir_all_h(parent_of(wt_clean.clone()))
+    git12(["worktree", "add", "-q", wt_clean.clone(), "HEAD"], wt_main_clean.clone())
+    fx12_write("${wt_clean}/node_modules/x/index.js", "x\n")
+    age_tree_old_h(wt_clean.clone(), old)
+
+    let downloads = fx12_repo(fx.clone(), "Downloads", [("TrackedSetup.dmg", "tracked installer\n")], .None, true)
+    age_tree_old_h(downloads.clone(), old)
+
+    let scratch_clean = fx12_repo(fx.clone(), "Developer/scratch-runs/clone-clean", [("src.txt", "clean\n")], .None, true)
+    age_tree_old_h(scratch_clean.clone(), old)
+    let parent_scratch = fx12_repo(fx.clone(), "Developer/gitlink-parent", [("root.txt", "parent\n")], .None, true)
+    let scratch_gitlink = fx12_repo(fx.clone(), "Developer/gitlink-parent/scratch/clone-gitlink", [("src.txt", "nested\n")], .None, true)
+    age_tree_old_h(scratch_gitlink.clone(), old)
+    git12(["add", "scratch/clone-gitlink"], parent_scratch.clone())
+    git12(["commit", "-q", "-m", "track scratch clone as gitlink"], parent_scratch.clone())
+    git12(["push", "-q", "origin", "main"], parent_scratch.clone())
+
+    let dur = fx12_repo(fx.clone(), "Developer/dirty-unpushed-rust", [("Cargo.toml", "[package]\nname='x'\n"), ("src.txt", "v1\n")], .Some("target/\n"), true)
+    fx12_write("${dur}/src.txt", "stash me\n")
+    git12(["stash", "push", "-q", "-m", "fixture stash"], dur.clone())
+    fx12_write("${dur}/unpushed.txt", "unpushed\n")
+    git12(["add", "-A"], dur.clone())
+    git12(["commit", "-q", "-m", "unpushed commit"], dur.clone())
+    fx12_write("${dur}/src.txt", "dirty change\n")
+    fx12_write("${dur}/target/debug/out", "gitignored build output\n")
+    age_tree_old_h(dur.clone(), old)
+
+    let uir = fx12_repo(fx.clone(), "Developer/untracked-inside-rust", [("Cargo.toml", "[package]\nname='x'\n")], .None, true)
+    fx12_write("${uir}/target/debug/out", "unignored untracked output\n")
+    age_tree_old_h(uir.clone(), old)
+
+    let scratch_dirty = fx12_repo(fx.clone(), "Developer/scratch-runs/clone-dirty", [("src.txt", "clean\n")], .None, true)
+    fx12_write("${scratch_dirty}/src.txt", "dirty scratch clone\n")
+    age_tree_old_h(scratch_dirty.clone(), old)
+
+    fx
+}
+
+pub fn make_failing_git_wrapper12(path: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let script = "#!/usr/bin/env python3\n"
+    script.push("import os, sys\n")
+    script.push("args = sys.argv[1:]\n")
+    script.push("if \"ls-files\" in args:\n")
+    script.push("    sys.stderr.write(\"fake git: ls-files forced failure\\n\")\n")
+    script.push("    sys.exit(1)\n")
+    script.push("os.execv(\"${REAL_GIT12}\", [\"${REAL_GIT12}\", *args])\n")
+    write_text_h(path.clone(), script)
+    chmod755_h(path.clone())
+}
+
+pub fn make_flip_git_wrapper12(path: str, target_repo: str, state_file: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let script = "#!/usr/bin/env python3\n"
+    script.push("import os, subprocess, sys\n")
+    script.push("args = sys.argv[1:]\n")
+    script.push("repo = None\n")
+    script.push("if \"-C\" in args:\n")
+    script.push("    i = args.index(\"-C\")\n")
+    script.push("    if i + 1 < len(args):\n")
+    script.push("        repo = os.path.normpath(args[i + 1])\n")
+    script.push("target = os.path.normpath(${json_escape_h(target_repo.clone())})\n")
+    script.push("real = \"${REAL_GIT12}\"\n")
+    script.push("env = dict(os.environ)\n")
+    script.push("def realgit(a):\n")
+    script.push("    return subprocess.run([real, *a], env=env)\n")
+    script.push("if \"ls-files\" in args and repo == target:\n")
+    script.push("    if not os.path.exists(${json_escape_h(state_file.clone())}):\n")
+    script.push("        with open(${json_escape_h(state_file.clone())}, \"w\") as fh:\n")
+    script.push("            fh.write(\"first\\n\")\n")
+    script.push("        r = realgit(args)\n")
+    script.push("        sys.exit(r.returncode)\n")
+    script.push("    subprocess.run([real, \"-C\", target, \"config\", \"user.email\", \"fixture@example.invalid\"], env=env)\n")
+    script.push("    subprocess.run([real, \"-C\", target, \"config\", \"user.name\", \"scour fixture\"], env=env)\n")
+    script.push("    subprocess.run([real, \"-C\", target, \"add\", \"-f\", \"node_modules\"], env=env)\n")
+    script.push("    subprocess.run([real, \"-C\", target, \"commit\", \"-q\", \"-m\", \"became tracked\"], env=env)\n")
+    script.push("    subprocess.run([real, \"-C\", target, \"push\", \"-q\", \"origin\", \"main\"], env=env)\n")
+    script.push("    r = realgit(args)\n")
+    script.push("    sys.exit(r.returncode)\n")
+    script.push("r = realgit(args)\n")
+    script.push("sys.exit(r.returncode)\n")
+    write_text_h(path.clone(), script)
+    chmod755_h(path.clone())
+}
+
+pub fn json_escape_h(s: str) -> str {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34u8)
+    for b in bytes {
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else { out.push_byte(b) }
+    }
+    out.push_byte(34u8)
+    try { out.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+pub fn run_suite12(binary: str, production: Option<str>, keep_fixtures: bool) -> u8 needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock } {
+    let state = CheckState.new()
+    print_line("binary: ${binary}")
+    let kept: Vec<str> = []
+
+    print_line("== scan: git-tracked paths refused, untracked/ignored/non-repo eligible ==")
+    let fx = setup_main_fixture12()
+    let (r, data) = fx12_run(binary.clone(), fx.clone(), ["scan", "--json"], [], true, mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "scan exits 0", "rc=${r.exit_code} err=${r.stderr}")
+    match data.clone() {
+        .Some(d) => {
+            let items = items_list_of(d.clone())
+            expect_item12(mut state, items.clone(), "Developer/tracked-node/node_modules", false, "tracked node_modules refused", .Some("git-tracked files inside — not disposable"), .None, .Some("node-modules"))
+            expect_item12(mut state, items.clone(), "Developer/untracked-node/node_modules", true, "non-repo untracked node_modules unaffected/eligible", .None, .None, .Some("node-modules"))
+            expect_item12(mut state, items.clone(), "Developer/ignored-node/node_modules", true, "ignored node_modules eligible", .None, .None, .Some("node-modules"))
+            expect_item12(mut state, items.clone(), "Developer/excluded-node/node_modules", true, "untracked (info/exclude) node_modules eligible", .None, .None, .Some("node-modules"))
+            let vis = expect_item12(mut state, items.clone(), "Developer/visible-untracked-node/node_modules", false, "visible untracked node_modules blocked by narrow path-scoped guard", .Some("non-ignored untracked or modified files inside"), .Some("git-tracked files inside"), .None)
+            match vis.clone() {
+                .Some(it) => check(mut state, item_reason(it.clone()).contains("untracked"), "visible untracked reason is narrow untracked guard", item_reason(it.clone())),
+                .None => (),
+            }
+            expect_item12(mut state, items.clone(), "Developer/partial-node/node_modules", false, "partially tracked node_modules refused", .Some("git-tracked files inside"), .None, .None)
+            expect_item12(mut state, items.clone(), "Developer/staged-node/node_modules", false, "staged addition in node_modules refused", .Some("git-tracked files inside"), .None, .None)
+            expect_item12(mut state, items.clone(), "Developer/deleted-worktree-node/node_modules", false, "tracked file deleted in worktree still tracked/refused", .Some("git-tracked files inside"), .None, .None)
+            expect_item12(mut state, items.clone(), "Developer/tracked-rust/target", false, "tracked rust target refused", .Some("git-tracked files inside"), .None, .Some("rust-target"))
+            expect_item12(mut state, items.clone(), "Developer/tracked-swift/.build", false, "tracked swift .build refused", .Some("git-tracked files inside"), .None, .Some("swift-build"))
+            expect_item12(mut state, items.clone(), "Developer/tracked-next/.next", false, "tracked next .next refused", .Some("git-tracked files inside"), .None, .Some("next-build"))
+            expect_item12(mut state, items.clone(), "Developer/tracked-xcresults/results/Task[1].xcresult", false, "tracked xcresult with glob chars refused (literal pathspec)", .Some("git-tracked files inside"), .None, .Some("xcresult"))
+            expect_item12(mut state, items.clone(), "Developer/nested-parent/inner-clean/node_modules", true, "nested repo clean ignored node_modules eligible (innermost + parent clear)", .None, .None, .Some("node-modules"))
+            expect_item12(mut state, items.clone(), "Developer/nested-parent/inner-tracked/node_modules", false, "nested repo tracked node_modules refused (innermost repo)", .Some("git-tracked files inside"), .None, .Some("node-modules"))
+            expect_item12(mut state, items.clone(), "Developer/gitlink-node/node_modules", false, "parent tracked gitlink node_modules refused", .Some("git-tracked files inside"), .None, .Some("node-modules"))
+            expect_item12(mut state, items.clone(), "Developer/worktrees-tracked/wt-node/node_modules", false, "linked worktree (.git file) tracked node_modules refused", .Some("git-tracked files inside"), .None, .Some("node-modules"))
+            expect_item12(mut state, items.clone(), "Developer/worktrees-clean/wt-node/node_modules", true, "linked worktree (.git file) ignored node_modules eligible", .None, .None, .Some("node-modules"))
+            expect_item12(mut state, items.clone(), "Developer/scratch-runs/clone-clean", true, "clean pushed scratch clone own tracked checkout stays eligible", .None, .None, .Some("scratch-clone"))
+            expect_item12(mut state, items.clone(), "Developer/gitlink-parent/scratch/clone-gitlink", false, "scratch clone tracked as parent gitlink refused", .Some("git-tracked files inside"), .None, .Some("scratch-clone"))
+            expect_item12(mut state, items.clone(), "Developer/dirty-unpushed-rust/target", true, "gitignored rust target in dirty+unpushed+stash repo eligible (narrow guard)", .None, .Some("unpushed"), .Some("rust-target"))
+            expect_item12(mut state, items.clone(), "Developer/untracked-inside-rust/target", false, "rust target with non-ignored untracked file refused (narrow guard)", .Some("non-ignored untracked or modified files inside"), .None, .Some("rust-target"))
+            expect_item12(mut state, items.clone(), "Developer/scratch-runs/clone-dirty", false, "dirty scratch clone still refused by full repo-wide guard", .Some("uncommitted or untracked changes"), .None, .Some("scratch-clone"))
+        }
+        .None => (),
+    }
+    print_line("== central guard covers non-build categories (tracked installer in repo) ==")
+    let (r, di) = fx12_run(binary.clone(), fx.clone(), ["scan", "--json", "--include-global-caches", "--category", "installer"], [], true, mut state)
+    check(mut state, r.exit_code == 0 && di.is_some(), "tracked installer scan exits 0", "rc=${r.exit_code} err=${r.stderr}")
+    match di.clone() {
+        .Some(d) => {
+            expect_item12(mut state, items_list_of(d.clone()), "Downloads/TrackedSetup.dmg", false, "tracked installer inside repo refused", .Some("git-tracked files inside — not disposable"), .None, .Some("installer"))
+        }
+        .None => (),
+    }
+    print_line("== apply (fixture): selected tracked node_modules is refused and survives ==")
+    let sel = "${fx.dir}/selection-tracked.json"
+    write_text_h(sel.clone(), "{\"schema_version\": 1, \"paths\": [${json_escape_h(fx12_p(fx.clone(), "Developer/tracked-node/node_modules"))}]}")
+    let (r, data) = fx12_run(binary.clone(), fx.clone(), ["clean", "--json", "--apply", "--permanent", "--category", "node-modules", "--selection-file", sel.clone()], [], true, mut state)
+    check(mut state, r.exit_code == 1, "tracked selection apply exits 1", "rc=${r.exit_code} err=${r.stderr}")
+    check(mut state, is_directory_lp(fx12_p(fx.clone(), "Developer/tracked-node/node_modules")), "tracked node_modules SURVIVES fixture apply", "")
+    check(mut state, exists_lp(fx12_p(fx.clone(), "Developer/tracked-node/node_modules/lib/index.js")), "tracked node_modules file intact after fixture apply", "")
+    match data.clone() {
+        .Some(d) => {
+            match fx12_by_suffix(items_list_of(d.clone()), "Developer/tracked-node/node_modules") {
+                .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(false) && !item_safe(it.clone()), "tracked selection item deleted=false safe=false", ""),
+                .None => check(mut state, false, "tracked selection item deleted=false safe=false", ""),
+            }
+        }
+        .None => (),
+    }
+    print_line("== git error fail-closed (SCOUR_GIT wrapper fails ls-files only) ==")
+    let fail_wrapper = "${fx.dir}/fake-git-fail"
+    make_failing_git_wrapper12(fail_wrapper.clone())
+    let (r, data) = fx12_run(binary.clone(), fx.clone(), ["scan", "--json", "--category", "node-modules"], [("SCOUR_GIT", fail_wrapper.clone())], true, mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "git-error scan returns JSON, exits 0", "rc=${r.exit_code} err=${r.stderr}")
+    match data.clone() {
+        .Some(d) => {
+            match fx12_by_suffix(items_list_of(d.clone()), "Developer/ignored-node/node_modules") {
+                .Some(it) => {
+                    check(mut state, !item_safe(it.clone()), "git ls-files error fails closed (safe=false)", "")
+                    let reason = item_reason(it.clone())
+                    check(mut state, reason.contains("failing closed") || reason.contains("tracked-file check failed"), "git error reason says failing closed", reason.clone())
+                    check(mut state, !reason.contains("git-tracked files inside"), "git error reason is not a false tracked verdict", reason.clone())
+                }
+                .None => check(mut state, false, "git ls-files error fails closed (safe=false)", ""),
+            }
+            match fx12_by_suffix(items_list_of(d.clone()), "Developer/untracked-node/node_modules") {
+                .Some(it) => check(mut state, item_safe(it.clone()), "non-repo candidate still unaffected by broken git (no git cost)", ""),
+                .None => check(mut state, false, "non-repo candidate still unaffected by broken git (no git cost)", ""),
+            }
+        }
+        .None => (),
+    }
+
+    // deletion-time flip fixture
+    let fx2 = fx12_new("scour-tracked-flip-")
+    let flip_repo = fx12_repo(fx2.clone(), "Developer/flip-node", [("package.json", "{}\n")], .Some("node_modules/\n"), true)
+    fx12_write("${flip_repo}/node_modules/x/index.js", "x\n")
+    age_tree_old_h(flip_repo.clone(), std.time.wall_ns() / 1000000000i64 - 40i64 * 86400i64)
+    let (r, d0) = fx12_run(binary.clone(), fx2.clone(), ["scan", "--json", "--category", "node-modules"], [], true, mut state)
+    check(mut state, r.exit_code == 0 && d0.is_some(), "flip fixture initial scan exits 0", "rc=${r.exit_code}")
+    match d0.clone() {
+        .Some(d) => {
+            match fx12_by_suffix(items_list_of(d.clone()), "Developer/flip-node/node_modules") {
+                .Some(it) => check(mut state, item_safe(it.clone()), "flip fixture ignored node_modules initially safe", ""),
+                .None => check(mut state, false, "flip fixture ignored node_modules initially safe", ""),
+            }
+        }
+        .None => (),
+    }
+    let state_file = "${fx2.dir}/flip-state"
+    let flip_wrapper = "${fx2.dir}/fake-git-flip"
+    make_flip_git_wrapper12(flip_wrapper.clone(), flip_repo.clone(), state_file.clone())
+    let sel2 = "${fx2.dir}/selection-flip.json"
+    write_text_h(sel2.clone(), "{\"schema_version\": 1, \"paths\": [${json_escape_h("${flip_repo}/node_modules")}]}")
+    let (r, d1) = fx12_run(binary.clone(), fx2.clone(), ["clean", "--json", "--apply", "--permanent", "--category", "node-modules", "--selection-file", sel2.clone()], [("SCOUR_GIT", flip_wrapper.clone())], true, mut state)
+    check(mut state, r.exit_code == 1, "became-tracked selection apply exits 1", "rc=${r.exit_code} err=${r.stderr}")
+    check(mut state, exists_lp(state_file.clone()), "fake git saw scan-time ls-files query", "")
+    check(mut state, is_directory_lp("${flip_repo}/node_modules"), "node_modules SURVIVES after becoming tracked before deletion", "")
+    check(mut state, exists_lp("${flip_repo}/node_modules/x/index.js"), "node_modules contents survive deletion-time tracked refusal", "")
+    let (ls_ok, ls_out) = run_git12(["ls-files", "--", "node_modules"], flip_repo.clone())
+    let _ = ls_ok
+    check(mut state, !ls_out.trim().is_empty(), "fixture node_modules is indeed tracked at deletion time", ls_out.clone())
+    match d1.clone() {
+        .Some(d) => {
+            match fx12_by_suffix(items_list_of(d.clone()), "Developer/flip-node/node_modules") {
+                .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(false), "deletion-time tracked item reported deleted=false", ""),
+                .None => check(mut state, false, "deletion-time tracked item reported deleted=false", ""),
+            }
+            let errs = ""
+            for e in dom_list(dom_get_or_null(d.clone(), "errors")) ?? [] {
+                errs.push(item_str(e.clone(), "message"))
+                errs.push(" ")
+            }
+            check(mut state, errs.contains("skipped at deletion time") && errs.contains("git-tracked files inside"), "deletion-time error names tracked refusal", errs.clone())
+        }
+        .None => (),
+    }
+
+    match production.clone() {
+        .Some(prod) => {
+            print_line("== production build ignores SCOUR_GIT seam (probe) ==")
+            print_line("production binary: ${prod}")
+            let fail_wrapper2 = "${fx.dir}/fake-git-prod-probe"
+            make_failing_git_wrapper12(fail_wrapper2.clone())
+            let (rp, dp) = fx12_run(prod.clone(), fx.clone(), ["scan", "--json", "--category", "node-modules"], [("SCOUR_GIT", fail_wrapper2.clone())], true, mut state)
+            check(mut state, rp.exit_code == 0 && dp.is_some(), "production scan exits 0", "rc=${rp.exit_code} err=${rp.stderr}")
+            match dp.clone() {
+                .Some(d) => {
+                    match fx12_by_suffix(items_list_of(d.clone()), "Developer/ignored-node/node_modules") {
+                        .Some(it) => check(mut state, item_safe(it.clone()), "production ignores SCOUR_GIT failure seam (real git used, eligible)", ""),
+                        .None => check(mut state, false, "production ignores SCOUR_GIT failure seam (real git used, eligible)", ""),
+                    }
+                    match fx12_by_suffix(items_list_of(d.clone()), "Developer/tracked-node/node_modules") {
+                        .Some(it) => check(mut state, !item_safe(it.clone()) && item_reason(it.clone()).contains("git-tracked files inside"), "production still refuses real tracked node_modules", ""),
+                        .None => check(mut state, false, "production still refuses real tracked node_modules", ""),
+                    }
+                }
+                .None => (),
+            }
+            let (rs, ds) = fx12_run(binary.clone(), fx.clone(), ["scan", "--json", "--category", "node-modules"], [("SCOUR_GIT", fail_wrapper2.clone())], true, mut state)
+            match ds.clone() {
+                .Some(d) => {
+                    match fx12_by_suffix(items_list_of(d.clone()), "Developer/ignored-node/node_modules") {
+                        .Some(it) => check(mut state, !item_safe(it.clone()), "seam binary honors SCOUR_GIT failure (control)", ""),
+                        .None => check(mut state, false, "seam binary honors SCOUR_GIT failure (control)", ""),
+                    }
+                }
+                .None => (),
+            }
+            let _ = rs
+        }
+        .None => (),
+    }
+
+    if keep_fixtures {
+        kept.push(fx.dir.clone())
+        kept.push(fx2.dir.clone())
+        print_line("fixtures kept: ${join_args(kept.clone())}")
+    } else {
+        remove_entry_h(fx.dir.clone())
+        remove_entry_h(fx2.dir.clone())
+    }
+    finish(mut state, "CONTRACT TESTS FAILED:", "CONTRACT TESTS PASSED")
+}

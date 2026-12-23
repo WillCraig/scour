@@ -1,0 +1,403 @@
+namespace scourmb
+
+// Mirrors of the engine's schema_version 1 JSON (docs/SPEC.md), parsed
+// from the std.json DOM. The app is a dumb renderer: schema mismatch
+// is an error state in which the app does nothing.
+
+pub fn dom_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            let ks: [str] = keys.view_of()
+            let vs: [std.json.Value] = values.view_of()
+            let found: Option<std.json.Value> = .None
+            for i in 0..ks.len() {
+                if ks[i] == key {
+                    found = .Some(vs[i].clone())
+                }
+            }
+            found
+        }
+        _ => .None,
+    }
+}
+
+pub fn dom_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+pub fn dom_u64(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => try { .Some(std.num.parse_u64(value.text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None },
+        _ => .None,
+    }
+}
+
+pub fn dom_i64(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => try { .Some(std.num.parse_i64(value.text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None },
+        _ => .None,
+    }
+}
+
+pub fn dom_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => try { .Some(std.num.parse_f64(value.text)?) } catch { std.Malformed { .. } => .None },
+        _ => .None,
+    }
+}
+
+pub fn dom_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn dom_list(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for it in items.view_of() { out.push(it.clone()) }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+pub fn parse_json_dom(text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.decode_value_bytes(text, 256u64)?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub struct ScanItem {
+    pub path: str,
+    pub category: str,
+    pub bytes: u64,
+    pub file_count: u64,
+    pub age_days: i64,
+    pub safe: bool,
+    pub reason: str,
+    pub scope: Option<str>,
+    pub contained_by: Option<str>,
+    pub prune_only: Option<bool>,
+    pub selected: Option<bool>,
+    pub deleted: Option<bool>,
+    pub report_only: Option<bool>,
+    pub browser: Option<str>,
+    pub browser_running: Option<bool>,
+    pub installer_type: Option<str>,
+    pub device_name: Option<str>,
+    pub backup_date: Option<str>,
+    pub snapshot_name: Option<str>,
+    pub snapshot_size_known: Option<bool>,
+    pub owner_app_name: Option<str>,
+    pub owner_bundle_id: Option<str>,
+    pub match_basis: Option<str>,
+}
+
+pub fn scan_item_is_protected(item: ScanItem) -> bool {
+    item.reason.starts_with("protected by config rule") || item.reason.starts_with("contains protected path")
+}
+
+pub fn scan_item_is_report_only(item: ScanItem) -> bool {
+    item.report_only == .Some(true) || catalog_is_report_only(item.category.clone())
+}
+
+pub fn scan_item_display_path(item: ScanItem) -> str {
+    let parts = item.path.split("/")
+    let comps: Vec<str> = []
+    for p in parts {
+        if !p.is_empty() { comps.push(p.clone()) }
+    }
+    if comps.len() <= 2u64 { return item.path.clone() }
+    "${comps[comps.len() - 2]}/${comps[comps.len() - 1]}"
+}
+
+pub fn parse_scan_item(v: std.json.Value) -> Option<ScanItem> {
+    let path = dom_str(dom_get(v.clone(), "path") ?? return .None)?
+    let category = dom_str(dom_get(v.clone(), "category") ?? return .None)?
+    let bytes_v = dom_u64(dom_get(v.clone(), "bytes") ?? return .None)?
+    let safe_v = dom_bool(dom_get(v.clone(), "safe") ?? return .None)?
+    let reason_v = dom_str(dom_get(v.clone(), "reason") ?? return .None)?
+    .Some(ScanItem {
+        path,
+        category,
+        bytes: bytes_v,
+        file_count: dom_u64(dom_get(v.clone(), "file_count") ?? .Number { value: std.json.Number { text: "0" } }) ?? 0u64,
+        age_days: dom_i64(dom_get(v.clone(), "age_days") ?? .Number { value: std.json.Number { text: "0" } }) ?? 0i64,
+        safe: safe_v,
+        reason: reason_v,
+        scope: dom_str(dom_get(v.clone(), "scope") ?? .Null),
+        contained_by: dom_str(dom_get(v.clone(), "contained_by") ?? .Null),
+        prune_only: dom_bool(dom_get(v.clone(), "prune_only") ?? .Null),
+        selected: dom_bool(dom_get(v.clone(), "selected") ?? .Null),
+        deleted: dom_bool(dom_get(v.clone(), "deleted") ?? .Null),
+        report_only: dom_bool(dom_get(v.clone(), "report_only") ?? .Null),
+        browser: dom_str(dom_get(v.clone(), "browser") ?? .Null),
+        browser_running: dom_bool(dom_get(v.clone(), "browser_running") ?? .Null),
+        installer_type: dom_str(dom_get(v.clone(), "installer_type") ?? .Null),
+        device_name: dom_str(dom_get(v.clone(), "device_name") ?? .Null),
+        backup_date: dom_str(dom_get(v.clone(), "backup_date") ?? .Null),
+        snapshot_name: dom_str(dom_get(v.clone(), "snapshot_name") ?? .Null),
+        snapshot_size_known: dom_bool(dom_get(v.clone(), "snapshot_size_known") ?? .Null),
+        owner_app_name: dom_str(dom_get(v.clone(), "owner_app_name") ?? .Null),
+        owner_bundle_id: dom_str(dom_get(v.clone(), "owner_bundle_id") ?? .Null),
+        match_basis: dom_str(dom_get(v.clone(), "match_basis") ?? .Null),
+    })
+}
+
+pub struct ScanSummary {
+    pub item_count: i64,
+    pub total_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub skipped_bytes: u64,
+    pub freed_bytes: u64,
+    pub by_category: Map<str, (i64, u64)>,
+}
+
+pub fn summary_counted_bytes(items: Vec<ScanItem>) -> u64 {
+    let paths: Set<str> = Set.new()
+    for it in items.clone() { paths.insert(it.path.clone()) }
+    let total: u64 = 0
+    for it in items {
+        let counted = match it.contained_by.clone() {
+            .None => true,
+            .Some(cb) => !paths.contains(cb),
+        }
+        if counted { total = total + it.bytes }
+    }
+    total
+}
+
+pub struct ScanErrorEntry {
+    pub path: str,
+    pub message: str,
+}
+
+pub struct ScanResult {
+    pub schema_version: i64,
+    pub tool_name: str,
+    pub command: str,
+    pub mode: str,
+    pub generated_at: Option<str>,
+    pub summary: ScanSummary,
+    pub items: Vec<ScanItem>,
+    pub errors: Vec<ScanErrorEntry>,
+}
+
+pub fn parse_scan_result(text: str) -> Option<ScanResult> {
+    let dom = parse_json_dom(text) ?? return .None
+    let schema_v = dom_i64(dom_get(dom.clone(), "schema_version") ?? return .None)?
+    let tool = dom_get(dom.clone(), "tool") ?? return .None
+    let tool_name = dom_str(dom_get(tool, "name") ?? return .None)?
+    if schema_v != 1 || tool_name != "scour" { return .None }
+    let summary_v = dom_get(dom.clone(), "summary") ?? return .None
+    let by_cat: Map<str, (i64, u64)> = Map.new()
+    match dom_get(summary_v.clone(), "by_category") {
+        .Some(bc) => {
+            match bc {
+                .Object { keys, values } => {
+                    let ks: [str] = keys.view_of()
+                    let vs: [std.json.Value] = values.view_of()
+                    for i in 0..ks.len() {
+                        let entry = vs[i].clone()
+                        let cnt = dom_i64(dom_get(entry.clone(), "item_count") ?? .Null) ?? 0i64
+                        let byt = dom_u64(dom_get(entry.clone(), "bytes") ?? .Null) ?? 0u64
+                        by_cat.insert(ks[i].clone(), (cnt, byt))
+                    }
+                }
+                _ => (),
+            }
+        }
+        .None => (),
+    }
+    let summary = ScanSummary {
+        item_count: dom_i64(dom_get(summary_v.clone(), "item_count") ?? .Null) ?? 0i64,
+        total_bytes: dom_u64(dom_get(summary_v.clone(), "total_bytes") ?? .Null) ?? 0u64,
+        reclaimable_bytes: dom_u64(dom_get(summary_v.clone(), "reclaimable_bytes") ?? .Null) ?? 0u64,
+        skipped_bytes: dom_u64(dom_get(summary_v.clone(), "skipped_bytes") ?? .Null) ?? 0u64,
+        freed_bytes: dom_u64(dom_get(summary_v.clone(), "freed_bytes") ?? .Null) ?? 0u64,
+        by_category: by_cat,
+    }
+    let items: Vec<ScanItem> = []
+    match dom_list(dom_get(dom.clone(), "items") ?? return .None) {
+        .Some(list) => {
+            for el in list {
+                match parse_scan_item(el) {
+                    .Some(it) => items.push(it),
+                    .None => return .None,
+                }
+            }
+        }
+        .None => return .None,
+    }
+    let errors: Vec<ScanErrorEntry> = []
+    match dom_list(dom_get(dom.clone(), "errors") ?? .Null) {
+        .Some(elist) => {
+            for el in elist {
+                let p = dom_str(dom_get(el.clone(), "path") ?? .Null) ?? ""
+                let m = dom_str(dom_get(el.clone(), "message") ?? .Null) ?? ""
+                errors.push(ScanErrorEntry { path: p, message: m })
+            }
+        }
+        .None => (),
+    }
+    .Some(ScanResult {
+        schema_version: schema_v,
+        tool_name,
+        command: dom_str(dom_get(dom.clone(), "command") ?? .Null) ?? "",
+        mode: dom_str(dom_get(dom.clone(), "mode") ?? .Null) ?? "",
+        generated_at: dom_str(dom_get(dom.clone(), "generated_at") ?? .Null),
+        summary,
+        items,
+        errors,
+    })
+}
+
+pub struct DoctorCheck {
+    pub name: str,
+    pub status: str,
+    pub detail: str,
+}
+
+pub fn doctor_check_is_problem(c: DoctorCheck) -> bool {
+    c.status == "warn" || c.status == "fail"
+}
+
+pub struct DoctorResult {
+    pub checks: Vec<DoctorCheck>,
+}
+
+pub fn parse_doctor_result(text: str) -> Option<DoctorResult> {
+    let dom = parse_json_dom(text) ?? return .None
+    let schema_v = dom_i64(dom_get(dom.clone(), "schema_version") ?? return .None)?
+    let tool = dom_get(dom.clone(), "tool") ?? return .None
+    let tool_name = dom_str(dom_get(tool, "name") ?? return .None)?
+    if schema_v != 1 || tool_name != "scour" { return .None }
+    let checks: Vec<DoctorCheck> = []
+    match dom_list(dom_get(dom.clone(), "checks") ?? return .None) {
+        .Some(list) => {
+            for el in list {
+                let name = dom_str(dom_get(el.clone(), "name") ?? return .None)?
+                let status = dom_str(dom_get(el.clone(), "status") ?? return .None)?
+                let detail = dom_str(dom_get(el.clone(), "detail") ?? return .None)?
+                checks.push(DoctorCheck { name, status, detail })
+            }
+        }
+        .None => return .None,
+    }
+    .Some(DoctorResult { checks })
+}
+
+@derive(std.Eq, std.Copy)
+pub enum ProgressKind {
+    Progress,
+    ErrorEv,
+    Done,
+    CleanCompleted,
+    ItemDeleteStarted,
+    ItemDeleted,
+    ItemDeleteFailed,
+    ItemSkippedUnsafe,
+    Unknown,
+}
+
+pub struct ProgressEvent {
+    pub kind: ProgressKind,
+    pub event: str,
+    pub phase: str,
+    pub items_scanned: i64,
+    pub bytes_found: u64,
+    pub current_path: Option<str>,
+    pub percent: Option<f64>,
+    pub path: Option<str>,
+    pub category: Option<str>,
+    pub bytes: Option<u64>,
+    pub bytes_freed: Option<u64>,
+    pub verdict: Option<str>,
+    pub reason: Option<str>,
+    pub message: Option<str>,
+    pub freed_bytes: Option<u64>,
+    pub current_bytes: Option<u64>,
+    pub current_files: Option<u64>,
+}
+
+pub fn progress_kind_of(event: str) -> ProgressKind {
+    match event {
+        "progress" => .Progress,
+        "error" => .ErrorEv,
+        "done" => .Done,
+        "clean_completed" => .CleanCompleted,
+        "item_delete_started" => .ItemDeleteStarted,
+        "item_deleted" => .ItemDeleted,
+        "item_delete_failed" => .ItemDeleteFailed,
+        "item_skipped_unsafe" => .ItemSkippedUnsafe,
+        _ => .Unknown,
+    }
+}
+
+/// Parse one NDJSON line. None for malformed/schema-incompatible lines.
+pub fn parse_progress_event(line: str) -> Option<ProgressEvent> {
+    let trimmed = line.trim().clone()
+    if trimmed.is_empty() { return .None }
+    let dom = parse_json_dom(trimmed) ?? return .None
+    let schema_v = dom_i64(dom_get(dom.clone(), "schema_version") ?? return .None)?
+    if schema_v != 1 { return .None }
+    let event = dom_str(dom_get(dom.clone(), "event") ?? return .None)?
+    let kind = progress_kind_of(event.clone())
+    if kind == .Unknown { return .None }
+    .Some(ProgressEvent {
+        kind,
+        event,
+        phase: dom_str(dom_get(dom.clone(), "phase") ?? .Null) ?? "",
+        items_scanned: dom_i64(dom_get(dom.clone(), "items_scanned") ?? .Null) ?? 0i64,
+        bytes_found: dom_u64(dom_get(dom.clone(), "bytes_found") ?? .Null) ?? 0u64,
+        current_path: dom_str(dom_get(dom.clone(), "current_path") ?? .Null),
+        percent: dom_f64(dom_get(dom.clone(), "percent") ?? .Null),
+        path: dom_str(dom_get(dom.clone(), "path") ?? .Null),
+        category: dom_str(dom_get(dom.clone(), "category") ?? .Null),
+        bytes: dom_u64(dom_get(dom.clone(), "bytes") ?? .Null),
+        bytes_freed: dom_u64(dom_get(dom.clone(), "bytes_freed") ?? .Null),
+        verdict: dom_str(dom_get(dom.clone(), "verdict") ?? .Null),
+        reason: dom_str(dom_get(dom.clone(), "reason") ?? .Null),
+        message: dom_str(dom_get(dom.clone(), "message") ?? .Null),
+        freed_bytes: dom_u64(dom_get(dom.clone(), "freed_bytes") ?? .Null),
+        current_bytes: dom_u64(dom_get(dom.clone(), "current_bytes") ?? .Null),
+        current_files: dom_u64(dom_get(dom.clone(), "current_files") ?? .Null),
+    })
+}
+
+pub fn parse_progress_lines(stderr_text: str) -> Vec<ProgressEvent> {
+    let out: Vec<ProgressEvent> = []
+    for line in stderr_text.split("\n") {
+        match parse_progress_event(line.clone()) {
+            .Some(ev) => out.push(ev),
+            .None => (),
+        }
+    }
+    out
+}
+
+test "parse scan result" {
+    let text = "{\"schema_version\":1,\"tool\":{\"name\":\"scour\",\"version\":\"0.1.0\",\"implementation\":\"blood\"},\"command\":\"scan\",\"mode\":\"report\",\"summary\":{\"item_count\":1,\"total_bytes\":2048,\"reclaimable_bytes\":2048,\"skipped_bytes\":0,\"freed_bytes\":0,\"by_category\":{\"swift-build\":{\"item_count\":1,\"bytes\":2048}}},\"items\":[{\"path\":\"/x/.build\",\"category\":\"swift-build\",\"bytes\":2048,\"file_count\":3,\"age_days\":9,\"safe\":true,\"reason\":\"ok\"}],\"errors\":[]}"
+    match parse_scan_result(text) {
+        .Some(r) => {
+            assert r.items.len() == 1u64
+            assert r.items[0].path == "/x/.build"
+            assert r.summary.reclaimable_bytes == 2048u64
+        }
+        .None => assert false,
+    }
+    assert parse_scan_result("{\"schema_version\":2}").is_none()
+}
+
+test "parse progress event" {
+    let ev = parse_progress_event("{\"schema_version\":1,\"event\":\"item_deleted\",\"command\":\"clean\",\"mode\":\"apply\",\"phase\":\"delete\",\"items_scanned\":1,\"bytes_found\":10,\"current_path\":null,\"percent\":100,\"path\":\"/x\",\"category\":\"swift-build\",\"bytes\":10,\"bytes_freed\":10,\"verdict\":\"deleted\"}")
+    match ev {
+        .Some(e) => assert e.kind == .ItemDeleted,
+        .None => assert false,
+    }
+    assert parse_progress_event("not json").is_none()
+}

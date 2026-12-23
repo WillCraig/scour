@@ -1,0 +1,459 @@
+namespace scour
+
+pub struct SafetyEvaluator {
+    pub home: str,
+    pub roots: Vec<str>,
+    pub protected_paths: Vec<str>,
+    pub scratch_dirs: Vec<str>,
+    pub include_global: bool,
+    pub git: Option<str>,
+    pub git_cache: Map<str, GitVerdict>,
+    pub tracked_cache: Map<str, TrackedVerdict>,
+    pub untracked_cache: Map<str, TrackedVerdict>,
+    pub sim_oracle: SimctlOracle,
+    pub running_apps: RunningAppsProvider,
+    pub device_support_newest: Option<Vec<i64>>,
+    pub simulator_floor_days: i64,
+    pub xctest_floor_days: i64,
+    pub known_base_paths: Vec<str>,
+    pub orphan_inventory_cache: Option<OrphanInventory>,
+}
+
+pub fn SafetyEvaluator.new(home: str, move roots: Vec<str>, move protected_paths: Vec<str>, move scratch_dirs: Vec<str>, include_global: bool, git: Option<str>, simulator_floor_days: i64, xctest_floor_days: i64) -> SafetyEvaluator needs { std.sys.Fs } {
+    let bases: Vec<str> = [
+        "${home}/Library/Developer/Xcode/DerivedData",
+        "${home}/Library/Developer/CoreSimulator",
+        "${home}/Library/Developer/Xcode/iOS DeviceSupport",
+        "${home}/Library/Developer/Xcode/XCTestDevices",
+        "${home}/Library/Caches",
+        "${home}/Library/Application Support/MobileSync",
+        "${home}/Library/Logs",
+        "${home}/.cargo",
+        "${home}/.npm",
+        "${home}/Library/pnpm",
+        "${home}/.cache",
+        "${home}/.gradle",
+        "${home}/.m2",
+        "${home}/.bun",
+    ]
+    for d in scratch_dirs { bases.push(d.clone()) }
+    SafetyEvaluator {
+        home: home.clone(),
+        roots,
+        protected_paths,
+        scratch_dirs,
+        include_global,
+        git: git.clone(),
+        git_cache: Map.new(),
+        tracked_cache: Map.new(),
+        untracked_cache: Map.new(),
+        sim_oracle: SimctlOracle.new(),
+        running_apps: RunningAppsProvider.new(),
+        device_support_newest: device_support_newest(home),
+        simulator_floor_days,
+        xctest_floor_days,
+        known_base_paths: bases,
+        orphan_inventory_cache: .None,
+    }
+}
+
+priv fn tracked_queries(ev: SafetyEvaluator, path: str, category: Category) -> Vec<(str, str, str)> needs { std.os.Libc } {
+    let p = ScourPaths.normalize(path)
+    let repos = enclosing_repos(p, ev.home)
+    let out: Vec<(str, str, str)> = []
+    if repos.is_empty() { return out }
+    for repo in repos {
+        if repo == p && (category == .ScratchClone || category == .GitWorktree) { continue }
+        let rel = relative_to_repo(p, repo)
+        out.push(("${repo}\u{0}${rel}", repo.clone(), rel))
+    }
+    out
+}
+
+priv fn untracked_query(ev: SafetyEvaluator, path: str, category: Category) -> Option<(str, str, str)> needs { std.os.Libc } {
+    if category_is_repo_deleting(category) { return .None }
+    let p = ScourPaths.normalize(path)
+    let repo = match enclosing_repo(p, ev.home) {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let rel = relative_to_repo(p, repo)
+    .Some(("${repo}\u{0}${rel}", repo.clone(), rel))
+}
+
+priv fn relative_to_repo(p: str, repo: str) -> str {
+    if p == repo { "" }
+    else if p.starts_with("${repo}/") { p[repo.len() + 1..p.len()].clone() }
+    else { ScourPaths.basename(p) }
+}
+
+/// Prewarm git verdict caches. All queries (repo-guard quartets,
+/// per-candidate tracked and untracked checks, deduplicated exactly as
+/// the sequential version deduplicated them) are built up front and run
+/// in one `std.sys.run_batch` at cpu-count width; outputs map back
+/// through the same verdict helpers the sequential paths use, so
+/// verdicts and reason strings are identical. The quartet runs
+/// speculatively in batch (sequential `git_evaluate` stops at the first
+/// failing stage) — `git_evaluate_verdict` re-applies that order.
+///
+/// Two cases stay sequential, by design:
+/// - No git binary: every sequential verdict is an immediate fail-closed
+///   reason with nothing to spawn, so there is nothing to batch.
+/// - `run_batch` fails as a whole only when a command cannot start
+///   (spawn error discards all outputs; non-zero exits and timeouts are
+///   per-slot data and never fail the batch). On that error, fall back
+///   to the sequential loop below, whose per-command spawn failures map
+///   to the same fail-closed verdicts.
+pub fn SafetyEvaluator.prewarm(mut ev: SafetyEvaluator, repos: Vec<str>, candidates: Vec<(str, Category)>) needs { std.os.Libc, std.sys.Process } {
+    let unique: Set<str> = Set.new()
+    for r in repos { unique.insert(r.clone()) }
+    let repo_list: Vec<str> = []
+    for repo in unique.items_view() { repo_list.push(repo.clone()) }
+    let queries: Map<str, (str, str)> = Map.new()
+    let untracked_queries: Map<str, (str, str)> = Map.new()
+    for (cand_path, cand_cat) in candidates {
+        for (key, repo, rel) in tracked_queries(ev, cand_path.clone(), cand_cat) {
+            queries.insert(key.clone(), (repo.clone(), rel.clone()))
+        }
+        match untracked_query(ev, cand_path.clone(), cand_cat) {
+            .Some((key, repo, rel)) => untracked_queries.insert(key.clone(), (repo.clone(), rel.clone())),
+            .None => (),
+        }
+    }
+    let populated = false
+    match ev.git.clone() {
+        .Some(git_str) => {
+            let cmds: Vec<std.sys.Command> = []
+            let repo_bases: Vec<u64> = []
+            for repo in repo_list.clone() {
+                repo_bases.push(cmds.len())
+                cmds.append_move(git_guard_commands(git_str.clone(), repo.clone()))
+            }
+            let tracked_base = cmds.len()
+            let tracked_order: Vec<str> = []
+            for key in queries.keys_view() {
+                let qr = queries.lookup(key) ?? ("", "")
+                tracked_order.push(key.clone())
+                cmds.push(git_tracked_command(git_str.clone(), qr.0.clone(), qr.1.clone()))
+            }
+            let untracked_base = cmds.len()
+            let untracked_order: Vec<str> = []
+            for key in untracked_queries.keys_view() {
+                let qr = untracked_queries.lookup(key) ?? ("", "")
+                untracked_order.push(key.clone())
+                cmds.push(git_untracked_command(git_str.clone(), qr.0.clone(), qr.1.clone()))
+            }
+            if cmds.is_empty() {
+                populated = true
+            } else {
+                let width = std.os.cpu_count()
+                let width = if width == 0u64 { 1u64 } else { width }
+                let batch_failed = false
+                let outputs = try { std.sys.run_batch(cmds.clone(), width)? } catch {
+                    std.sys.IoError { .. } => { batch_failed = true; [] }
+                }
+                if !batch_failed && outputs.len() == cmds.len() {
+                    for i in 0..repo_list.len() {
+                        let repo = repo_list[i].clone()
+                        let base = repo_bases[i]
+                        let verdict = git_evaluate_verdict(
+                            repo.clone(),
+                            command_result_of(outputs[base].clone()),
+                            command_result_of(outputs[base + 1u64].clone()),
+                            command_result_of(outputs[base + 2u64].clone()),
+                            command_result_of(outputs[base + 3u64].clone()),
+                        )
+                        ev.git_cache.insert(repo.clone(), verdict)
+                    }
+                    for i in 0..tracked_order.len() {
+                        let key = tracked_order[i].clone()
+                        let qr = queries.lookup(key.clone()) ?? ("", "")
+                        let verdict = git_tracked_verdict(qr.0.clone(), command_result_of(outputs[tracked_base + i].clone()))
+                        ev.tracked_cache.insert(key.clone(), verdict)
+                    }
+                    for i in 0..untracked_order.len() {
+                        let key = untracked_order[i].clone()
+                        let qr = untracked_queries.lookup(key.clone()) ?? ("", "")
+                        let verdict = git_untracked_verdict(qr.0.clone(), command_result_of(outputs[untracked_base + i].clone()))
+                        ev.untracked_cache.insert(key.clone(), verdict)
+                    }
+                    populated = true
+                }
+            }
+        }
+        .None => (),
+    }
+    if !populated {
+        for repo in repo_list.clone() {
+            let verdict = git_evaluate(repo.clone(), ev.git.clone())
+            ev.git_cache.insert(repo.clone(), verdict)
+        }
+        for key in queries.keys_view() {
+            let qr = queries.lookup(key) ?? ("", "")
+            let verdict = git_check_tracked(qr.0.clone(), qr.1.clone(), ev.git.clone())
+            ev.tracked_cache.insert(key.clone(), verdict)
+        }
+        for key in untracked_queries.keys_view() {
+            let qr = untracked_queries.lookup(key) ?? ("", "")
+            let verdict = git_check_untracked(qr.0.clone(), qr.1.clone(), ev.git.clone())
+            ev.untracked_cache.insert(key.clone(), verdict)
+        }
+    }
+}
+
+priv fn tracked_refusal(mut ev: SafetyEvaluator, path: str, category: Category, recheck: bool) -> Option<str> needs { std.os.Libc, std.sys.Process } {
+    let queries = tracked_queries(ev, path.clone(), category)
+    if queries.is_empty() && untracked_query(ev, path.clone(), category).is_none() { return .None }
+    for (key, repo, rel) in queries {
+        let verdict: TrackedVerdict = if !recheck {
+            match ev.tracked_cache.lookup(key.clone()) {
+                .Some(v) => v.clone(),
+                .None => {
+                    let fresh = git_check_tracked(repo.clone(), rel.clone(), ev.git.clone())
+                    ev.tracked_cache.insert(key.clone(), fresh.clone())
+                    fresh
+                }
+            }
+        } else {
+            git_check_tracked(repo.clone(), rel.clone(), ev.git.clone())
+        }
+        if !verdict.clear { return .Some(verdict.reason.clone()) }
+    }
+    match untracked_query(ev, path.clone(), category) {
+        .Some((key, repo, rel)) => {
+            let verdict: TrackedVerdict = if !recheck {
+                match ev.untracked_cache.lookup(key.clone()) {
+                    .Some(v) => v.clone(),
+                    .None => {
+                        let fresh = git_check_untracked(repo.clone(), rel.clone(), ev.git.clone())
+                        ev.untracked_cache.insert(key.clone(), fresh.clone())
+                        fresh
+                    }
+                }
+            } else {
+                git_check_untracked(repo.clone(), rel.clone(), ev.git.clone())
+            }
+            if !verdict.clear { return .Some(verdict.reason.clone()) }
+        }
+        .None => (),
+    }
+    .None
+}
+
+/// Verdict: (safe, reason). Fail-closed throughout.
+pub fn SafetyEvaluator.evaluate(mut ev: SafetyEvaluator, path: str, category: Category, age_days: i64, age_threshold: i64, recheck: bool) -> (bool, str) needs { scour.Seams, scour.ParentPid, scour.RunningBundleIds, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let p = ScourPaths.normalize(path)
+    if is_core_device_path(p, ev.home) {
+        return (false, CORE_DEVICE_REASON)
+    }
+    if ScourPaths.is_symlink(p) {
+        return (false, "symlink candidate is never followed for deletion")
+    }
+    if p == "/" || p == ev.home || ev.roots.contains(p) {
+        return (false, "top-level directory can never be deleted")
+    }
+    for prot in ev.protected_paths.clone() {
+        if ScourPaths.is_inside(p, prot) {
+            return (false, "protected by config rule ${prot}")
+        }
+        if ScourPaths.is_inside(prot, p) {
+            return (false, "contains protected path ${prot}")
+        }
+    }
+    if category != .TimeMachineSnapshot {
+        match candidate_device_refusal_reason(p.clone(), ev.home.clone(), ev.roots.clone(), recheck) {
+            .Some(refusal) => return (false, refusal),
+            .None => (),
+        }
+    }
+    if category == .PnpmStore {
+        return (false, "pnpm store is prune-only: run `pnpm store prune` to reclaim unreferenced packages (reclaimable is prune-bounded/unknown); never wholesale-deleted")
+    }
+    if category_is_report_only(category) {
+        let base_reason = category_display_reason(category)
+        if ScourPaths.is_symlink(p) {
+            return (false, "report-only (${base_reason}): symlink candidate is never followed")
+        }
+        if p == "/" || p == ev.home || ev.roots.contains(p) {
+            return (false, "report-only (${base_reason}): top-level directory can never be deleted")
+        }
+        for prot in ev.protected_paths.clone() {
+            if ScourPaths.is_inside(p, prot) {
+                return (false, "report-only (${base_reason}): protected by config rule ${prot}")
+            }
+            if ScourPaths.is_inside(prot, p) {
+                return (false, "report-only (${base_reason}): contains protected path ${prot}")
+            }
+        }
+        let inside_roots = false
+        for r in ev.roots.clone() {
+            if ScourPaths.is_inside(p, r) { inside_roots = true }
+        }
+        if !inside_roots {
+            if !ev.include_global {
+                return (false, "report-only (${base_reason}): outside named root(s); pass --include-global-caches to include global scope")
+            }
+            let inside_known_global = category == .GitWorktree || category == .ScratchClone || category == .IosBackup || category == .TimeMachineSnapshot
+            if !inside_known_global {
+                for b in ev.known_base_paths.clone() {
+                    if ScourPaths.is_inside(p, b) { inside_known_global = true }
+                }
+            }
+            if !inside_known_global {
+                return (false, "report-only (${base_reason}): outside named roots and known global locations")
+            }
+        }
+        match tracked_refusal(mut ev, p.clone(), category, recheck) {
+            .Some(refusal) => return (false, "report-only (${base_reason}): ${refusal}"),
+            .None => (),
+        }
+        if age_days < 0 {
+            return (false, "report-only (${base_reason}): age unknown (no trustworthy newest modification time); failing closed")
+        }
+        if age_days < age_threshold {
+            return (false, "report-only (${base_reason}): too recent: newest file is ${age_days}d old, threshold is ${age_threshold}d — ${base_reason}")
+        }
+        match category {
+            .IosBackup => return (false, "report-only (${base_reason}): iOS backups are never auto-deleted; to remove, delete in Finder or run `rm -rf \"${p}\"` (not executed by scour)"),
+            .TimeMachineSnapshot => return (false, "report-only (${base_reason}): Time Machine snapshots are never thinned by scour; to thin, run `sudo tmutil thinlocalsnapshots / 1000000000 4` or `sudo tmutil deletelocalsnapshots <snapshot_date>` (not executed by scour; requires privilege, so scour only reports)"),
+            _ => return (false, "report-only (${base_reason}): never auto-deleted"),
+        }
+    }
+    match tracked_refusal(mut ev, p.clone(), category, recheck) {
+        .Some(refusal) => return (false, refusal),
+        .None => (),
+    }
+    if category == .BrowserCache {
+        let loc = match browser_find(p.clone(), ev.home.clone()) {
+            .Some(l) => l,
+            .None => return (false, "browser cache path is not one of the explicitly enumerated browser cache directories"),
+        }
+        if browser_is_running(loc.browser.clone(), loc.bundle_id.clone(), mut ev.running_apps) {
+            return (false, "browser ${loc.browser} is running; cache not touched")
+        }
+    }
+    if category == .Trash {
+        let base = trash_base(ev.home.clone())
+        if p == ScourPaths.normalize(base) || !is_direct_child(p.clone(), base) {
+            return (false, "trash item is not a direct child of ~/.Trash (the Trash directory itself is never deleted)")
+        }
+        if age_days >= 0 && age_threshold <= 0 {
+            return (false, "trash item: no age rule given; pass --older-than <days> (>0) to empty only items older than that threshold (never blind-empty)")
+        }
+        if age_days >= 0 && age_days < age_threshold {
+            return (false, "does not match trash rule: item is ${age_days}d old, threshold is ${age_threshold}d — left untouched")
+        }
+    }
+    if category == .Installer {
+        let direct = false
+        for b in installer_bases(ev.home.clone()) {
+            if is_direct_child(p.clone(), b) { direct = true }
+        }
+        if !direct {
+            return (false, "installer is not a direct child of ~/Downloads or ~/Desktop")
+        }
+        match installer_extension(p.clone()) {
+            .Some(_) => (),
+            .None => return (false, "not an installer file type (.dmg/.pkg/.iso)"),
+        }
+    }
+    if category == .OrphanLeftover {
+        if ev.orphan_inventory_cache.is_none() {
+            let inv = orphan_build_inventory(ev.home.clone(), mut ev.running_apps)
+            ev.orphan_inventory_cache = .Some(inv)
+        }
+        let inv = match ev.orphan_inventory_cache.clone() {
+            .Some(i) => i,
+            .None => return (false, "app inventory unavailable; failing closed"),
+        }
+        let verdict = orphan_evaluate(p.clone(), ev.home.clone(), inv)
+        if !verdict.deletable {
+            return (false, verdict.reason.clone())
+        }
+    }
+    if age_days < 0 {
+        return (false, "age unknown (no trustworthy newest modification time); failing closed")
+    }
+    let inside_roots = false
+    for r in ev.roots.clone() {
+        if ScourPaths.is_inside(p, r) { inside_roots = true }
+    }
+    if !inside_roots {
+        if !ev.include_global {
+            return (false, "outside named root(s); pass --include-global-caches to include global scope")
+        }
+        let inside_known_global = category == .GitWorktree || category == .ScratchClone || category == .Trash || category == .Installer
+        if !inside_known_global && category == .OrphanLeftover && orphan_is_direct_child(p.clone(), ev.home.clone()) {
+            inside_known_global = true
+        }
+        if !inside_known_global {
+            for b in ev.known_base_paths.clone() {
+                if ScourPaths.is_inside(p, b) { inside_known_global = true }
+            }
+        }
+        if !inside_known_global {
+            return (false, "outside named roots and known global locations")
+        }
+    }
+    if category_is_repo_deleting(category) {
+        match enclosing_repo(p.clone(), ev.home.clone()) {
+            .Some(repo) => {
+                let verdict: GitVerdict = if !recheck {
+                    match ev.git_cache.lookup(repo.clone()) {
+                        .Some(v) => v.clone(),
+                        .None => {
+                            let fresh = git_evaluate(repo.clone(), ev.git.clone())
+                            ev.git_cache.insert(repo.clone(), fresh.clone())
+                            fresh
+                        }
+                    }
+                } else {
+                    git_evaluate(repo.clone(), ev.git.clone())
+                }
+                if !verdict.ok { return (false, verdict.reason.clone()) }
+            }
+            .None => (),
+        }
+    }
+    let base_name = ScourPaths.basename(p)
+    match category {
+        .Simulator | .XctestDevice => {
+            let floor = if category == .Simulator { ev.simulator_floor_days } else { ev.xctest_floor_days }
+            let threshold = std.num.max(age_threshold, floor)
+            match SimctlOracle.refusal(mut ev.sim_oracle, base_name.clone(), p.clone(), threshold) {
+                .Some(reason) => return (false, reason),
+                .None => (),
+            }
+        }
+        .DeviceSupport => {
+            let version = match device_support_parse(base_name.clone()) {
+                .Some(v) => v,
+                .None => return (false, "unparseable DeviceSupport version in '${base_name}'; failing closed"),
+            }
+            let newest = match ev.device_support_newest.clone() {
+                .Some(nv) => nv,
+                .None => return (false, "could not determine newest DeviceSupport version; failing closed"),
+            }
+            if device_support_compare(version, newest) == 0 {
+                return (false, "newest DeviceSupport version (${base_name}) is presumed current and is never deleted")
+            }
+        }
+        .LibraryCaches => {
+            let check = RunningAppsProvider.check(mut ev.running_apps, base_name.clone())
+            if !check.known {
+                return (false, "running-app check failed for ${base_name}; failing closed")
+            }
+            if check.running {
+                return (false, "app appears to be running (${base_name}); its cache is refused")
+            }
+        }
+        _ => (),
+    }
+    if age_days < age_threshold {
+        if category == .Installer {
+            return (false, "does not match installer rule: file is ${age_days}d old, threshold is ${age_threshold}d — left untouched")
+        }
+        return (false, "too recent: newest file is ${age_days}d old, threshold is ${age_threshold}d")
+    }
+    (true, category_display_reason(category))
+}

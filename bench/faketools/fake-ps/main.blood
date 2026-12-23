@@ -1,0 +1,54 @@
+namespace fakeps
+
+/// Blood replacement for the former Python fake-ps fixture double
+/// (issue #58). Contract unchanged: the engine reaches this program via
+/// the SCOUR_PS seam with args `-axo pid=,ppid=,command=` (ignored), and
+/// this double prints one synthetic process line per non-empty line of
+/// the SCOUR_FAKE_PS_STATE file (bare app names such as "Safari"),
+/// always exiting 0. The queue/`__SELF_PID__` variant used only by
+/// suite 10 remains a suite-local Python double in
+/// bench/runner/suite10.blood (its __SELF_PID__ needs getppid, which
+/// Blood 0.0.19 std does not expose).
+pub fn app_path(name: str) -> str {
+    "/Applications/${name}.app/Contents/MacOS/${name}"
+}
+
+/// Maps state-file text to ps output: strip each line, skip empties,
+/// expand bare app names to bundle executable paths.
+pub fn render_state(text: str) -> str {
+    let out = ""
+    for raw in text.split("\n") {
+        let name = raw.trim().clone()
+        if !name.is_empty() {
+            out.push(app_path(name))
+            out.push("\n")
+        }
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.os.Libc, std.sys.FsSys } {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let state_path = std.sys.Env.var("SCOUR_FAKE_PS_STATE") ?? ""
+        if !state_path.is_empty() {
+            let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(state_path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+            match text_opt {
+                .Some(text) => {
+                    let rendered = render_state(text)
+                    if !rendered.is_empty() {
+                        let _w = try { std.sys.Stdio.write_out(rendered)?; true } catch { std.sys.IoError { .. } => false }
+                    }
+                }
+                .None => (),
+            }
+        }
+        0u8
+    }
+}
+
+test "state lines become app bundle paths" {
+    assert render_state("Safari\n") == "/Applications/Safari.app/Contents/MacOS/Safari\n"
+    assert render_state("Safari\n\n Firefox \n") == "/Applications/Safari.app/Contents/MacOS/Safari\n/Applications/Firefox.app/Contents/MacOS/Firefox\n"
+    assert render_state("") == ""
+    assert render_state("\n \n") == ""
+}

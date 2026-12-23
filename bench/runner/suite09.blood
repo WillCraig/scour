@@ -1,0 +1,396 @@
+namespace scourtest
+
+// Contract tests for issue #9 — status monitor (port of
+// bench/contract-tests-09-status). Fixtures only; read-only proof.
+
+pub struct StatusFixture {
+    pub binary: str,
+    pub dir: str,
+    pub home: str,
+    pub root: str,
+    pub config: str,
+}
+
+pub fn status_fixture_run(fx: StatusFixture, args: Vec<str>, expect_json: bool) -> (RunResult, Option<std.json.Value>) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let cmd: Vec<str> = [fx.binary.clone()]
+    for a in args.clone() { cmd.push(a.clone()) }
+    let has_config = false
+    for a in args.clone() {
+        if a == "--config" || a.starts_with("--config=") { has_config = true }
+    }
+    if !has_config {
+        cmd.push("--config")
+        cmd.push(fx.config.clone())
+    }
+    let binary = cmd[0].clone()
+    let rest: Vec<str> = []
+    loop (i: u64 = 1) {
+        if i >= cmd.len() { break i }
+        rest.push(cmd[i].clone())
+        continue(i + 1)
+    }
+    let r = run_binary(binary, rest, [("HOME", fx.home.clone())], "", 60.0)
+    let data: Option<std.json.Value> = .None
+    if expect_json && (r.exit_code == 0 || r.exit_code == 1) && r.stdout.trim().starts_with("{") {
+        data = parse_dom(r.stdout.clone())
+    }
+    (r, data)
+}
+
+pub fn status_fixture_rel(fx: StatusFixture, path: str) -> str {
+    let _ = fx
+    if path.starts_with("/private/tmp/") {
+        "/${path["/private/".len()..path.len()]}"
+    } else {
+        path.clone()
+    }
+}
+
+pub fn run_suite09(binary: str, keep_fixtures: bool) -> u8 needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock } {
+    {
+        let state = CheckState.new()
+        let dir = temp_dir_h("scour-09-fixture-")
+        let home = "${dir}/home"
+        let root = "${home}/Developer"
+        mkdir_all_h(root.clone())
+        let config = "${dir}/config.toml"
+        write_text_h(config.clone(), "roots = [\"~/Developer\"]\ninclude_global_caches = false\nprotected = [\"~/Developer/keep\"]\n")
+        let now = std.time.wall_ns() / 1000000000i64
+        let day: i64 = 86400i64
+        let old = now - 45i64 * day
+        let older = now - 60i64 * day
+        let recent = now - day
+        // SwiftPM .build (safe, old)
+        write_bytes_h("${root}/app-swift/Package.swift", "// pkg\n", .Some(old))
+        let swift_build = "${root}/app-swift/.build"
+        write_bytes_h("${swift_build}/debug.o", "ssssssss", .Some(old))
+        // 8192 bytes of 's'
+        let s8192 = ""
+        loop (si: i64 = 0) {
+            if si >= 8192i64 { break si }
+            s8192.push("s")
+            continue(si + 1)
+        }
+        write_bytes_h("${swift_build}/debug.o", s8192, .Some(old))
+        utime_h(swift_build.clone(), old)
+        // Rust target (older)
+        let rust_target = "${root}/app-rust/target"
+        write_bytes_h("${root}/app-rust/Cargo.toml", "[package]\n", .Some(older))
+        let r4096 = ""
+        loop (ri: i64 = 0) {
+            if ri >= 4096i64 { break ri }
+            r4096.push("r")
+            continue(ri + 1)
+        }
+        write_bytes_h("${rust_target}/lib.rlib", r4096, .Some(older))
+        utime_h(rust_target.clone(), older)
+        // Next.js .next (recent)
+        let next_dir = "${root}/app-next/.next"
+        write_bytes_h("${root}/app-next/package.json", "{}\n", .Some(recent))
+        let n2048 = ""
+        loop (ni: i64 = 0) {
+            if ni >= 2048i64 { break ni }
+            n2048.push("n")
+            continue(ni + 1)
+        }
+        write_bytes_h("${next_dir}/build.js", n2048, .Some(recent))
+        utime_h(next_dir.clone(), recent)
+
+        let fx = StatusFixture { binary: binary.clone(), dir: dir.clone(), home: home.clone(), root: root.clone(), config: config.clone() }
+
+        print_line("== status JSON contract ==")
+        let before = snapshot_tree(home.clone())
+        let (r, data) = status_fixture_run(fx.clone(), ["status", "--json"], true)
+        check(mut state, r.exit_code == 0, "status --json exits 0", "rc=${r.exit_code} stderr=${r.stderr[0u64..std.num.min(r.stderr.len(), 200u64)]}")
+        check(mut state, data.is_some(), "status JSON parsed", "")
+        check(mut state, r.elapsed_ms < 1000i64, "status completes in <1s on fixture", "elapsed=${r.elapsed_ms}ms")
+        match data.clone() {
+            .Some(data_v) => {
+                check(mut state, dom_i64(dom_get_or_null(data_v.clone(), "schema_version")) == .Some(1i64), "schema_version == 1", "")
+                check(mut state, dom_str(dom_get_or_null(dom_get_or_null(data_v.clone(), "tool"), "name")) == .Some("scour"), "tool.name == scour", "")
+                check(mut state, dom_str(dom_get_or_null(data_v.clone(), "command")) == .Some("status"), "command == status", "")
+                let gen_at = dom_str(dom_get_or_null(data_v.clone(), "generated_at")) ?? ""
+                check(mut state, gen_at.ends_with("Z") && !gen_at.is_empty(), "generated_at RFC3339-ish UTC", gen_at.clone())
+                // volumes
+                let vols = dom_list(dom_get_or_null(data_v.clone(), "volumes")) ?? []
+                check(mut state, !vols.is_empty(), "volumes non-empty list", "")
+                let rootvol_found = false
+                let rootvol_total: u64 = 0
+                let rootvol_free: u64 = 0
+                for v in vols.clone() {
+                    for key in ["mount", "name"] {
+                        check(mut state, dom_is_str(dom_get_or_null(v.clone(), key)), "volume.${key} string", "")
+                    }
+                    for key in ["total_bytes", "free_bytes", "used_bytes", "used_percent"] {
+                        let kv = dom_get_or_null(v.clone(), key)
+                        check(mut state, dom_is_int(kv.clone()) && (dom_i64(kv.clone()) ?? -1i64) >= 0i64, "volume.${key} non-negative int", "")
+                    }
+                    let total_b = dom_u64(dom_get_or_null(v.clone(), "total_bytes")) ?? 0u64
+                    let free_b = dom_u64(dom_get_or_null(v.clone(), "free_bytes")) ?? 0u64
+                    let used_b = dom_u64(dom_get_or_null(v.clone(), "used_bytes")) ?? 0u64
+                    if total_b > 0u64 {
+                        check(mut state, used_b + free_b == total_b, "volume used + free == total", "")
+                    }
+                    if dom_str(dom_get_or_null(v.clone(), "mount")) == .Some("/") {
+                        rootvol_found = true
+                        rootvol_total = total_b
+                        rootvol_free = free_b
+                    }
+                }
+                check(mut state, rootvol_found, "root volume / listed", "")
+                if rootvol_found {
+                    check(mut state, rootvol_total > 0u64, "root volume total_bytes > 0", "")
+                    check(mut state, rootvol_free > 0u64, "root volume free_bytes > 0", "")
+                }
+                // memory
+                let mem = dom_get_or_null(data_v.clone(), "memory")
+                for key in ["total_bytes", "used_bytes", "free_bytes", "active_bytes", "inactive_bytes", "wired_bytes", "compressed_bytes"] {
+                    let kv = dom_get_or_null(mem.clone(), key)
+                    check(mut state, dom_is_int(kv.clone()) && (dom_i64(kv.clone()) ?? -1i64) >= 0i64, "memory.${key} non-negative int", "")
+                }
+                check(mut state, (dom_u64(dom_get_or_null(mem.clone(), "total_bytes")) ?? 0u64) > 0u64, "memory.total_bytes > 0", "")
+                let pressure = dom_str(dom_get_or_null(mem.clone(), "pressure")) ?? ""
+                check(mut state, pressure == "normal" || pressure == "warning" || pressure == "critical" || pressure == "unknown", "memory.pressure valid enum", pressure.clone())
+                // cpu
+                let cpu = dom_get_or_null(data_v.clone(), "cpu")
+                let loads = dom_list(dom_get_or_null(cpu.clone(), "load_averages")) ?? []
+                let loads_ok = loads.len() == 3u64
+                for lv in loads.clone() {
+                    match dom_f64(lv.clone()) {
+                        .Some(f) => {
+                            if f < 0.0 { loads_ok = false }
+                        }
+                        .None => loads_ok = false,
+                    }
+                }
+                check(mut state, loads_ok, "cpu.load_averages three non-negative numbers", "")
+                let cores = dom_i64(dom_get_or_null(cpu.clone(), "logical_cores")) ?? 0i64
+                check(mut state, cores >= 1i64, "cpu.logical_cores >= 1", "${cores}")
+                // battery / thermal honesty
+                match dom_get(data_v.clone(), "battery") {
+                    .Some(b) => {
+                        let pct = dom_i64(dom_get_or_null(b.clone(), "percentage")) ?? -1i64
+                        check(mut state, pct >= 0i64 && pct <= 100i64, "battery.percentage 0..100", "")
+                        check(mut state, dom_bool(dom_get_or_null(b.clone(), "charging")).is_some(), "battery.charging bool", "")
+                        let bst = dom_str(dom_get_or_null(b.clone(), "state")) ?? ""
+                        check(mut state, bst == "charging" || bst == "discharging" || bst == "charged" || bst == "ac-attached" || bst == "unknown", "battery.state valid", bst.clone())
+                    }
+                    .None => (),
+                }
+                match dom_get(data_v.clone(), "thermal") {
+                    .Some(t) => {
+                        let tst = dom_str(dom_get_or_null(t.clone(), "state")) ?? ""
+                        check(mut state, tst == "nominal" || tst == "fair" || tst == "serious" || tst == "critical", "thermal.state valid", tst.clone())
+                    }
+                    .None => (),
+                }
+                // top pressure sources
+                let top = dom_get_or_null(data_v.clone(), "top_pressure_sources")
+                check(mut state, dom_i64(dom_get_or_null(top.clone(), "budget_ms")) == .Some(400i64), "top budget_ms == 400", "")
+                check(mut state, dom_bool(dom_get_or_null(top.clone(), "truncated")).is_some(), "top truncated bool", "")
+                for list_key in ["largest", "oldest"] {
+                    let entries = dom_list(dom_get_or_null(top.clone(), list_key)) ?? []
+                    check(mut state, entries.len() <= 5u64, "top.${list_key} list <=5", "")
+                    for e in entries.clone() {
+                        for key in ["path", "category"] {
+                            check(mut state, dom_is_str(dom_get_or_null(e.clone(), key)), "top.${list_key}.${key} string", "")
+                        }
+                        check(mut state, dom_is_int(dom_get_or_null(e.clone(), "bytes")), "top.${list_key}.bytes int", "")
+                        check(mut state, dom_is_int(dom_get_or_null(e.clone(), "age_days")), "top.${list_key}.age_days int", "")
+                        check(mut state, dom_bool(dom_get_or_null(e.clone(), "safe")).is_some(), "top.${list_key}.safe bool", "")
+                        let ep = dom_str(dom_get_or_null(e.clone(), "path")) ?? ""
+                        check(mut state, ep.starts_with("/"), "top path absolute", ep.clone())
+                        check(mut state, status_fixture_rel(fx.clone(), ep.clone()).starts_with("${status_fixture_rel(fx.clone(), root.clone())}/"), "top path confined to fixture root (never a real path)", ep.clone())
+                    }
+                }
+                let largest = dom_list(dom_get_or_null(top.clone(), "largest")) ?? []
+                let oldest = dom_list(dom_get_or_null(top.clone(), "oldest")) ?? []
+                let largest_sorted = true
+                let oldest_sorted = true
+                let prev_b: u64 = u64.MAX
+                for e in largest.clone() {
+                    let b = dom_u64(dom_get_or_null(e.clone(), "bytes")) ?? 0u64
+                    if b > prev_b { largest_sorted = false }
+                    prev_b = b
+                }
+                let prev_a: i64 = i64.MAX
+                for e in oldest.clone() {
+                    let a = dom_i64(dom_get_or_null(e.clone(), "age_days")) ?? 0i64
+                    if a > prev_a { oldest_sorted = false }
+                    prev_a = a
+                }
+                check(mut state, largest_sorted, "largest sorted by bytes desc", "")
+                check(mut state, oldest_sorted, "oldest sorted by age desc", "")
+                check(mut state, !largest.is_empty() && !oldest.is_empty(), "top pressure sources non-empty on fixture", "")
+                match dom_get(data_v.clone(), "errors") {
+                    .Some(el) => {
+                        let elist = dom_list(el) ?? []
+                        check(mut state, elist.is_empty(), "status errors empty on valid fixture", "")
+                    }
+                    .None => check(mut state, false, "status errors empty on valid fixture", "missing"),
+                }
+
+                print_line("== top pressure sources reuse scan engine results ==")
+                let (rscan, scandata) = status_fixture_run(fx.clone(), ["scan", "--json", "--root", root.clone()], true)
+                check(mut state, rscan.exit_code == 0 && scandata.is_some(), "scan succeeded for comparison", "rc=${rscan.exit_code}")
+                match scandata {
+                    .Some(sd) => {
+                        let scan_items: Vec<std.json.Value> = []
+                        for it in dom_list(dom_get_or_null(sd.clone(), "items")) ?? [] {
+                            if dom_get(it.clone(), "contained_by").is_none() {
+                                scan_items.push(it.clone())
+                            }
+                        }
+                        check(mut state, scan_items.len() >= 3u64, "fixture scan finds candidates", "")
+                        for e in largest.clone() {
+                            let ep = status_fixture_rel(fx.clone(), dom_str(dom_get_or_null(e.clone(), "path")) ?? "")
+                            let found = false
+                            let match_ok = false
+                            for it in scan_items.clone() {
+                                if status_fixture_rel(fx.clone(), dom_str(dom_get_or_null(it.clone(), "path")) ?? "") == ep {
+                                    found = true
+                                    match_ok = dom_u64(dom_get_or_null(it.clone(), "bytes")) == dom_u64(dom_get_or_null(e.clone(), "bytes")) && dom_str(dom_get_or_null(it.clone(), "category")) == dom_str(dom_get_or_null(e.clone(), "category"))
+                                }
+                            }
+                            check(mut state, found && match_ok, "status largest matches scan item path/bytes/category", "")
+                        }
+                        for e in oldest.clone() {
+                            let ep = status_fixture_rel(fx.clone(), dom_str(dom_get_or_null(e.clone(), "path")) ?? "")
+                            let found = false
+                            let match_ok = false
+                            for it in scan_items.clone() {
+                                if status_fixture_rel(fx.clone(), dom_str(dom_get_or_null(it.clone(), "path")) ?? "") == ep {
+                                    found = true
+                                    match_ok = dom_i64(dom_get_or_null(it.clone(), "age_days")) == dom_i64(dom_get_or_null(e.clone(), "age_days")) && dom_u64(dom_get_or_null(it.clone(), "bytes")) == dom_u64(dom_get_or_null(e.clone(), "bytes"))
+                                }
+                            }
+                            check(mut state, found && match_ok, "status oldest matches scan item age/bytes", "")
+                        }
+                        // expected largest top5 sorted by (-bytes, path bytes)
+                        let sorted_items = scan_items.clone()
+                        sorted_items.sort_by({ (a: std.json.Value, b: std.json.Value) -> std.Ordering =>
+                            let ab = dom_u64(dom_get_or_null(a.clone(), "bytes")) ?? 0u64
+                            let bb = dom_u64(dom_get_or_null(b.clone(), "bytes")) ?? 0u64
+                            if ab != bb { if ab > bb { .Less } else { .Greater } }
+                            else {
+                                let ap = dom_str(dom_get_or_null(a.clone(), "path")) ?? ""
+                                let bp = dom_str(dom_get_or_null(b.clone(), "path")) ?? ""
+                                if byte_less_str(ap.clone(), bp.clone()) { .Less } else if ap == bp { .Equal } else { .Greater }
+                            }
+                        })
+                        let top5_paths: Vec<str> = []
+                        let ti: u64 = 0
+                        for it in sorted_items.clone() {
+                            if ti >= 5u64 { break }
+                            top5_paths.push(status_fixture_rel(fx.clone(), dom_str(dom_get_or_null(it.clone(), "path")) ?? ""))
+                            ti = ti + 1
+                        }
+                        let actual_paths: Vec<str> = []
+                        for e in largest.clone() {
+                            actual_paths.push(status_fixture_rel(fx.clone(), dom_str(dom_get_or_null(e.clone(), "path")) ?? ""))
+                        }
+                        check(mut state, actual_paths == top5_paths, "largest equals scan top-5", "")
+                    }
+                    .None => (),
+                }
+            }
+            .None => (),
+        }
+
+        print_line("== plain output carries the same data ==")
+        let (rp, _) = status_fixture_run(fx.clone(), ["status"], false)
+        check(mut state, rp.exit_code == 0, "plain status exits 0", "rc=${rp.exit_code}")
+        check(mut state, rp.stdout.starts_with("scour status"), "plain output starts with scour status", "")
+        check(mut state, !rp.stdout.trim().starts_with("{"), "plain output is not JSON", "")
+        check(mut state, rp.stdout.contains("== disk volumes =="), "plain has volumes section", "")
+        check(mut state, rp.stdout.contains("== memory =="), "plain has memory section", "")
+        check(mut state, rp.stdout.contains("== cpu =="), "plain has cpu section", "")
+        check(mut state, rp.stdout.contains("== top pressure sources"), "plain has top pressure sources section", "")
+        check(mut state, rp.stdout.contains("/ ["), "plain shows root volume mount", "")
+        match data.clone() {
+            .Some(data_v) => {
+                let cores = dom_i64(dom_get_or_null(dom_get_or_null(data_v.clone(), "cpu"), "logical_cores")) ?? 0i64
+                check(mut state, rp.stdout.contains("on ${cores} logical cores"), "plain shows logical cores", "")
+                let pressure = dom_str(dom_get_or_null(dom_get_or_null(data_v.clone(), "memory"), "pressure")) ?? ""
+                check(mut state, rp.stdout.contains("pressure ${pressure}"), "plain shows memory pressure", "")
+                let top = dom_get_or_null(data_v.clone(), "top_pressure_sources")
+                for e in dom_list(dom_get_or_null(top.clone(), "largest")) ?? [] {
+                    let ep = dom_str(dom_get_or_null(e.clone(), "path")) ?? ""
+                    check(mut state, rp.stdout.contains(ep.clone()), "plain shows largest source path", ep.clone())
+                }
+                for e in dom_list(dom_get_or_null(top.clone(), "oldest")) ?? [] {
+                    let ep = dom_str(dom_get_or_null(e.clone(), "path")) ?? ""
+                    check(mut state, rp.stdout.contains(ep.clone()), "plain shows oldest source path", ep.clone())
+                }
+                match dom_get(data_v.clone(), "thermal") {
+                    .Some(t) => {
+                        let tst = dom_str(dom_get_or_null(t.clone(), "state")) ?? ""
+                        check(mut state, rp.stdout.contains(tst.clone()), "plain shows thermal state", "")
+                    }
+                    .None => (),
+                }
+                match dom_get(data_v.clone(), "battery") {
+                    .Some(b) => {
+                        let pct = dom_i64(dom_get_or_null(b.clone(), "percentage")) ?? 0i64
+                        check(mut state, rp.stdout.contains("${pct}%"), "plain shows battery percentage", "")
+                    }
+                    .None => (),
+                }
+            }
+            .None => (),
+        }
+
+        print_line("== status is read-only (fixture tree unchanged) ==")
+        let after = snapshot_tree(home.clone())
+        check(mut state, snapshot_equal(before.clone(), after.clone()), "fixture tree paths/sizes/mtimes/hashes unchanged by status runs", "")
+        check(mut state, exists_lp(config.clone()), "config file still exists", "")
+
+        print_line("== usage errors exit 2 and mutate nothing ==")
+        let bad_cases: Vec<Vec<str>> = [
+            ["--apply"],
+            ["--progress"],
+            ["--selection-file", "${dir}/sel.json"],
+            ["--path", "${root}/x"],
+            ["--category", "swift-build"],
+            ["--older-than", "1"],
+            ["--root", root.clone()],
+            ["--include-global-caches"],
+            ["--fresh-build-days", "1"],
+            ["--bogus-flag"],
+        ]
+        for extra in bad_cases {
+            let args: Vec<str> = ["status", "--json"]
+            for a in extra.clone() { args.push(a.clone()) }
+            let (r2, _) = status_fixture_run(fx.clone(), args.clone(), false)
+            check(mut state, r2.exit_code == 2, "status ${extra[0]} exits 2", "rc=${r2.exit_code}")
+        }
+        let bad_cfg = "${dir}/bad.toml"
+        write_text_h(bad_cfg.clone(), "roots = [unterminated\n")
+        let (r3, _) = status_fixture_run(fx.clone(), ["status", "--config", bad_cfg.clone()], false)
+        check(mut state, r3.exit_code == 2, "status with invalid config exits 2", "rc=${r3.exit_code}")
+        check(mut state, snapshot_equal(snapshot_tree(home.clone()), before.clone()), "usage errors mutated nothing", "")
+
+        print_line("== --help mentions status ==")
+        let (rh, _) = status_fixture_run(fx.clone(), ["--help"], false)
+        check(mut state, rh.exit_code == 0 && rh.stdout.contains("scour status"), "help lists status command", "")
+
+        if keep_fixtures {
+            print_line("fixtures kept: ${dir}")
+        } else {
+            remove_entry_h(dir.clone())
+        }
+        finish(mut state, "CONTRACT TESTS FAILED:", "CONTRACT TESTS PASSED (09 status)")
+    }
+}
+
+pub fn byte_less_str(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = std.num.min(ab.len(), bb.len())
+    loop (i: u64 = 0) {
+        if i >= n { break ab.len() < bb.len() }
+        if ab[i] != bb[i] { break ab[i] < bb[i] }
+        continue(i + 1)
+    }
+}
+

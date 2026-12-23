@@ -1,6 +1,9 @@
 # scour Architecture
 
-scour has two implementations that share one contract ([SPEC.md](SPEC.md)) and one test and benchmark harness.
+scour is implemented in pure Blood ([SPEC.md](SPEC.md) contract) with one
+test and benchmark harness. The Swift + C++ v1 engine was retired on
+2026-12-22 after the Blood port passed every contract suite against it
+(see `docs/BLOOD-CONVERSION-PLAN.md`); it remains in git history.
 
 ```
                  ┌──────────────────────────────┐
@@ -8,89 +11,89 @@ scour has two implementations that share one contract ([SPEC.md](SPEC.md)) and o
                  │  fixtures · contract tests   │
                  │  hyperfine benchmarks        │
                  └──────────────┬───────────────┘
-                                │ same CLI + JSON contract
-              ┌─────────────────┴─────────────────┐
-              ▼                                   ▼
-   implementations/swift-cpp (v1)      implementations/blood (v2)
-   Swift 6 CLI + C++20 walker          pure Blood
+                                │ CLI + JSON contract (schema_version 1)
+                                ▼
+                  implementations/blood (pure Blood)
+                  + fixture-seams entrypoint (fixture/)
 ```
 
-## v1: `implementations/swift-cpp/`
+## Retired: v1 engine (`implementations/swift-cpp/`, Swift 6 + C++20)
 
-**Goal:** a fast, correct macOS baseline that is also a usable daily driver, and the yardstick v2 is measured against.
+Deleted 2026-12-22 at the end of the Blood conversion. It was the v1
+baseline: Swift 6 CLI/orchestration (ArgumentParser, config, git guards,
+JSON) over a C++20 `getattrlistbulk` parallel walker. The Blood engine
+was cross-validated against it suite-by-suite (every Blood contract
+suite also passes against the v1 binary via `scourtest`), and the
+head-to-head numbers are in `docs/BENCHMARKS.md`. Restore from git
+history if ever needed.
 
-### Swift 6 CLI and orchestration
+## Window app layer: `apps/scour-menubar-blood/`
 
-- `ArgumentParser` for commands, flags, help, and usage errors.
-- Config loading and validation (`config.toml`).
-- Category discovery rules (marker files, known cache locations).
-- Git safety checks: `git status --porcelain`, unpushed-commit detection, stash checks, worktree enumeration. Run with bounded concurrency and timeouts; failures mark items unsafe.
-- JSON encoding (sorted, `schema_version: 1`) and the human-readable table.
-- Apply mode: re-check guards, then delete without following symlinks; prefer the owning tool's cleanup command for caches and `git worktree remove` for worktrees.
+A Blood `pkg/ui` window app that talks to the engine **only as a
+subprocess** against `schema_version: 1`. It links no engine internals
+and contains no cleaning logic and no deletion code paths (grep-verifiable:
+no filesystem-removal calls in the app package); the sole deletion route
+is engine `clean --apply --selection-file` after a dry-run preview and a
+confirm step naming the exact items and counted bytes. Clean selections
+are JSON files (SPEC "Selection") written to the app's support directory
+and kept as auditable artifacts; completion audits are assembled purely
+from engine deletion events plus the final JSON summary and persisted as
+JSONL. Build the distributable bundle (app + bundled engine helper,
+ad-hoc signed by default) with `apps/scour-menubar-blood/build-app.sh`.
 
-### C++20 native directory walker
-
-A small library that does the hot path: walking directory trees and totaling allocated sizes and file counts.
-
-- Uses macOS `getattrlistbulk()` to fetch many directory entries and their attributes (type, allocated size, modification time, device id) per syscall, instead of one `readdir` + `lstat` pair per entry.
-- Bounded thread pool sized to the machine's performance cores; work stealing across subdirectories.
-- Never follows symlinks; fail-closed device boundary on `st_dev` (issue #30): missing/unknown device identity is excluded without counting or descending, cross-device entries/mounts/firmlinks are excluded and reported, newest-mtime ignores excluded entries, and CoreDevice/DeviceFS is explicitly protected and never walked.
-- Returns per-subtree totals: allocated bytes, file count, newest modification time.
-
-### Swift ↔ C++ boundary
-
-- Preferred: Swift 6 C++ interoperability, importing the walker module directly.
-- Fallback: a thin C ABI wrapper (`extern "C"`) if interop causes friction. The walker API stays small either way: `walk(path, options) -> { bytes, file_count, newest_mtime, errors }`.
-
-### Build
-
-- SwiftPM package with the C++ walker as a target; release builds with optimizations enabled.
-- Output binary: `scour`.
-
-## v1.2 menu bar layer: `apps/scour-menubar/`
-
-A separate SwiftPM package (`MenuBarExtra`, macOS 13+) that talks to the engine **only as a subprocess** against `schema_version: 1`. It links no engine internals and contains no cleaning logic and no deletion code paths (grep-verifiable: no filesystem-removal calls in the app target); the sole deletion route is engine `clean --apply --selection-file` after a dry-run preview and a confirm sheet. Progress comes from the engine's `--progress` NDJSON stderr stream (SPEC "Progress stream"), throttled inside the C++ walker so it cannot measurably slow a scan. Clean selections are JSON files (SPEC "Selection") written to the app's support directory and kept as auditable artifacts; completion audits are assembled purely from engine deletion events plus the final JSON summary, persisted as JSONL, and posted as at most one notification per completed clean. Launch-at-login is `SMAppService` only — no daemon. Build the distributable bundle (app + bundled engine helper, ad-hoc signed by default) with `apps/scour-menubar/build-app.sh`.
-
-Decisions settled for v1.2 (issue #12 plan D1–D5):
+Decisions carried over from v1.2 (issue #12 plan D1–D5), with D3 changed
+by the Blood conversion:
 
 | # | Decision | Choice |
 |---|---|---|
 | D1 | Progress transport | NDJSON on **stderr**; stdout keeps the single final JSON document |
 | D2 | Selection input | `--selection-file` JSON (`paths`/`categories`) plus repeatable `--path` |
-| D3 | App shell | SwiftUI `MenuBarExtra` (window style) over `NSStatusItem` |
+| D3 | App shell | Blood `pkg/ui` window app (Blood 0.0.19 has no status-item API; the retired SwiftUI app used `MenuBarExtra`) |
 | D4 | Engine discovery | Panel override → bundled `Contents/Helpers/scour` → PATH search |
 | D5 | Audit storage | App-local JSONL (`~/Library/Application Support/ScourMenuBar/audit.jsonl`) |
 
-Doctor attention (S5) is presentation of existing `doctor --json` results: empty-protected-list and Full Disk Access problems drive the attention state (with a System Settings deep link for FDA); `simulator`/`category-locations` warnings are details-only so attention is never permanent noise.
+Doctor attention is presentation of existing `doctor --json` results:
+empty-protected-list and Full Disk Access problems drive the attention
+state; `simulator`/`category-locations` warnings are details-only.
 
-## v2: `implementations/blood/`
+Known v1 gaps vs the retired SwiftUI app: engine runs block the UI
+thread (progress events are parsed from captured stderr afterwards for
+the audit trail, not streamed live), no launch-at-login toggle, no
+completion notifications.
 
-**Goal:** remake scour in Blood once Blood's compiler and standard library ship, targeting the exact same CLI/JSON contract and safety invariants.
+## v2: `implementations/blood/` (current, pure Blood)
 
-Blood's early tools (`bfd`, `bdu`, `bgrep`, `bjq`, `bawk`) suggest its sweet spot includes fast filesystem walking, disk-size tallying, and JSON output with no runtime dependencies, which fits scour well.
+The engine is a single Blood package (no C++): CLI + orchestration in
+Blood, walker via `std.os.lstat` (`st_blocks` allocated accounting,
+identical totals to the C++ walker's `ATTR_FILE_ALLOCSIZE` on APFS),
+subprocesses via `std.sys.Process` (git/simctl/ps/tmutil/pmset/lsof/plutil),
+JSON via hand-built writers mirroring the v1 output byte-for-byte, plist
+reading via `plutil -convert xml1` + a small XML scanner, and config via
+a hand parser mirroring the Swift parser's errors exactly (the `toml`
+package was deliberately not adopted). Test seams (`SCOUR_*` env
+overrides, device-id overrides) are a Blood service with two layers:
+production mathes `main` provides the empty layer; the fixture
+entrypoint in `fixture/` provides the env-backed layer (the Blood
+equivalent of Swift's `-DSCOUR_TEST_SEAMS` compile gate).
 
-Open questions to settle once the compiler is available:
+Settled Blood questions from the original plan: process spawning and
+timeouts exist (`std.sys.Process.run_status` with `timeout_ns`);
+there is no `getattrlistbulk` binding (lstat walker instead; parallel
+walker via `std.tasks` is future work — see BENCHMARKS); `statfs`/Mach
+APIs are reached via subprocesses (`df`, `vm_stat`, `sysctl`, `pmset`)
+for `status`/`doctor`.
 
-- Does Blood expose `getattrlistbulk` (or an equivalent fast directory API), threads, and process spawning for `git`?
-- Is there TOML parsing, or should config use a simpler format adapter?
-- How does it handle macOS APFS specifics (firmlinks, allocated vs apparent size)?
+### Recorded head-to-head (vs retired v1)
 
-### What to compare
-
-| Dimension | How |
-|---|---|
-| Binary size | Size of the release binary, stripped. |
-| Cold start | `hyperfine` on `scour --version`. |
-| Scan throughput | `hyperfine` on `scour scan --json` over the fixtures, cold and warm cache. |
-| Memory (peak RSS) | `/usr/bin/time -l` during scans. |
-| Correctness | Contract tests: identical JSON (ignoring tool metadata, timestamps, and reason wording) and identical safety decisions. |
-| Code ergonomics | Lines of code, dependency count, build complexity, and subjective notes on readability. |
+See `docs/BENCHMARKS.md` (2026-12-22 section): scan ≈1.4× v1 time,
+≈⅓ peak RSS, faster cold start, larger binary. All 12 contract suites
+pass on both engines (suites were cross-validated during the port).
 
 ## Shared benchmark and verification harness: `bench/`
 
 ### Fixture generator
 
-`bench/generate-fixtures` builds a **deterministic fake workspace** so neither v1 nor v2 is ever tested blind on a real `~/Developer`. It generates realistic trees, 100k+ files in total:
+`bench/generate-fixtures` builds a **deterministic fake workspace** so the engine is never tested blind on a real `~/Developer`. It generates realistic trees, 100k+ files in total:
 
 - Mock `DerivedData` project folders with many small build products.
 - Swift `.build`, Rust `target/` (with `Cargo.toml`), `node_modules` (with `package.json`), and `.next`.
@@ -105,21 +108,21 @@ Seeded and reproducible; output goes to `bench/fixtures/` (git-ignored) and can 
 
 ### Contract test runner
 
-`bench/contract-tests` runs each implementation as a black box against the fixtures and checks:
+`bench/runner` (`scourtest`, Blood) runs the binary under test as a black box against the fixtures and checks:
 
 - JSON validates against `schema_version: 1` and matches the expected item list (paths, categories, `safe`, sizes within tolerance for allocated-size differences).
 - `clean` without `--apply` deletes nothing.
 - `clean --apply` deletes exactly the safe items and nothing protected, dirty, unpushed, symlinked, or outside roots.
 - Exit codes for usage and config errors.
 
-Both implementations must pass before any timing comparison counts.
+During the conversion every suite was cross-validated against both engines before the Python suite was deleted; CI now gates the Blood binary on all suites.
 
 ### Benchmark script
 
 `bench/bench.sh` uses `hyperfine` to compare:
 
 - **Cold cache** (purge the file cache between runs; requires elevated privileges or an equivalent approach noted in the script) vs **warm cache** scan times.
-- `swift-cpp`, `blood` (once available), and baseline tools: `du` and `mo` where comparable.
+- the Blood binary (pass its path as `$1`) and baseline tools: `du` where comparable.
 - Small, medium, and large fixture sizes.
 
 Results are recorded in `docs/BENCHMARKS.md` with machine, macOS version, fixture size, and command lines.

@@ -1,0 +1,513 @@
+namespace scour
+
+/// `scour status` — read-only system/disk pressure readout. No daemon,
+/// no mutation, no sudo. Top sources reuse the scan engine with a
+/// 400ms budget.
+pub const STATUS_TOP_BUDGET_MS: i64 = 400
+pub const STATUS_TOP_LIMIT: u64 = 5
+
+pub struct StatusVolume {
+    pub mount: str,
+    pub name: str,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub used_bytes: u64,
+    pub used_percent: i64,
+}
+
+pub struct StatusMemory {
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub active_bytes: u64,
+    pub inactive_bytes: u64,
+    pub wired_bytes: u64,
+    pub compressed_bytes: u64,
+    pub used_bytes: u64,
+    pub pressure: str,
+}
+
+pub struct StatusCpu {
+    pub load_averages: Vec<f64>,
+    pub logical_cores: i64,
+}
+
+pub struct StatusBattery {
+    pub percentage: i64,
+    pub charging: bool,
+    pub state: str,
+}
+
+pub struct StatusTopSource {
+    pub path: str,
+    pub category: str,
+    pub bytes: u64,
+    pub age_days: i64,
+    pub safe: bool,
+}
+
+pub struct StatusTopSources {
+    pub largest: Vec<StatusTopSource>,
+    pub oldest: Vec<StatusTopSource>,
+    pub budget_ms: i64,
+    pub truncated: bool,
+}
+
+pub struct StatusReport {
+    pub volumes: Vec<StatusVolume>,
+    pub memory: StatusMemory,
+    pub cpu: StatusCpu,
+    pub battery: Option<StatusBattery>,
+    pub thermal: Option<str>,
+    pub top_sources: StatusTopSources,
+    pub errors: Vec<ScourErrorEntry>,
+}
+
+priv fn parse_u64_loose(s: str) -> u64 {
+    let t = s.trim().clone()
+    try { std.num.parse_u64(t)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+}
+
+priv fn sysctl_u64(name: str) -> u64 needs { std.sys.Process } {
+    let r = run_command("/usr/sbin/sysctl", ["-n", name.clone()], 5.0)
+    if r.timed_out || r.exit_code != 0 { return 0u64 }
+    parse_u64_loose(r.stdout)
+}
+
+priv fn volume_name_for(mount: str) -> str needs { std.sys.Process } {
+    let r = run_command("/usr/sbin/diskutil", ["info", mount.clone()], 5.0)
+    if r.timed_out || r.exit_code != 0 {
+        return volume_fallback_name(mount)
+    }
+    for line in r.stdout.split("\n") {
+        let t = line.trim().clone()
+        if t.starts_with("Volume Name:") {
+            let name = t["Volume Name:".len()..t.len()].trim().clone()
+            if !name.is_empty() { return name }
+        }
+    }
+    volume_fallback_name(mount)
+}
+
+priv fn volume_fallback_name(mount: str) -> str {
+    if mount == "/" { "/" } else { ScourPaths.basename(mount) }
+}
+
+priv fn volume_from(mount: str, total: u64, free: u64) -> StatusVolume needs { std.sys.Process } {
+    let used = total - free
+    let pct: i64 = ((used.to_f64() / total.to_f64() * 100.0) + 0.5).to_i64()
+    StatusVolume {
+        mount: mount.clone(),
+        name: volume_name_for(mount),
+        total_bytes: total,
+        free_bytes: free,
+        used_bytes: used,
+        used_percent: pct,
+    }
+}
+
+/// df -k <mount>: total/free KiB. used = total - free (Swift rule).
+priv fn df_volume(mount: str) -> Option<StatusVolume> needs { std.sys.Process } {
+    let r = run_command("/bin/df", ["-k", mount.clone()], 5.0)
+    if r.timed_out || r.exit_code != 0 { return .None }
+    let lines = r.stdout.split("\n")
+    if lines.len() < 2u64 { return .None }
+    let fields = split_ws(lines[1])
+    if fields.len() < 4u64 { return .None }
+    let total = parse_u64_loose(fields[1]) * 1024u64
+    let avail = parse_u64_loose(fields[3])
+    if total == 0u64 { return .None }
+    let free = std.num.min(total, avail * 1024u64)
+    .Some(volume_from(mount, total, free))
+}
+
+/// Native statfs (identical totals/free to df -k; see native.blood)
+/// with the df subprocess as fallback on any FFI failure.
+priv fn native_volume(mount: str) -> Option<StatusVolume> needs { scour.NativeStatus, std.sys.Process } {
+    match NativeStatus.disk_stats(mount) {
+        .Some((total, free)) if total > 0u64 => .Some(volume_from(mount, total, free)),
+        _ => df_volume(mount),
+    }
+}
+
+pub fn collect_volumes() -> Vec<StatusVolume> needs { scour.NativeStatus, std.sys.Process, std.sys.Fs } {
+    let mounts: Vec<str> = ["/"]
+    let vols = try { std.sys.Fs.list("/Volumes")? } catch { std.sys.IoError { .. } => Vec.new() }
+    for e in vols {
+        mounts.push("/Volumes/${e.name}")
+    }
+    let result: Vec<StatusVolume> = []
+    let seen: Set<str> = Set.new()
+    for m in mounts {
+        let norm = ScourPaths.normalize(m)
+        if !seen.insert(norm.clone()) { continue }
+        match native_volume(norm.clone()) {
+            .Some(v) => result.push(v),
+            .None => (),
+        }
+    }
+    result.sort_by({ (a: StatusVolume, b: StatusVolume) -> std.Ordering =>
+        if a.mount == "/" && b.mount != "/" { .Less }
+        else if b.mount == "/" && a.mount != "/" { .Greater }
+        else if byte_order_less(a.mount, b.mount) { .Less }
+        else if a.mount == b.mount { .Equal }
+        else { .Greater }
+    })
+    result
+}
+
+pub fn collect_memory() -> StatusMemory needs { scour.NativeStatus, std.sys.Process } {
+    let total = NativeStatus.memsize()
+    if total == 0u64 { total = sysctl_u64("hw.memsize") }
+    let page_size: u64 = 16384u64
+    let free_p: u64 = 0
+    let active_p: u64 = 0
+    let inactive_p: u64 = 0
+    let wired_p: u64 = 0
+    let compressed_p: u64 = 0
+    // Native path first: host_statistics64 + host_page_size (native.blood).
+    // Any FFI failure falls through to the vm_stat subprocess parse below.
+    let native_ok = false
+    match NativeStatus.vm_pages() {
+        .Some(vm) => {
+            let ps = NativeStatus.page_size()
+            if ps > 0u64 {
+                page_size = ps
+                free_p = vm.free_pages
+                active_p = vm.active_pages
+                inactive_p = vm.inactive_pages
+                wired_p = vm.wired_pages
+                compressed_p = vm.compressor_pages
+                native_ok = true
+            }
+        }
+        .None => (),
+    }
+    if !native_ok {
+        let r = run_command("/usr/bin/vm_stat", [], 5.0)
+        if !r.timed_out && r.exit_code == 0 {
+            for line in r.stdout.split("\n") {
+                if line.contains("page size of ") {
+                    let at = try { line.find("page size of ")? } catch { std.NotFound {} => u64.MAX }
+                    if at != u64.MAX {
+                        let rest = line[at + "page size of ".len()..line.len()].clone()
+                        let num = rest.split(" ")[0].clone()
+                        let ps = parse_u64_loose(num)
+                        if ps > 0u64 { page_size = ps }
+                    }
+                    continue
+                }
+                let t = line.trim().clone()
+                let key_end = try { t.find(":")? } catch { std.NotFound {} => u64.MAX }
+                if key_end == u64.MAX { continue }
+                let key = t[0u64..key_end].clone()
+                let num_str = t[key_end + 1..t.len()].trim().clone()
+                let num_clean = num_str.replace(".", "")
+                let val = parse_u64_loose(num_clean)
+                if key == "Pages free" { free_p = val }
+                else if key == "Pages active" { active_p = val }
+                else if key == "Pages inactive" { inactive_p = val }
+                else if key == "Pages wired down" { wired_p = val }
+                else if key == "Pages compressor stored" || key == "Pages occupied by compressor" { compressed_p = val }
+            }
+        }
+    }
+    let free = free_p * page_size
+    let active = active_p * page_size
+    let inactive = inactive_p * page_size
+    let wired = wired_p * page_size
+    let compressed = compressed_p * page_size
+    let used = active + wired + compressed
+    let level = NativeStatus.pressure_level()
+    if level == 0u64 { level = sysctl_u64("kern.memorystatus_vm_pressure_level") }
+    let pressure = match level {
+        1u64 => "normal",
+        2u64 => "warning",
+        4u64 => "critical",
+        _ => "unknown",
+    }
+    StatusMemory {
+        total_bytes: total,
+        free_bytes: free,
+        active_bytes: active,
+        inactive_bytes: inactive,
+        wired_bytes: wired,
+        compressed_bytes: compressed,
+        used_bytes: used,
+        pressure: pressure.clone(),
+    }
+}
+
+pub fn collect_cpu() -> StatusCpu needs { scour.NativeStatus, std.sys.Process, std.os.Libc } {
+    let loads: Vec<f64> = [0.0, 0.0, 0.0]
+    // Native getloadavg first; sysctl subprocess parse is the fallback.
+    let native_load = false
+    match NativeStatus.loadavg() {
+        .Some((a, b, c)) => {
+            loads = [a, b, c]
+            native_load = true
+        }
+        .None => (),
+    }
+    if !native_load {
+        let r = run_command("/usr/sbin/sysctl", ["-n", "vm.loadavg"], 5.0)
+        if !r.timed_out && r.exit_code == 0 {
+            let cleaned = r.stdout.replace("{", " ").replace("}", " ")
+            let toks = split_ws(cleaned)
+            let i: u64 = 0
+            for tok in toks {
+                if i >= 3u64 { break }
+                let v = try { std.num.parse_f64(tok)? } catch { std.Malformed { .. } => -1.0 }
+                if v >= 0.0 { loads[i] = v }
+                i = i + 1
+            }
+        }
+    }
+    let logical = std.os.cpu_count().to_i64()
+    if logical < 1 { logical = 1 }
+    StatusCpu { load_averages: loads, logical_cores: logical }
+}
+
+pub fn collect_battery() -> Option<StatusBattery> needs { std.sys.Process, std.os.Libc } {
+    if !is_executable_file("/usr/bin/pmset") { return .None }
+    let r = run_command("/usr/bin/pmset", ["-g", "batt"], 2.0)
+    if r.timed_out || r.exit_code != 0 { return .None }
+    let out = r.stdout.clone()
+    let lower = std.text.lower(out)
+    if lower.contains("no batteries") { return .None }
+    for line in out.split("\n") {
+        // Find "N%" pattern.
+        let bytes: [u8] = line
+        let pct: i64 = -1
+        for i in 0..bytes.len() {
+            if bytes[i] == 37u8 && i > 0u64 {
+                let start = i
+                loop (k: u64 = i) {
+                    if k == 0u64 { break k }
+                    let b = bytes[k - 1]
+                    if b < 48u8 || b > 57u8 { break k }
+                    start = k - 1
+                    continue(k - 1)
+                }
+                let digits = line[start..i].clone()
+                if digits.len() >= 1u64 && digits.len() <= 3u64 {
+                    let v = try { std.num.parse_i64(digits)? } catch { std.Malformed { .. } | std.Overflow { .. } => -1i64 }
+                    if v >= 0 && v <= 100 { pct = v }
+                }
+                break
+            }
+        }
+        if pct < 0 { continue }
+        let ll = std.text.lower(line)
+        let state = "unknown"
+        let charging = false
+        if ll.contains("discharging") { state = "discharging" }
+        else if ll.contains("finishing charge") { state = "charging"; charging = true }
+        else if ll.contains("charging") { state = "charging"; charging = true }
+        else if ll.contains("charged") { state = "charged" }
+        else if ll.contains("ac attached") { state = "ac-attached" }
+        return .Some(StatusBattery { percentage: pct, charging, state: state.clone() })
+    }
+    .None
+}
+
+pub fn collect_top_sources(config: ScourConfig, git: Option<str>) -> (StatusTopSources, Vec<ScourErrorEntry>) needs { scour.Seams, scour.ParentPid, scour.RunningBundleIds, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let enabled = enabled_categories_from_config(config)
+    let deadline_ns = std.time.wall_ns() + STATUS_TOP_BUDGET_MS * 1000000i64
+    let reporter = ProgressReporter.new(false, "scan", "report")
+    let (items, scan_errors, _excluded, truncated) = collect_items(
+        config.roots.clone(), enabled, config.clone(), git.clone(),
+        config.include_global_caches, config.fresh_build_days,
+        .None, deadline_ns, mut reporter,
+    )
+    let candidates: Vec<Item> = []
+    for it in items {
+        if it.contained_by.is_none() { candidates.push(it.clone()) }
+    }
+    let largest_items: Vec<StatusTopSource> = []
+    let sorted_largest = candidates.clone()
+    sorted_largest.sort_by({ (a: Item, b: Item) -> std.Ordering =>
+        if a.bytes != b.bytes { if a.bytes > b.bytes { .Less } else { .Greater } }
+        else if byte_order_less(a.path, b.path) { .Less }
+        else if a.path == b.path { .Equal }
+        else { .Greater }
+    })
+    let li: u64 = 0
+    for it in sorted_largest {
+        if li >= STATUS_TOP_LIMIT { break }
+        largest_items.push(StatusTopSource { path: it.path.clone(), category: category_id(it.category), bytes: it.bytes, age_days: it.age_days, safe: it.safe })
+        li = li + 1
+    }
+    let oldest_items: Vec<StatusTopSource> = []
+    let age_known: Vec<Item> = []
+    for it in candidates {
+        if it.age_days >= 0 { age_known.push(it.clone()) }
+    }
+    age_known.sort_by({ (a: Item, b: Item) -> std.Ordering =>
+        if a.age_days != b.age_days { if a.age_days > b.age_days { .Less } else { .Greater } }
+        else if a.bytes != b.bytes { if a.bytes > b.bytes { .Less } else { .Greater } }
+        else if byte_order_less(a.path, b.path) { .Less }
+        else if a.path == b.path { .Equal }
+        else { .Greater }
+    })
+    let oi: u64 = 0
+    for it in age_known {
+        if oi >= STATUS_TOP_LIMIT { break }
+        oldest_items.push(StatusTopSource { path: it.path.clone(), category: category_id(it.category), bytes: it.bytes, age_days: it.age_days, safe: it.safe })
+        oi = oi + 1
+    }
+    (StatusTopSources {
+        largest: largest_items,
+        oldest: oldest_items,
+        budget_ms: STATUS_TOP_BUDGET_MS,
+        truncated,
+    }, scan_errors)
+}
+
+pub fn collect_status(config: ScourConfig, git: Option<str>) -> StatusReport needs { scour.Seams, scour.ParentPid, scour.RunningBundleIds, scour.NativeStatus, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let volumes = collect_volumes()
+    let memory = collect_memory()
+    let cpu = collect_cpu()
+    let battery = collect_battery()
+    // Thermal: genuinely exposed via NSProcessInfo.thermalState over
+    // ObjC FFI (native.blood). SPEC: present only when exposed,
+    // omitted otherwise, never faked — NativeStatus.thermal_state
+    // returns None for any unrecognised/absent state.
+    let thermal: Option<str> = NativeStatus.thermal_state()
+    let (top, scan_errors) = collect_top_sources(config.clone(), git.clone())
+    StatusReport {
+        volumes,
+        memory,
+        cpu,
+        battery,
+        thermal,
+        top_sources: top,
+        errors: scan_errors,
+    }
+}
+
+priv fn human_gib(bytes: u64) -> str {
+    let v = bytes.to_f64() / 1073741824.0
+    "${std.text.fmt_f64_fixed(v, 2u64)} GiB"
+}
+
+pub fn status_json(report: StatusReport) -> str needs { std.sys.Clock } {
+    let lines: Vec<str> = []
+    lines.push("{")
+    lines.push("  \"schema_version\": 1,")
+    lines.push("  \"tool\": { \"name\": \"scour\", \"version\": \"0.1.0\", \"implementation\": \"${TOOL_IMPLEMENTATION}\" },")
+    lines.push("  \"command\": \"status\",")
+    lines.push("  \"generated_at\": ${json_escape(now_rfc3339())},")
+    let vol_parts: Vec<str> = []
+    for v in report.volumes {
+        vol_parts.push("{\"mount\": ${json_escape(v.mount)}, \"name\": ${json_escape(v.name)}, \"total_bytes\": ${v.total_bytes}, \"free_bytes\": ${v.free_bytes}, \"used_bytes\": ${v.used_bytes}, \"used_percent\": ${v.used_percent}}")
+    }
+    lines.push("  \"volumes\": [${join_strs(vol_parts, ", ")}],")
+    let m = report.memory
+    lines.push("  \"memory\": { \"total_bytes\": ${m.total_bytes}, \"used_bytes\": ${m.used_bytes}, \"free_bytes\": ${m.free_bytes}, \"active_bytes\": ${m.active_bytes}, \"inactive_bytes\": ${m.inactive_bytes}, \"wired_bytes\": ${m.wired_bytes}, \"compressed_bytes\": ${m.compressed_bytes}, \"pressure\": ${json_escape(m.pressure)} },")
+    let load_parts: Vec<str> = []
+    for d in report.cpu.load_averages.clone() {
+        load_parts.push(format_f64_trim2(d))
+    }
+    lines.push("  \"cpu\": { \"load_averages\": [${join_strs(load_parts, ", ")}], \"logical_cores\": ${report.cpu.logical_cores} },")
+    match report.battery {
+        .Some(b) => lines.push("  \"battery\": { \"percentage\": ${b.percentage}, \"charging\": ${bool_str2(b.charging)}, \"state\": ${json_escape(b.state)} },"),
+        .None => (),
+    }
+    match report.thermal {
+        .Some(t) => lines.push("  \"thermal\": { \"state\": ${json_escape(t)} },"),
+        .None => (),
+    }
+    lines.push(json_top_sources(report.top_sources))
+    let err_parts: Vec<str> = []
+    for e in report.errors.clone() {
+        err_parts.push("{\"path\": ${json_escape(e.path)}, \"message\": ${json_escape(e.message)}}")
+    }
+    lines.push("  \"errors\": [${join_strs(err_parts, ", ")}]")
+    lines.push("}")
+    join_strs(lines, "\n")
+}
+
+priv fn json_top_sources_list(list: Vec<StatusTopSource>) -> str {
+    let parts: Vec<str> = []
+    for s in list {
+        parts.push("{\"path\": ${json_escape(s.path)}, \"category\": ${json_escape(s.category)}, \"bytes\": ${s.bytes}, \"age_days\": ${s.age_days}, \"safe\": ${bool_str2(s.safe)}}")
+    }
+    "[${join_strs(parts, ", ")}]"
+}
+
+priv fn json_top_sources(top: StatusTopSources) -> str {
+    let out = "  \"top_pressure_sources\": {\n"
+    out.push("    \"budget_ms\": ${top.budget_ms},\n")
+    out.push("    \"truncated\": ${bool_str2(top.truncated)},\n")
+    out.push("    \"largest\": ${json_top_sources_list(top.largest.clone())},\n")
+    out.push("    \"oldest\": ${json_top_sources_list(top.oldest.clone())}\n")
+    out.push("  },")
+    out
+}
+
+pub fn status_plain(report: StatusReport) -> str {
+    let lines: Vec<str> = []
+    lines.push("scour status")
+    lines.push("== disk volumes ==")
+    if report.volumes.is_empty() {
+        lines.push("  (no local volume information available)")
+    }
+    for v in report.volumes.clone() {
+        lines.push("  ${v.mount} [${v.name}] ${human_gib(v.free_bytes)} free of ${human_gib(v.total_bytes)} — ${human_gib(v.used_bytes)} used (${v.used_percent}%)")
+    }
+    let m = report.memory
+    lines.push("== memory ==")
+    lines.push("  pressure ${m.pressure} — total ${human_gib(m.total_bytes)}, used ${human_gib(m.used_bytes)}, free ${human_gib(m.free_bytes)} (active ${human_gib(m.active_bytes)}, inactive ${human_gib(m.inactive_bytes)}, wired ${human_gib(m.wired_bytes)}, compressed ${human_gib(m.compressed_bytes)})")
+    lines.push("== cpu ==")
+    let load_strs: Vec<str> = []
+    for d in report.cpu.load_averages.clone() {
+        load_strs.push(format_f64_trim2(d))
+    }
+    let load_joined = join_strs(load_strs.clone(), " / ")
+    lines.push("  load average 1m/5m/15m: ${load_joined} on ${report.cpu.logical_cores} logical cores")
+    match report.battery {
+        .Some(b) => {
+            lines.push("== battery ==")
+            lines.push("  ${b.percentage}% ${b.state} (charging: ${bool_str2(b.charging)})")
+        }
+        .None => (),
+    }
+    match report.thermal {
+        .Some(t) => {
+            lines.push("== thermal ==")
+            lines.push("  ${t}")
+        }
+        .None => (),
+    }
+    let trunc_suffix = ""
+    if report.top_sources.truncated { trunc_suffix = ", truncated" }
+    lines.push("== top pressure sources (scan budget ${report.top_sources.budget_ms}ms${trunc_suffix}) ==")
+    lines.push("  largest:")
+    if report.top_sources.largest.is_empty() {
+        lines.push("    (none found)")
+    }
+    for s in report.top_sources.largest.clone() {
+        lines.push("    ${human_bytes(s.bytes)}  ${s.category}  ${s.path}  ${s.age_days}d old  ${if s.safe { "safe" } else { "unsafe" }}")
+    }
+    lines.push("  oldest:")
+    if report.top_sources.oldest.is_empty() {
+        lines.push("    (none found)")
+    }
+    for s in report.top_sources.oldest.clone() {
+        lines.push("    ${human_bytes(s.bytes)}  ${s.category}  ${s.path}  ${s.age_days}d old  ${if s.safe { "safe" } else { "unsafe" }}")
+    }
+    for e in report.errors.clone() {
+        lines.push("error: ${e.path}: ${e.message}")
+    }
+    join_strs(lines, "\n")
+}
+
+pub fn run_status(json: bool, config: ScourConfig, git: Option<str>) -> u8 needs { scour.Seams, scour.ParentPid, scour.RunningBundleIds, scour.NativeStatus, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let report = collect_status(config, git)
+    if json {
+        print_stdout(status_json(report.clone()))
+    } else {
+        print_stdout(status_plain(report.clone()))
+    }
+    if report.errors.is_empty() { 0u8 } else { 1u8 }
+}

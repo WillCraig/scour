@@ -1,0 +1,96 @@
+namespace scour
+
+/// Browser cache locations (issue #5): explicit per-browser list only.
+/// Cache directories only; never history/cookies/sessions/logins/bookmarks.
+pub struct BrowserCacheLocation {
+    pub browser: str,
+    pub bundle_id: str,
+    pub relative_dir: str,
+}
+
+pub fn browser_locations() -> Vec<BrowserCacheLocation> {
+    [
+        BrowserCacheLocation { browser: "safari", bundle_id: "com.apple.Safari", relative_dir: "Library/Caches/com.apple.Safari" },
+        BrowserCacheLocation { browser: "safari", bundle_id: "com.apple.Safari", relative_dir: "Library/Caches/com.apple.Safari.SafeBrowsing" },
+        BrowserCacheLocation { browser: "chrome", bundle_id: "com.google.Chrome", relative_dir: "Library/Caches/Google/Chrome" },
+        BrowserCacheLocation { browser: "firefox", bundle_id: "org.mozilla.firefox", relative_dir: "Library/Caches/Firefox" },
+        BrowserCacheLocation { browser: "arc", bundle_id: "company.thebrowser.Browser", relative_dir: "Library/Caches/Arc" },
+        BrowserCacheLocation { browser: "arc", bundle_id: "company.thebrowser.Browser", relative_dir: "Library/Caches/company.thebrowser.Browser" },
+    ]
+}
+
+pub fn browser_find(path: str, home: str) -> Option<BrowserCacheLocation> {
+    let p = ScourPaths.normalize(path)
+    for loc in browser_locations() {
+        let base = "${home}/${loc.relative_dir}"
+        if p == ScourPaths.normalize(base) {
+            return .Some(loc.clone())
+        }
+    }
+    .None
+}
+
+pub fn normalize_browser_name(s: str) -> str {
+    std.text.lower(s.trim())
+}
+
+/// Test seam: `SCOUR_FAKE_RUNNING_BROWSERS` (comma-separated names or
+/// bundle ids) replaces the live process check in fixture builds.
+pub fn browser_running_override() -> Option<Vec<str>> needs { scour.Seams, std.sys.Env } {
+    let raw = match seam_env("SCOUR_FAKE_RUNNING_BROWSERS") {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let n = normalize_browser_name(part)
+        if !n.is_empty() { out.push(n) }
+    }
+    .Some(out)
+}
+
+/// Running-browser refusal: fixture override first, then the shared
+/// process-table mapping (`check_mapped`), which also consults the
+/// NSWorkspace bundle-id cache populated at provider load (issue #52;
+/// Empty layer outside production leaves the ps mapping alone).
+pub fn browser_is_running(browser: str, bundle_id: str, mut running: RunningAppsProvider) -> bool needs { scour.Seams, scour.ParentPid, scour.RunningBundleIds, std.sys.Env, std.os.Libc, std.sys.Process } {
+    match browser_running_override() {
+        .Some(list) => {
+            let b = std.text.lower(browser)
+            let bid = std.text.lower(bundle_id)
+            return list.contains(b) || list.contains(bid)
+        }
+        .None => (),
+    }
+    RunningAppsProvider.check_mapped(mut running, bundle_id).running
+}
+
+// MARK: Trash / installer rules (issue #5)
+
+pub const INSTALLER_DEFAULT_DAYS: i64 = 30
+
+pub fn trash_base(home: str) -> str {
+    "${home}/.Trash"
+}
+
+pub fn installer_bases(home: str) -> Vec<str> {
+    ["${home}/Downloads", "${home}/Desktop"]
+}
+
+pub fn is_direct_child(path: str, base: str) -> bool {
+    let p = ScourPaths.normalize(path)
+    let b = ScourPaths.normalize(base)
+    p != b && ScourPaths.parent(p) == b
+}
+
+pub fn installer_extension(path: str) -> Option<str> {
+    let base = ScourPaths.basename(path)
+    let bytes: [u8] = base
+    let dot: u64 = u64.MAX
+    for i in 0..bytes.len() {
+        if bytes[i] == 46u8 { dot = i }
+    }
+    if dot == u64.MAX { return .None }
+    let ext = std.text.lower(base[dot + 1..base.len()].clone())
+    if ext == "dmg" || ext == "pkg" || ext == "iso" { .Some(ext) } else { .None }
+}

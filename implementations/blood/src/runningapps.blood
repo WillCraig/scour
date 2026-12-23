@@ -1,0 +1,606 @@
+namespace scour
+
+@derive(std.Eq)
+pub struct RunningProcess {
+    pub pid: Option<i64>,
+    pub ppid: Option<i64>,
+    pub command: str,
+    pub identity_names: Vec<str>,
+    pub script_names: Vec<str>,
+}
+
+@derive(Copy)
+pub struct AppCheck {
+    pub known: bool,
+    pub running: bool,
+}
+
+/// Native parent-pid fallback for ancestor exclusion (issue #52).
+///
+/// Blood 0.0.19 std has no `getppid`, so the raw C symbol is reached
+/// through this narrow extern service, wrapped in the safe `ParentPid`
+/// service. Only the production entry provides `ParentPid.Native`;
+/// every other root (fixture binary, unit tests) falls back to the
+/// `ParentPid.Empty` default, which yields None and preserves the
+/// ps-table-only path exactly. The fallback fires only when the ps
+/// table lacks scour's own row, matching the Swift engine.
+extern service Proc {
+    fn getppid() -> i32 = "getppid";
+}
+
+pub service ParentPid default ParentPid.Empty {
+    fn pid() -> Option<i64>;
+}
+
+pub layer ParentPid.Empty: ParentPid {
+    fn pid() -> Option<i64> { .None }
+}
+
+pub layer ParentPid.Native: ParentPid needs { scour.Proc } {
+    fn pid() -> Option<i64> { .Some(scour.Proc.getppid().to_i64()) }
+}
+
+// NSWorkspace bundle-id detection (issue #52 part 2), landed via a
+// dep-free route: `pkg/objc` as a fetched external Dep does NOT work
+// here — bare `blood check`/`blood lint` in implementations/blood
+// refuses 7 definitions inside pkg/objc's own class_builder.blood
+// (`add_class_method`, `add_method`, `add_method_to`, `ivar_get`,
+// `ivar_ptr`, `ivar_set`, `with_receiver`) because they need
+// `std.Unsafe`, which an external dependency may never hold, and no
+// consumer-side knob fixes that. So instead this package — itself the
+// local FFI package, which may hold `std.Unsafe` — calls the libobjc
+// runtime directly (`objc_getClass`/`sel_registerName`/`objc_msgSend`)
+// through the narrow extern service below, wrapped in the safe
+// `RunningBundleIds` service mirroring `ParentPid`: Empty default
+// (fixture/tests: no ids, ps-only path unchanged), Native provided
+// only by production `main`. Ids are fetched once per provider load
+// inside a short-lived autorelease pool and cached on the provider;
+// orphan inventory and the mapped browser check consume the cache.
+extern service ObjCRt {
+    fn get_class(name: std.ffi.CStr) -> u64 = "objc_getClass";
+    fn register_sel(name: std.ffi.CStr) -> u64 = "sel_registerName";
+    fn send_id(recv: u64, sel: u64) -> u64 = "objc_msgSend";
+    fn send_u64(recv: u64, sel: u64) -> u64 = "objc_msgSend";
+    fn send_id_at(recv: u64, sel: u64, arg: u64) -> u64 = "objc_msgSend";
+    fn send_cstr(recv: u64, sel: u64) -> std.ffi.CStr = "objc_msgSend";
+}
+
+pub service RunningBundleIds default RunningBundleIds.Empty {
+    fn ids() -> Vec<str>;
+}
+
+pub layer RunningBundleIds.Empty: RunningBundleIds {
+    fn ids() -> Vec<str> { [] }
+}
+
+pub layer RunningBundleIds.Native: RunningBundleIds needs { scour.ObjCRt } {
+    fn ids() -> Vec<str> {
+        let out: Vec<str> = []
+        let pool_cls = scour.ObjCRt.get_class(c"NSAutoreleasePool")
+        let pool = if pool_cls == 0u64 {
+            0u64
+        } else {
+            scour.ObjCRt.send_id(scour.ObjCRt.send_id(pool_cls, scour.ObjCRt.register_sel(c"alloc")), scour.ObjCRt.register_sel(c"init"))
+        }
+        let ws = scour.ObjCRt.send_id(scour.ObjCRt.get_class(c"NSWorkspace"), scour.ObjCRt.register_sel(c"sharedWorkspace"))
+        if ws == 0u64 { return out }
+        let apps = scour.ObjCRt.send_id(ws, scour.ObjCRt.register_sel(c"runningApplications"))
+        if apps == 0u64 { return out }
+        let count = scour.ObjCRt.send_u64(apps, scour.ObjCRt.register_sel(c"count"))
+        let sel_at = scour.ObjCRt.register_sel(c"objectAtIndex:")
+        let sel_bid = scour.ObjCRt.register_sel(c"bundleIdentifier")
+        let sel_utf8 = scour.ObjCRt.register_sel(c"UTF8String")
+        loop (i: u64 = 0) {
+            if i >= count { break i }
+            let app = scour.ObjCRt.send_id_at(apps, sel_at, i)
+            if app != 0u64 {
+                let bid = scour.ObjCRt.send_id(app, sel_bid)
+                if bid != 0u64 {
+                    let cs = scour.ObjCRt.send_cstr(bid, sel_utf8)
+                    let s = try { cs.to_str()? } catch { std.Malformed { .. } => "" }
+                    if !s.is_empty() { out.push(s.clone()) }
+                }
+            }
+            continue(i + 1)
+        }
+        if pool != 0u64 {
+            let _drained = scour.ObjCRt.send_id(pool, scour.ObjCRt.register_sel(c"drain"))
+        }
+        out
+    }
+}
+
+/// Running-app detection for per-app Library caches. The snapshot loads
+/// once per provider (fresh instances at deletion time). Any failure to
+/// obtain `ps` output marks the check unknown (callers fail closed).
+/// Own PID and the ancestor chain up to launchd are excluded.
+pub struct RunningAppsProvider {
+    pub loaded: bool,
+    pub known: bool,
+    pub processes: Vec<RunningProcess>,
+    /// NSWorkspace bundle ids cached at load (production Native layer
+    /// only; Empty layer leaves this empty and behavior is ps-only).
+    pub running_bundle_ids: Vec<str>,
+}
+
+pub fn RunningAppsProvider.new() -> RunningAppsProvider {
+    RunningAppsProvider { loaded: false, known: false, processes: [], running_bundle_ids: [] }
+}
+
+/// Ancestor-chain exclusion set: own pid plus ps ancestors up to
+/// launchd (cap 64). `fallback_ppid` (the `ParentPid` seam value) is
+/// used only when the ps table lacks our own row — exactly where Swift
+/// fell back to `getppid()` — and the walk then continues through the
+/// ps table from that parent. None (fixture/Empty) is the ps-only path.
+pub fn ancestor_excluded(my_pid: i64, parent_by_pid: Map<i64, i64>, fallback_ppid: Option<i64>) -> Set<i64> {
+    let excluded: Set<i64> = Set.new()
+    let cur = my_pid
+    loop (round: u64 = 0) {
+        if round >= 64u64 { break round }
+        if cur <= 0 || !excluded.insert(cur) { break round }
+        let parent: Option<i64> = match parent_by_pid.lookup(cur) {
+            .Some(pp) => .Some(pp),
+            .None => if cur == my_pid { fallback_ppid } else { .None },
+        }
+        let next = match parent {
+            .Some(n) => n,
+            .None => break round,
+        }
+        if next <= 0 || next == cur { break round }
+        cur = next
+        continue(round + 1)
+    }
+    excluded
+}
+
+pub fn RunningAppsProvider.load(mut p: RunningAppsProvider) needs { scour.Seams, scour.ParentPid, scour.RunningBundleIds, std.sys.Env, std.os.Libc, std.sys.Process } {
+    if p.loaded { return }
+    p.loaded = true
+    // Cache NSWorkspace bundle ids once (Empty layer -> no-op). Runs
+    // before the ps early-return so orphan inventory can use them even
+    // when ps itself fails; check paths still gate on `known`.
+    for bid in scour.RunningBundleIds.ids() {
+        let t = std.text.lower(bid)
+        if !t.is_empty() { p.running_bundle_ids.push(t.clone()) }
+    }
+    let seam_ps = seam_env("SCOUR_PS") ?? ""
+    let exe = if seam_ps.is_empty() { "/bin/ps" } else { seam_ps }
+    let result = run_command(exe, ["-axo", "pid=,ppid=,command="], 10.0)
+    if result.timed_out || result.exit_code != 0 { return }
+    p.known = true
+    let parsed: Vec<RunningProcess> = []
+    for line in result.stdout.split("\n") {
+        match parse_ps_line(line) {
+            .Some(proc) => parsed.push(proc),
+            .None => (),
+        }
+    }
+    let parent_by_pid: Map<i64, i64> = Map.new()
+    for proc in parsed {
+        match (proc.pid, proc.ppid) {
+            (.Some(pid), .Some(ppid)) => parent_by_pid.insert(pid, ppid),
+            _ => (),
+        }
+    }
+    // Exclude our own PID and the ancestor chain up to launchd (cap 64).
+    // The getppid fallback is consulted only when the ps table lacks our
+    // own row (Swift parity, issue #52); in fixture/tests ParentPid.Empty
+    // yields None and the ps-only path is unchanged.
+    let my_pid = std.os.current_pid().to_i64()
+    let fallback_ppid: Option<i64> = if parent_by_pid.lookup(my_pid).is_none() {
+        scour.ParentPid.pid()
+    } else {
+        .None
+    }
+    let excluded = ancestor_excluded(my_pid, parent_by_pid, fallback_ppid)
+    let kept: Vec<RunningProcess> = []
+    for proc in move parsed {
+        let keep = match proc.pid {
+            .Some(pid) => !excluded.contains(pid),
+            .None => true,
+        }
+        if keep { kept.push(proc) }
+    }
+    p.processes = kept
+}
+
+/// Conservative match, narrowed so argv arguments cannot self-match:
+/// mapped names use enumerated tokens over the command line; unknown
+/// names match only process identity (executable basename, `.app`
+/// bundle name, interpreter script name).
+pub fn RunningAppsProvider.check(mut p: RunningAppsProvider, app_name: str) -> AppCheck needs { scour.Seams, scour.ParentPid, scour.RunningBundleIds, std.sys.Env, std.os.Libc, std.sys.Process } {
+    RunningAppsProvider.load(mut p)
+    if !p.known { return AppCheck { known: false, running: false } }
+    let lower = std.text.lower(app_name)
+    if p.running_bundle_ids.contains(lower.clone()) {
+        return AppCheck { known: true, running: true }
+    }
+    let mapped = owner_tokens(app_name)
+    if !mapped.is_empty() {
+        for proc in p.processes {
+            for token in mapped {
+                if line_contains_token(proc.command, token) {
+                    return AppCheck { known: true, running: true }
+                }
+            }
+        }
+    }
+    let stop: Vec<str> = ["com", "apple", "org", "net", "app", "cache"]
+    let tokens: Vec<str> = []
+    for tok in split_alnum(lower) {
+        if tok.len() >= 4u64 && !stop.contains(tok) {
+            tokens.push(tok.clone())
+        }
+    }
+    for proc in p.processes {
+        for name in proc.identity_names {
+            if line_contains_token(name, lower) { return AppCheck { known: true, running: true } }
+            for token in tokens {
+                if line_contains_token(name, token) { return AppCheck { known: true, running: true } }
+            }
+        }
+        for name in proc.script_names {
+            if name == lower || tokens.contains(name) { return AppCheck { known: true, running: true } }
+        }
+    }
+    AppCheck { known: true, running: false }
+}
+
+/// Mapping-only variant (browser caches): exact bundle id or mapped
+/// tokens, no broad fallback.
+pub fn RunningAppsProvider.check_mapped(mut p: RunningAppsProvider, name: str) -> AppCheck needs { scour.Seams, scour.ParentPid, scour.RunningBundleIds, std.sys.Env, std.os.Libc, std.sys.Process } {
+    RunningAppsProvider.load(mut p)
+    if !p.known { return AppCheck { known: false, running: false } }
+    let lower = std.text.lower(name)
+    if p.running_bundle_ids.contains(lower.clone()) {
+        return AppCheck { known: true, running: true }
+    }
+    for proc in p.processes {
+        if proc.command.contains(lower) { return AppCheck { known: true, running: true } }
+    }
+    for proc in p.processes {
+        for token in owner_tokens(name) {
+            if line_contains_token(proc.command, token) { return AppCheck { known: true, running: true } }
+        }
+    }
+    AppCheck { known: true, running: false }
+}
+
+pub fn split_alnum(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = s
+    let start: u64 = u64.MAX
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let alnum = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b >= 128u8
+        if alnum {
+            if start == u64.MAX { start = i }
+        } else if start != u64.MAX {
+            out.push(s[start..i].clone())
+            start = u64.MAX
+        }
+    }
+    if start != u64.MAX { out.push(s[start..bytes.len()].clone()) }
+    out
+}
+
+pub fn parse_ps_line(raw: str) -> Option<RunningProcess> {
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() { return .None }
+    // Split into at most 3 whitespace fields: pid, ppid, rest.
+    let fields = split_first_fields(trimmed, 3u64)
+    let pid: Option<i64> = .None
+    let ppid: Option<i64> = .None
+    let command = trimmed.clone()
+    if fields.len() >= 2u64 {
+        let p0 = try { std.num.parse_i64(fields[0])? } catch { std.Malformed { .. } | std.Overflow { .. } => std.i64.MIN }
+        let p1 = try { std.num.parse_i64(fields[1])? } catch { std.Malformed { .. } | std.Overflow { .. } => std.i64.MIN }
+        if p0 != std.i64.MIN && p1 != std.i64.MIN {
+            pid = .Some(p0)
+            ppid = .Some(p1)
+            command = if fields.len() > 2u64 { fields[2].clone() } else { "" }
+        }
+    }
+    let lower = std.text.lower(command)
+    let (identity, scripts) = identity_names(lower)
+    .Some(RunningProcess { pid, ppid, command: lower, identity_names: identity, script_names: scripts })
+}
+
+priv fn split_first_fields(s: str, max_fields: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = s
+    loop (i: u64 = 0) {
+        i = skip_ws_bytes(bytes, i)
+        if i >= bytes.len() { break out }
+        if out.len() >= max_fields - 1 {
+            out.push(s[i..bytes.len()].clone())
+            break out
+        }
+        // consume one field
+        let field = loop (k: u64 = i) {
+            if k >= bytes.len() { break k }
+            let b = bytes[k]
+            if b == 32u8 || b == 9u8 { break k }
+            continue(k + 1)
+        }
+        out.push(s[i..field].clone())
+        i = field
+        continue(i)
+    }
+}
+
+priv fn strip_quotes(s: str) -> str {
+    if s.len() >= 2u64 {
+        let first = s[0u64..1u64].clone()
+        let last = s[s.len() - 1..s.len()].clone()
+        if (first == "\"" && last == "\"") || (first == "'" && last == "'") {
+            return s[1u64..s.len() - 1].clone()
+        }
+    }
+    s.clone()
+}
+
+priv fn legacy_basename(s: str) -> str {
+    let t = s.clone()
+    loop (r: u64 = 0) {
+        if t.starts_with("/") && t.len() > 1u64 {
+            t = t[1u64..t.len()].clone()
+            continue(r + 1)
+        }
+        break r
+    }
+    loop (r: u64 = 0) {
+        if t.ends_with("/") && t.len() > 1u64 {
+            t = t[0u64..t.len() - 1].clone()
+            continue(r + 1)
+        }
+        break r
+    }
+    if t.is_empty() { return "/" }
+    ScourPaths.basename(t)
+}
+
+priv fn plausible_bundle_prefix(prefix: str) -> bool {
+    if !prefix.starts_with("/") { return false }
+    if prefix.contains("\"") || prefix.contains("'") { return false }
+    let bytes: [u8] = prefix
+    for i in 0..bytes.len() {
+        let ch = bytes[i]
+        if ch == 32u8 || ch == 9u8 {
+            loop (j: u64 = i + 1) {
+                if j >= bytes.len() { break j }
+                let c = bytes[j]
+                if c == 47u8 || c == 34u8 || c == 39u8 { return false }
+                continue(j + 1)
+            }
+        }
+    }
+    true
+}
+
+pub fn identity_names(lower: str) -> (Vec<str>, Vec<str>) {
+    let identity: Vec<str> = []
+    let scripts: Vec<str> = []
+    let tokens = split_ws(lower)
+    let first_raw = if tokens.is_empty() { "" } else { tokens[0].clone() }
+    let argv0 = strip_quotes(first_raw)
+    if !argv0.is_empty() {
+        add_identity(mut identity, legacy_basename(argv0))
+    }
+    if lower.starts_with("/") {
+        let search: u64 = 0
+        loop (round: u64 = 0) {
+            let at = try { lower.find_from(".app", search)? } catch { std.NotFound {} => u64.MAX }
+            if at == u64.MAX { break round }
+            let after = at + 4u64
+            let lb: [u8] = lower
+            let boundary = after == lb.len() || lb[after] == 47u8 || lb[after] == 32u8 || lb[after] == 9u8
+            if boundary {
+                let prefix = "${lower[0u64..at]}.app"
+                if plausible_bundle_prefix(prefix) {
+                    add_identity(mut identity, legacy_basename(lower[0u64..at].clone()))
+                    break round
+                }
+            }
+            search = at + 1
+            continue(round + 1)
+        }
+    }
+    if !argv0.is_empty() {
+        match interpreter_script_name(lower, argv0) {
+            .Some(script) => {
+                let name = legacy_basename(script)
+                if !name.is_empty() && name != "/" {
+                    if !scripts.contains(name) { scripts.push(name.clone()) }
+                    let stem = path_stem(name)
+                    if !stem.is_empty() && !scripts.contains(stem) { scripts.push(stem) }
+                }
+            }
+            .None => (),
+        }
+    }
+    (identity, scripts)
+}
+
+priv fn add_identity(mut identity: Vec<str>, s: str) {
+    if !s.is_empty() && s != "/" && !identity.contains(s) {
+        identity.push(s.clone())
+    }
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = s
+    loop (i: u64 = 0) {
+        i = skip_ws_bytes(bytes, i)
+        if i >= bytes.len() { break out }
+        let field_end = loop (k: u64 = i) {
+            if k >= bytes.len() { break k }
+            let b = bytes[k]
+            if b == 32u8 || b == 9u8 { break k }
+            continue(k + 1)
+        }
+        out.push(s[i..field_end].clone())
+        i = field_end
+        continue(i)
+    }
+}
+
+priv fn skip_ws_bytes(bytes: [u8], start: u64) -> u64 {
+    loop (k: u64 = start) {
+        if k >= bytes.len() { break k }
+        let b = bytes[k]
+        if b == 32u8 || b == 9u8 { continue(k + 1) }
+        break k
+    }
+}
+
+priv fn path_stem(name: str) -> str {
+    // NSString deletingPathExtension equivalent for simple names.
+    let bytes: [u8] = name
+    let dot: u64 = u64.MAX
+    for i in 0..bytes.len() {
+        if bytes[i] == 46u8 { dot = i }
+    }
+    if dot == u64.MAX || dot == 0u64 { name.clone() } else { name[0u64..dot].clone() }
+}
+
+/// (code-token flags, value-option flags) for interpreter families.
+priv fn interpreter_family(base: str) -> Option<(Vec<str>, Vec<str>)> {
+    match base {
+        "sh" | "bash" | "zsh" | "dash" | "fish" => .Some((["-c"], ["-o"])),
+        "python" | "python2" | "python3" => .Some((["-c"], ["-m", "-W", "-X", "-Q"])),
+        "node" | "nodejs" | "bun" => .Some((["-e", "--eval", "-p", "--print"], ["-r", "--require", "--import", "--loader"])),
+        "ruby" => .Some((["-e", "-E", "-p", "-n"], ["-I", "-r", "-M"])),
+        "perl" => .Some((["-e", "-E", "-p", "-n"], ["-I", "-M", "-m"])),
+        "php" => .Some((["-r"], ["-c", "-d", "-z"])),
+        "java" => .Some(([], ["-cp", "-classpath", "--class-path", "-p", "--module-path"])),
+        "swift" => .Some(([], [])),
+        "osascript" => .Some((["-e"], [])),
+        _ => {
+            if base.starts_with("python") {
+                .Some((["-c"], ["-m", "-W", "-X", "-Q"]))
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn interpreter_script_name(command: str, argv0: str) -> Option<str> {
+    let base = legacy_basename(strip_quotes(argv0))
+    let (code_flags, value_flags) = match interpreter_family(base) {
+        .Some(f) => f,
+        .None => return .None,
+    }
+    let tokens = split_ws(command)
+    if tokens.len() <= 1u64 { return .None }
+    let is_shell = base == "sh" || base == "bash" || base == "zsh" || base == "dash" || base == "fish"
+    loop (i: u64 = 1) {
+        if i >= tokens.len() { break .None }
+        let t = strip_quotes(tokens[i].clone())
+        if t.is_empty() { i = i + 1; continue(i + 1) }
+        if t == "-" { break .None }
+        if t == "--" {
+            if i + 1 < tokens.len() { break .Some(strip_quotes(tokens[i + 1].clone())) }
+            break .None
+        }
+        if code_flags.contains(t) { break .None }
+        if is_shell && t.starts_with("-") && !t.starts_with("--") {
+            let rest = t[1u64..t.len()].clone()
+            if rest.contains("c") { break .None }
+        }
+        if t.starts_with("-") {
+            if !t.contains("=") && value_flags.contains(t) {
+                if base.starts_with("python") && t == "-m" && i + 1 < tokens.len() {
+                    break .Some(strip_quotes(tokens[i + 1].clone()))
+                }
+                i = i + 2
+                continue(i)
+            }
+            i = i + 1
+            continue(i)
+        }
+        break .Some(t)
+    }
+}
+
+test "ps line parse" {
+    match parse_ps_line("123 1 /Applications/Foo.app/Contents/MacOS/Foo --flag") {
+        .Some(p) => {
+            assert p.pid == .Some(123i64)
+            assert p.identity_names.contains("foo")
+        }
+        .None => assert false,
+    }
+    match parse_ps_line("/usr/bin/python3 deno run") {
+        .Some(legacy) => assert legacy.script_names.contains("deno"),
+        .None => assert false,
+    }
+    assert parse_ps_line("   ") == .None
+}
+
+test "ancestor exclusion follows ps chain" {
+    let parents: Map<i64, i64> = Map.new()
+    parents.insert(100i64, 99i64)
+    parents.insert(99i64, 1i64)
+    parents.insert(1i64, 0i64)
+    let ex = ancestor_excluded(100i64, parents, .Some(555i64))
+    assert ex.contains(100i64)
+    assert ex.contains(99i64)
+    assert ex.contains(1i64)
+    assert !ex.contains(555i64)
+}
+
+test "ancestor exclusion getppid fallback when own ps row missing" {
+    let parents: Map<i64, i64> = Map.new()
+    parents.insert(99i64, 1i64)
+    parents.insert(1i64, 0i64)
+    let ex = ancestor_excluded(100i64, parents, .Some(99i64))
+    assert ex.contains(100i64)
+    assert ex.contains(99i64)
+    assert ex.contains(1i64)
+}
+
+test "ancestor exclusion no fallback is ps only" {
+    let parents: Map<i64, i64> = Map.new()
+    parents.insert(99i64, 1i64)
+    let ex = ancestor_excluded(100i64, parents, .None)
+    assert ex.contains(100i64)
+    assert !ex.contains(99i64)
+}
+
+test "parent pid seam empty and native" {
+    provide { scour.ParentPid.Empty } {
+        assert scour.ParentPid.pid().is_none()
+    }
+    provide { scour.ParentPid.Native } {
+        match scour.ParentPid.pid() {
+            .Some(p) => assert p > 0i64,
+            .None => assert false,
+        }
+    }
+}
+
+test "running bundle ids seam empty and native" {
+    provide { scour.RunningBundleIds.Empty } {
+        assert scour.RunningBundleIds.ids().is_empty()
+    }
+    provide { scour.RunningBundleIds.Native } {
+        let ids = scour.RunningBundleIds.ids()
+        assert !ids.is_empty()
+        assert ids.contains("com.apple.loginwindow")
+    }
+}
+
+test "check_mapped hits cached bundle id" {
+    let p = RunningAppsProvider { loaded: true, known: true, processes: [], running_bundle_ids: ["com.example.foo"] }
+    provide { std.sys.Host, std.os.Libc, scour.Seams.Empty, scour.ParentPid.Empty, scour.RunningBundleIds.Empty } {
+        let hit = RunningAppsProvider.check_mapped(mut p, "COM.EXAMPLE.FOO")
+        assert hit.known
+        assert hit.running
+        let miss = RunningAppsProvider.check_mapped(mut p, "com.example.bar")
+        assert miss.known
+        assert !miss.running
+    }
+}

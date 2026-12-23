@@ -4,8 +4,8 @@ This page covers building scour from source on a Mac and putting the `scour` CLI
 
 ## Requirements
 
-- macOS 13 or later (Apple Silicon first; the Swift/C++ v1 engine is macOS-only).
-- Xcode or the Swift 6 toolchain (`swift --version` should report Swift 6.x and macOS 13+ SDK). Xcode Command Line Tools alone are not enough if the Swift toolchain is older than 6.
+- macOS 15 or later on Apple Silicon (the Blood engine is macOS-only).
+- The Blood 0.0.19 toolchain: `curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh`, then `blood toolchain install 0.0.19 && blood toolchain default 0.0.19`. Add `$HOME/.blood/bin` to `PATH`.
 - `git` on `PATH` for git-aware guards (`git-worktree`, `scratch-clone`). `scour doctor` checks this.
 - No sudo is needed to build or install the CLI into your home directory. scour never invokes sudo at runtime either.
 
@@ -14,20 +14,14 @@ This page covers building scour from source on a Mac and putting the `scour` CLI
 From the repository root:
 
 ```sh
-swift build -c release --package-path implementations/swift-cpp
+export PATH="$HOME/.blood/bin:$PATH"
+(cd implementations/blood && blood build --release -o scour)
 ```
 
-The release binary is at:
+Run it straight from the build output if you just want to try it:
 
 ```sh
-swift build -c release --package-path implementations/swift-cpp --show-bin-path
-# .../implementations/swift-cpp/.build/release/scour
-```
-
-Run it straight from the build directory if you just want to try it:
-
-```sh
-"$(swift build -c release --package-path implementations/swift-cpp --show-bin-path)/scour" --version
+implementations/blood/scour --version
 ```
 
 ## Install to `~/.local/bin` and add it to `PATH`
@@ -36,9 +30,7 @@ A per-user install needs no administrator privileges:
 
 ```sh
 install -d "$HOME/.local/bin"
-install -m 0755 \
-  "$(swift build -c release --package-path implementations/swift-cpp --show-bin-path)/scour" \
-  "$HOME/.local/bin/scour"
+install -m 0755 implementations/blood/scour "$HOME/.local/bin/scour"
 ```
 
 Add `~/.local/bin` to your `PATH` for zsh (the default macOS shell). Put the `export` in `~/.zprofile` for login shells (recommended), or `~/.zshrc` if you prefer interactive-shell-only configuration:
@@ -78,27 +70,31 @@ Only pass `clean --apply` after reviewing the dry-run output and configuring `pr
 
 ## Menu bar app (optional)
 
-The SwiftUI menu bar app is a separate SwiftPM package that shells out to the engine; it does not need `scour` on `PATH` when bundled, because the helper is placed at `ScourMenuBar.app/Contents/Helpers/scour`.
+The Blood window app (`apps/scour-menubar-blood/`, pkg/ui) is a separate Blood package that shells out to the engine; it does not need `scour` on `PATH` when bundled, because the helper is placed at `ScourMenuBar.app/Contents/Helpers/scour`.
 
 ```sh
-apps/scour-menubar/build-app.sh   # release build, bundles the engine helper, ad-hoc signs
-open apps/scour-menubar/.build/ScourMenuBar.app
+apps/scour-menubar-blood/build-app.sh   # release build, bundles the engine helper, ad-hoc signs
+open apps/scour-menubar-blood/.build/ScourMenuBar.app
 ```
 
-The default bundle is ad-hoc signed for local use only. There is no Developer ID signing, notarization, or public release pipeline in this slice. For unbundled development (`swift run --package-path apps/scour-menubar`), point the app at a built engine in its Settings panel or have `scour` on `PATH`.
+The default bundle is ad-hoc signed for local use only. There is no Developer ID signing, notarization, or public release pipeline in this slice. For unbundled development, build the app (`blood build` in `apps/scour-menubar-blood/`), point it at a built engine in its Engine path field, or have `scour` on `PATH`. Note: Blood 0.0.19 has no macOS status-item (menu bar) API, so the app is a regular window rather than a menu-bar-extra; the scan → preview → confirm → clean flow and audit history are unchanged.
 
 ## Local verification and CI
 
-CI runs on GitHub-hosted macOS runners via `.github/workflows/ci.yml`. It builds the release engine with `-Xswiftc -DSCOUR_TEST_SEAMS` (fixture-only process/simctl/tmutil overrides are compile-gated and absent from production builds), runs the black-box contract tests with `SCOUR_BIN` pointed at the built binary (all tests generate temporary fixtures under the runner's temp directory and never target real user paths), builds the menu bar app, and runs its unit tests. It uses no signing certificates, secrets, releases, or Homebrew publishing.
+CI runs on GitHub-hosted macOS runners via `.github/workflows/ci.yml` (Blood job). It installs Blood 0.0.19, runs `blood check/test/lint` for the engine, fixture entrypoint, bench tools, contract runner, and menu bar app, builds the production engine plus the fixture-seams entrypoint (`implementations/blood/fixture/`, the Blood equivalent of Swift's `-DSCOUR_TEST_SEAMS` compile gate — production ignores `SCOUR_*` fixture env vars), and runs all black-box contract suites through the Blood `scourtest` runner with `SCOUR_BIN` pointed at the fixture-seams binary. It uses no signing certificates, secrets, releases, or Homebrew publishing.
 
 Run the same core checks locally from the repo root:
 
 ```sh
-swift build -c release -Xswiftc -DSCOUR_TEST_SEAMS --package-path implementations/swift-cpp
-SCOUR_BIN="$(swift build -c release -Xswiftc -DSCOUR_TEST_SEAMS --package-path implementations/swift-cpp --show-bin-path)/scour" \
-  ./bench/contract-tests
-swift build --package-path apps/scour-menubar
-swift test --package-path apps/scour-menubar
+export PATH="$HOME/.blood/bin:$PATH"
+(cd implementations/blood && blood check && blood test && blood lint)
+(cd implementations/blood && blood build --release -o /tmp/scour-blood)
+(cd implementations/blood/fixture && blood build --release -o /tmp/scour-blood-fixture)
+(cd bench/runner && blood build --release -o /tmp/scourtest)
+for suite in main 05 06 07 08 09 10; do SCOUR_BIN=/tmp/scour-blood-fixture /tmp/scourtest $suite; done
+SCOUR_BIN=/tmp/scour-blood-fixture /tmp/scourtest 11 --production-binary /tmp/scour-blood
+SCOUR_BIN=/tmp/scour-blood-fixture /tmp/scourtest 12 --production-binary /tmp/scour-blood
+(cd apps/scour-menubar-blood && blood test)
 ```
 
-Production releases (`build-app.sh`, a normal `swift build -c release`) omit `SCOUR_TEST_SEAMS`, so the fixture environment variables are ignored. Contract tests accept `--binary PATH` as an alternative to `SCOUR_BIN`. They never need `sudo` and never apply changes against real paths.
+Production releases omit the fixture entrypoint, so the fixture environment variables are ignored. Suites accept `--binary PATH` as an alternative to `SCOUR_BIN` (via the runner's own `--binary`). They never need `sudo` and never apply changes against real paths.

@@ -1,0 +1,195 @@
+namespace scour
+
+/// Opt-in NDJSON progress stream (`--progress`) on stderr. Stdout is
+/// never touched; without the flag every method is a no-op.
+pub struct ProgressReporter {
+    pub enabled: bool,
+    pub command: str,
+    pub mode: str,
+    pub items_scanned: i64,
+    pub bytes_found: u64,
+    pub last_emit_ns: i64,
+    pub total_candidates: Option<i64>,
+    pub delete_total: Option<i64>,
+    pub delete_processed: i64,
+}
+
+pub const PROGRESS_MIN_EMIT_NS: i64 = 50000000i64
+
+pub fn ProgressReporter.new(enabled: bool, command: str, mode: str) -> ProgressReporter {
+    ProgressReporter {
+        enabled,
+        command: command.clone(),
+        mode: mode.clone(),
+        items_scanned: 0,
+        bytes_found: 0u64,
+        last_emit_ns: -1i64,
+        total_candidates: .None,
+        delete_total: .None,
+        delete_processed: 0,
+    }
+}
+
+pub fn ProgressReporter.set_total_candidates(mut r: ProgressReporter, n: i64) {
+    r.total_candidates = .Some(n)
+}
+
+pub fn ProgressReporter.set_delete_total(mut r: ProgressReporter, n: i64) {
+    r.delete_total = .Some(n)
+}
+
+priv fn scan_percent(r: ProgressReporter) -> Option<f64> {
+    match r.total_candidates {
+        .Some(t) if t > 0 => {
+            let p = r.items_scanned.to_f64() / t.to_f64() * 100.0
+            .Some(if p > 100.0 { 100.0 } else { p })
+        }
+        _ => .None,
+    }
+}
+
+priv fn delete_percent(r: ProgressReporter) -> Option<f64> {
+    match r.delete_total {
+        .Some(t) if t > 0 => {
+            let p = r.delete_processed.to_f64() / t.to_f64() * 100.0
+            .Some(if p > 100.0 { 100.0 } else { p })
+        }
+        _ => .None,
+    }
+}
+
+priv fn emit(mut r: ProgressReporter, event: str, phase: str, current_path: Option<str>, percent: Option<f64>, extra: str, force: bool) needs { std.sys.Stdio, std.sys.Clock } {
+    let now = std.time.wall_ns()
+    if !force && r.last_emit_ns >= 0 && now - r.last_emit_ns < PROGRESS_MIN_EMIT_NS { return }
+    r.last_emit_ns = now
+    let path_field = match current_path {
+        .Some(p) => json_escape(p),
+        .None => "null",
+    }
+    let line = "{\"schema_version\": 1, \"event\": ${json_escape(event)}, \"command\": ${json_escape(r.command)}, \"mode\": ${json_escape(r.mode)}, \"phase\": ${json_escape(phase)}, \"items_scanned\": ${r.items_scanned}, \"bytes_found\": ${r.bytes_found}, \"current_path\": ${path_field}, \"percent\": ${format_percent(percent)}"
+    if !extra.is_empty() { line.push(extra) }
+    line.push("}\n")
+    std.sys.Stdio.eprintln(line)
+}
+
+pub fn ProgressReporter.note_scanned(mut r: ProgressReporter, counted_bytes: u64, current_path: Option<str>) needs { std.sys.Stdio, std.sys.Clock } {
+    if !r.enabled { return }
+    r.items_scanned = r.items_scanned + 1
+    r.bytes_found = r.bytes_found + counted_bytes
+    let pct = scan_percent(r)
+    emit(mut r, "progress", "size", current_path, pct, "", false)
+}
+
+pub fn ProgressReporter.note_discovery(mut r: ProgressReporter, current_path: Option<str>) needs { std.sys.Stdio, std.sys.Clock } {
+    if !r.enabled { return }
+    let pct = scan_percent(r)
+    emit(mut r, "progress", "discover", current_path, pct, "", false)
+}
+
+pub fn ProgressReporter.phase_progress(mut r: ProgressReporter, phase: str, current_path: Option<str>) needs { std.sys.Stdio, std.sys.Clock } {
+    if !r.enabled { return }
+    let pct = scan_percent(r)
+    emit(mut r, "progress", phase, current_path, pct, "", true)
+}
+
+pub fn ProgressReporter.walker_progress(mut r: ProgressReporter, coarse_path: str, current_bytes: u64, current_files: u64) needs { std.sys.Stdio, std.sys.Clock } {
+    if !r.enabled { return }
+    let extra = ", \"current_bytes\": ${current_bytes}, \"current_files\": ${current_files}"
+    let pct = scan_percent(r)
+    emit(mut r, "progress", "size", .Some(coarse_path.clone()), pct, extra, false)
+}
+
+pub fn ProgressReporter.error_event(mut r: ProgressReporter, path: str, message: str, phase: str) needs { std.sys.Stdio, std.sys.Clock } {
+    if !r.enabled { return }
+    let extra = ", \"path\": ${json_escape(path)}, \"message\": ${json_escape(message)}"
+    let pct = scan_percent(r)
+    emit(mut r, "error", phase, .None, pct, extra, true)
+}
+
+priv fn item_fields(item: Item, verdict: str, bytes_freed: Option<u64>, bytes_trashed: Option<u64>, trash_path: Option<str>, reason: Option<str>) -> str {
+    let extra = ", \"path\": ${json_escape(item.path)}, \"category\": ${json_escape(category_id(item.category))}, \"bytes\": ${item.bytes}, \"verdict\": ${json_escape(verdict)}"
+    match bytes_freed {
+        .Some(v) => extra.push(", \"bytes_freed\": ${v}"),
+        .None => (),
+    }
+    match bytes_trashed {
+        .Some(v) => extra.push(", \"bytes_trashed\": ${v}"),
+        .None => (),
+    }
+    match trash_path {
+        .Some(tp) => extra.push(", \"trash_path\": ${json_escape(tp)}"),
+        .None => (),
+    }
+    match reason {
+        .Some(rs) => extra.push(", \"reason\": ${json_escape(rs)}"),
+        .None => (),
+    }
+    extra
+}
+
+pub fn ProgressReporter.item_delete_started(mut r: ProgressReporter, item: Item) needs { std.sys.Stdio, std.sys.Clock } {
+    if !r.enabled { return }
+    let extra = item_fields(item, "deleting", .None, .None, .None, .None)
+    let pct = delete_percent(r)
+    emit(mut r, "item_delete_started", "delete", .Some(ScourPaths.parent(item.path)), pct, extra, true)
+}
+
+pub fn ProgressReporter.item_deleted(mut r: ProgressReporter, item: Item, bytes_freed: u64) needs { std.sys.Stdio, std.sys.Clock } {
+    if !r.enabled { return }
+    r.delete_processed = r.delete_processed + 1
+    let extra = item_fields(item, "deleted", .Some(bytes_freed), .None, .None, .None)
+    let pct = delete_percent(r)
+    emit(mut r, "item_deleted", "delete", .Some(ScourPaths.parent(item.path)), pct, extra, true)
+}
+
+pub fn ProgressReporter.item_trashed(mut r: ProgressReporter, item: Item, bytes_trashed: u64, trash_path: Option<str>) needs { std.sys.Stdio, std.sys.Clock } {
+    if !r.enabled { return }
+    r.delete_processed = r.delete_processed + 1
+    let extra = item_fields(item, "trashed", .Some(0u64), .Some(bytes_trashed), trash_path, .None)
+    let pct = delete_percent(r)
+    emit(mut r, "item_trashed", "delete", .Some(ScourPaths.parent(item.path)), pct, extra, true)
+}
+
+pub fn ProgressReporter.item_delete_failed(mut r: ProgressReporter, item: Item, reason: str) needs { std.sys.Stdio, std.sys.Clock } {
+    if !r.enabled { return }
+    r.delete_processed = r.delete_processed + 1
+    let extra = item_fields(item, "failed", .Some(0u64), .None, .None, .Some(reason.clone()))
+    let pct = delete_percent(r)
+    emit(mut r, "item_delete_failed", "delete", .Some(ScourPaths.parent(item.path)), pct, extra, true)
+}
+
+pub fn ProgressReporter.item_skipped_unsafe(mut r: ProgressReporter, item_path: str, category: Option<Category>, bytes: u64, reason: str) needs { std.sys.Stdio, std.sys.Clock } {
+    if !r.enabled { return }
+    r.delete_processed = r.delete_processed + 1
+    let cat = match category {
+        .Some(c) => json_escape(category_id(c)),
+        .None => "null",
+    }
+    let extra = ", \"path\": ${json_escape(item_path)}, \"category\": ${cat}, \"bytes\": ${bytes}, \"bytes_freed\": 0, \"verdict\": \"skipped_unsafe\", \"reason\": ${json_escape(reason)}"
+    let pct = delete_percent(r)
+    emit(mut r, "item_skipped_unsafe", "delete", .Some(ScourPaths.parent(item_path)), pct, extra, true)
+}
+
+pub fn ProgressReporter.item_skipped_unsafe_item(mut r: ProgressReporter, item: Item, reason: str) needs { std.sys.Stdio, std.sys.Clock } {
+    ProgressReporter.item_skipped_unsafe(mut r, item.path.clone(), .Some(item.category), item.bytes, reason.clone())
+}
+
+/// Terminal event. Totals recomputed from the final item list by the same
+/// rules as the JSON summary, so they cannot drift apart.
+pub fn ProgressReporter.finish(mut r: ProgressReporter, items: Vec<Item>, deleted_count: i64) needs { std.sys.Stdio, std.sys.Clock } {
+    if !r.enabled { return }
+    let s = summary_counts(items)
+    let extra = ", \"item_count\": ${items.len()}, \"total_bytes\": ${s.0}, \"reclaimable_bytes\": ${s.1}, \"skipped_bytes\": ${s.2}, \"freed_bytes\": ${s.3}, \"trashed_bytes\": ${s.4}"
+    if r.mode == "apply" {
+        let trashed_count: i64 = 0
+        for it in items {
+            if it.disposition == .Some("trashed") { trashed_count = trashed_count + 1 }
+        }
+        extra.push(", \"deleted_count\": ${deleted_count}, \"trashed_count\": ${trashed_count}")
+    }
+    let event = if r.mode == "apply" { "clean_completed" } else { "done" }
+    let saved = r.bytes_found
+    r.bytes_found = s.0
+    emit(mut r, event, "done", .None, .Some(100.0), extra, true)
+    r.bytes_found = saved
+}
