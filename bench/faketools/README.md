@@ -37,5 +37,7 @@ and two tiny builds cost seconds next to the fixture generation work.
 Suite 10's queue-protocol `fake-ps` (`FAKE_PS10` in
 `bench/runner/suite10.blood`) is still an embedded Python script: its
 `__SELF_PID__` substitution needs `getppid()`, which Blood 0.0.19 std
-does not expose. It is suite-local test scaffolding, not emitted by
-the fixture generator.
+does not expose (scour's own package binds it via FFI — see
+`implementations/blood/package.blood` — so a future migration could
+do the same). It is suite-local test scaffolding, not emitted by the
+fixture generator.

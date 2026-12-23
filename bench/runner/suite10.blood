@@ -5,9 +5,11 @@ namespace scourtest
 
 // NOTE (issue #58): this suite-local queue double stays Python. Its
 // __SELF_PID__ substitution needs getppid(), which Blood 0.0.19 std
-// does not expose (see runningapps.blood). The generator-emitted fakes
-// are Blood programs under bench/faketools/; this embedded queue
-// variant is the remaining Python double in bench/.
+// does not expose (scour's own package binds it via FFI — see
+// implementations/blood/package.blood — but migrating this double was
+// out of #58 scope). The generator-emitted fakes are Blood programs
+// under bench/faketools/; this embedded queue variant is the
+// remaining Python double in bench/.
 pub const FAKE_PS10: str = r##"#!/usr/bin/env python3
 import os, sys
 queue = os.environ.get("SCOUR_FAKE_PS_QUEUE", "")
