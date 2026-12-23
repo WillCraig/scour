@@ -27,40 +27,156 @@ priv fn note_excluded(mut stats: WalkStats, path: str, reason: str) {
     }
 }
 
-/// Effective device id for a path: seam override when present, else the
-/// lstat `st_dev`. None means identity unavailable (fail closed).
-priv fn effective_dev(path: str, st: std.sys.CStat) -> Option<u64> needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys } {
-    match seam_device_override(path, false) {
+priv fn allocated_of(st: std.sys.CStat) -> u64 {
+    let b = std.sys.stat_blocks(st)
+    if b > 0 { b.to_u64() * 512u64 } else { 0u64 }
+}
+
+/// Effective device id (pure — override specs precomputed by the caller
+/// so parallel forks never call the Seams service).
+priv fn effective_dev_pure(path: str, st: std.sys.CStat, specs: Vec<DeviceOverride>) -> Option<u64> {
+    match device_override_in(specs, path) {
         .Some(.Device { dev }) => .Some(dev),
         .Some(.Unknown) => .None,
         .None => .Some(std.sys.stat_dev(st)),
     }
 }
 
+priv fn merge_stats(move base: WalkStats, other: WalkStats) -> WalkStats {
+    base.bytes = base.bytes + other.bytes
+    base.file_count = base.file_count + other.file_count
+    if other.newest_mtime > base.newest_mtime { base.newest_mtime = other.newest_mtime }
+    for e in other.errors.clone() {
+        if base.errors.len() < WALK_MAX_ERRORS {
+            base.errors.push(e.clone())
+        }
+    }
+    for e in other.excluded.clone() {
+        if base.excluded.len() < WALK_MAX_EXCLUDED {
+            // De-duplicate identical path+reason within the merged set,
+            // matching the collector semantics callers apply later.
+            let dup = false
+            for existing in base.excluded.clone() {
+                if existing.path == e.path && existing.reason == e.reason { dup = true }
+            }
+            if !dup { base.excluded.push(e.clone()) }
+        }
+    }
+    base
+}
+
+/// Process one directory's entries (no recursion). Returns the partial
+/// stats for this directory plus subdirectories to recurse into, in
+/// listing order (Fs.list sorts by name, so merges stay deterministic).
+priv fn process_dir(dir: str, in_git_admin: bool, root_dev: u64, home: str, specs: Vec<DeviceOverride>) -> (WalkStats, Vec<(str, bool)>) needs { std.os.Libc, std.sys.Fs } {
+    let stats = WalkStats.zero()
+    let subdirs: Vec<(str, bool)> = []
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let entries = match entries_opt {
+        .Some(e) => e,
+        .None => {
+            note_error(mut stats, dir.clone())
+            return (stats, subdirs)
+        }
+    }
+    for entry in entries {
+        let name = entry.name.clone()
+        let child = if dir == "/" { "/${name}" } else { "${dir}/${name}" }
+        let st = match ScourPaths.lstat(child.clone()) {
+            .Some(s) => s,
+            .None => {
+                note_error(mut stats, child.clone())
+                continue
+            }
+        }
+        let dev = match effective_dev_pure(child.clone(), st, specs.clone()) {
+            .Some(d) => d,
+            .None => {
+                note_excluded(mut stats, child.clone(), unknown_device_exclusion_reason(child.clone(), home.clone()))
+                continue
+            }
+        }
+        if dev != root_dev {
+            note_excluded(mut stats, child.clone(), exclusion_reason(child.clone(), home.clone()))
+            continue
+        }
+        let mtime = std.sys.stat_mtime(st).sec
+        if !in_git_admin && name != ".git" && mtime > stats.newest_mtime {
+            stats.newest_mtime = mtime
+        }
+        let mode = std.sys.stat_mode(st) & S_IFMT
+        if mode == S_IFREG {
+            stats.bytes = stats.bytes + allocated_of(st)
+            stats.file_count = stats.file_count + 1
+        } else if mode == S_IFLNK {
+            stats.bytes = stats.bytes + allocated_of(st)
+        } else if mode == S_IFDIR {
+            subdirs.push((child.clone(), in_git_admin || name == ".git"))
+        }
+    }
+    (stats, subdirs)
+}
+
+/// Sequentially walk one subtree (explicit stack). Forks only happen
+/// at the candidate root in walk_path: recursive fork callbacks do not
+/// link in Blood 0.0.19 (bad_callback), and per-directory forks at every
+/// level measured slower than two-level parallelism (fork overhead
+/// dominates on directory-heavy trees). Two-level parallelism over the
+/// candidate's immediate subdirectories captures most of the win for
+/// the wide, shallow trees that dominate real candidates.
+pub fn walk_subtree(dir: str, in_git_admin: bool, root_dev: u64, home: str, specs: Vec<DeviceOverride>) -> WalkStats needs { std.os.Libc, std.sys.Fs } {
+    let (stats, first_subdirs) = process_dir(dir.clone(), in_git_admin, root_dev, home.clone(), specs)
+    let stack_paths: Vec<str> = []
+    let stack_git: Vec<bool> = []
+    for (sub, sub_git) in first_subdirs {
+        stack_paths.push(sub.clone())
+        stack_git.push(sub_git)
+    }
+    let acc = stats
+    loop (round: u64 = 0) {
+        if stack_paths.is_empty() { break acc }
+        let next_dir = stack_paths.pop() ?? ""
+        let next_git = stack_git.pop() ?? false
+        let (sub_stats, subdirs) = process_dir(next_dir.clone(), next_git, root_dev, home.clone(), specs)
+        acc = merge_stats(move acc, sub_stats)
+        for (sub, sub_git) in subdirs {
+            stack_paths.push(sub.clone())
+            stack_git.push(sub_git)
+        }
+        continue(round + 1)
+    }
+}
+
 /// Walk `path` without following symlinks and without crossing the
-/// starting device. Mirrors the C++ walker (lstat fallback semantics):
-/// fail-closed device boundary, `.git` admin trees count bytes but not
-/// age, directories contribute only their contents, symlinks contribute
+/// starting device. Mirrors the C++ walker semantics: fail-closed
+/// device boundary, `.git` admin trees count bytes but not age,
+/// directories contribute only their contents, symlinks contribute
 /// their own allocated bytes but are never followed or counted as files.
-pub fn walk_path(path: str, mut reporter: ProgressReporter, coarse_path: str) -> WalkStats needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+/// Directory recursion is parallelized with scoped tasks; merges happen
+/// in listing order so error/excluded output stays deterministic.
+pub fn walk_path(path: str, mut reporter: ProgressReporter, coarse_path: str) -> WalkStats needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let home = ScourPaths.home()
     let stats = WalkStats.zero()
     // Defense in depth: never walk anything under CoreDevice/DeviceFS.
-    if is_core_device_path(path, home) {
+    if is_core_device_path(path, home.clone()) {
         stats.excluded.push(ExcludedPath { path: ScourPaths.normalize(path), reason: CORE_DEVICE_REASON })
         return stats
     }
-    let root_st = match ScourPaths.lstat(path) {
+    let root_st = match ScourPaths.lstat(path.clone()) {
         .Some(s) => s,
         .None => {
-            note_error(mut stats, path)
+            note_error(mut stats, path.clone())
             return stats
         }
     }
-    let root_dev = match effective_dev(path, root_st) {
+    // Snapshot seam overrides once (pure data inside forks).
+    let specs = seam_device_overrides(false)
+    let root_dev = match effective_dev_pure(path.clone(), root_st, specs) {
         .Some(d) => d,
         .None => {
-            note_error(mut stats, path)
+            note_error(mut stats, path.clone())
             return stats
         }
     }
@@ -79,72 +195,21 @@ pub fn walk_path(path: str, mut reporter: ProgressReporter, coarse_path: str) ->
     if root_mode != S_IFDIR {
         return stats
     }
-    // Explicit stack of (dir, in_git_admin).
-    let stack_paths: Vec<str> = [path.clone()]
-    let stack_git: Vec<bool> = [false]
-    loop (round: u64 = 0) {
-        if stack_paths.is_empty() { break round }
-        let dir = stack_paths.pop() ?? ""
-        let in_git_admin = stack_git.pop() ?? false
-        process_dir(mut stats, dir, in_git_admin, root_dev, home, mut stack_paths, mut stack_git)
-        if reporter.enabled {
-            ProgressReporter.walker_progress(mut reporter, coarse_path.clone(), stats.bytes, stats.file_count)
+    let (root_stats, subdirs) = process_dir(path.clone(), false, root_dev, home.clone(), specs)
+    stats = merge_stats(move stats, root_stats)
+    if subdirs.is_empty() { return stats }
+    scope(max_concurrency = 8) {
+        let tasks: Vec<std.tasks.Task<WalkStats, std.tasks.NoError>> = []
+        for (sub, sub_git) in subdirs.clone() {
+            tasks.push(fork { walk_subtree(sub.clone(), sub_git, root_dev, home.clone(), specs.clone()) })
         }
-        continue(round + 1)
-    }
-    stats
-}
-
-priv fn allocated_of(st: std.sys.CStat) -> u64 {
-    let b = std.sys.stat_blocks(st)
-    if b > 0 { b.to_u64() * 512u64 } else { 0u64 }
-}
-
-priv fn process_dir(mut stats: WalkStats, dir: str, in_git_admin: bool, root_dev: u64, home: str, mut stack_paths: Vec<str>, mut stack_git: Vec<bool>) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
-    let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch {
-        std.sys.IoError { .. } => .None,
-    }
-    let entries = match entries_opt {
-        .Some(e) => e,
-        .None => {
-            note_error(mut stats, dir.clone())
-            return
-        }
-    }
-    for entry in entries {
-        let name = entry.name.clone()
-        let child = if dir == "/" { "/${name}" } else { "${dir}/${name}" }
-        let st = match ScourPaths.lstat(child) {
-            .Some(s) => s,
-            .None => {
-                note_error(mut stats, child.clone())
-                continue
+        for t in move tasks {
+            let sub_stats = std.tasks.Task.join_ok(move t)
+            stats = merge_stats(move stats, sub_stats)
+            if reporter.enabled {
+                ProgressReporter.walker_progress(mut reporter, coarse_path.clone(), stats.bytes, stats.file_count)
             }
         }
-        let dev = match effective_dev(child, st) {
-            .Some(d) => d,
-            .None => {
-                note_excluded(mut stats, child.clone(), unknown_device_exclusion_reason(child, home))
-                continue
-            }
-        }
-        if dev != root_dev {
-            note_excluded(mut stats, child.clone(), exclusion_reason(child, home))
-            continue
-        }
-        let mtime = std.sys.stat_mtime(st).sec
-        if !in_git_admin && name != ".git" && mtime > stats.newest_mtime {
-            stats.newest_mtime = mtime
-        }
-        let mode = std.sys.stat_mode(st) & S_IFMT
-        if mode == S_IFREG {
-            stats.bytes = stats.bytes + allocated_of(st)
-            stats.file_count = stats.file_count + 1
-        } else if mode == S_IFLNK {
-            stats.bytes = stats.bytes + allocated_of(st)
-        } else if mode == S_IFDIR {
-            stack_paths.push(child.clone())
-            stack_git.push(in_git_admin || name == ".git")
-        }
+        stats
     }
 }

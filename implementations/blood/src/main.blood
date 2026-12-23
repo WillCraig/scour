@@ -415,7 +415,7 @@ pub fn nearest_containing_indices(paths: Vec<str>) -> Vec<i64> {
 }
 
 /// Collect sized, evaluated items. Returns (items, errors, excluded, truncated).
-pub fn collect_items(roots: Vec<str>, enabled: Vec<Category>, config: ScourConfig, git: Option<str>, include_global: bool, fresh_build_days: i64, older_than: Option<i64>, deadline_ns: i64, mut reporter: ProgressReporter) -> (Vec<Item>, Vec<ScourErrorEntry>, Vec<ExcludedPath>, bool) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+pub fn collect_items(roots: Vec<str>, enabled: Vec<Category>, config: ScourConfig, git: Option<str>, include_global: bool, fresh_build_days: i64, older_than: Option<i64>, deadline_ns: i64, mut reporter: ProgressReporter) -> (Vec<Item>, Vec<ScourErrorEntry>, Vec<ExcludedPath>, bool) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let home = ScourPaths.home()
     let discovery = Discovery.new(home.clone())
     let excluded_collector = ExcludedCollector.new()
@@ -1195,7 +1195,7 @@ pub fn run_doctor(json: bool, config_path: str) -> u8 needs { scour.Seams, std.s
     if any_fail { 1u8 } else { 0u8 }
 }
 
-pub fn run_all(args: Vec<str>) -> u8 needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+pub fn run_all(args: Vec<str>) -> u8 needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let opts = parse_args(args)
     let home = ScourPaths.home()
     let config_path = match opts.config_path.clone() {
@@ -1503,7 +1503,7 @@ priv fn containment_root_family(item: Item, by_path: Map<str, Item>) -> str {
 
 /// Production entry: seam layer is Empty (env overrides ignored).
 pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.FsSys, scour.Seams } {
-    provide { std.sys.Host, std.sys.FsSys } {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks } {
         run_all(std.os.args())
     }
 }

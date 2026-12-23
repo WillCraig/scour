@@ -116,3 +116,26 @@ pub fn seam_walker_override_string() -> Option<str> needs { scour.Seams, std.sys
     }
     .Some(out)
 }
+
+/// Pure override lookup over a precomputed spec list (no service call —
+/// safe to use inside parallel walker forks). Longest prefix wins.
+pub fn device_override_in(specs: Vec<DeviceOverride>, path: str) -> Option<DeviceOverrideValue> {
+    if specs.is_empty() { return .None }
+    let p = ScourPaths.normalize(path)
+    let best: Option<DeviceOverrideValue> = .None
+    let best_len: u64 = 0
+    let have_best = false
+    for spec in specs {
+        let matches = p == spec.prefix || spec.prefix == "/" || p.starts_with("${spec.prefix}/")
+        if !matches { continue }
+        if !have_best || spec.prefix.len() >= best_len {
+            best = match spec.value {
+                .Device { dev } => .Some(DeviceOverrideValue.Device { dev }),
+                .Unknown => .Some(DeviceOverrideValue.Unknown),
+            }
+            best_len = spec.prefix.len()
+            have_best = true
+        }
+    }
+    best
+}

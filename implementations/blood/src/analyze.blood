@@ -61,7 +61,7 @@ priv fn analyze_kind_for(mode: u16) -> str {
     else { "other" }
 }
 
-pub fn AnalyzeBuilder.build(mut b: AnalyzeBuilder, target: str) -> AnalyzeNode needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+pub fn AnalyzeBuilder.build(mut b: AnalyzeBuilder, target: str) -> AnalyzeNode needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let name = analyze_node_name(target)
     match analyze_target_refusal_reason(target, b.home.clone()) {
         .Some(refusal) => {
@@ -79,7 +79,7 @@ pub fn AnalyzeBuilder.build(mut b: AnalyzeBuilder, target: str) -> AnalyzeNode n
     AnalyzeBuilder.build_node(mut b, target.clone(), 0i64)
 }
 
-priv fn AnalyzeBuilder.build_node(mut b: AnalyzeBuilder, path: str, depth: i64) -> AnalyzeNode needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+priv fn AnalyzeBuilder.build_node(mut b: AnalyzeBuilder, path: str, depth: i64) -> AnalyzeNode needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let name = analyze_node_name(path)
     if is_core_device_path(path, b.home) {
         ExcludedCollector.add(mut b.excluded_collector, path.clone(), CORE_DEVICE_REASON)
@@ -258,7 +258,7 @@ pub fn human_analyze(target: str, top: i64, max_depth: i64, root: AnalyzeNode, e
 }
 
 /// Entry point for `scour analyze`. Partial failures exit 1 with tree emitted.
-pub fn run_analyze(json: bool, target_raw: Option<str>, top: i64, max_depth: i64, config_path: str) -> u8 needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+pub fn run_analyze(json: bool, target_raw: Option<str>, top: i64, max_depth: i64, config_path: str) -> u8 needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let cfg_ok = try { ScourConfig.load(config_path.clone())?; true } catch {
         ConfigError { message } => {
             std.sys.Stdio.eprintln("scour: ${message}")

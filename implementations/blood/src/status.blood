@@ -264,7 +264,7 @@ pub fn collect_battery() -> Option<StatusBattery> needs { std.sys.Process, std.o
     .None
 }
 
-pub fn collect_top_sources(config: ScourConfig, git: Option<str>) -> (StatusTopSources, Vec<ScourErrorEntry>) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+pub fn collect_top_sources(config: ScourConfig, git: Option<str>) -> (StatusTopSources, Vec<ScourErrorEntry>) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let enabled = enabled_categories_from_config(config)
     let deadline_ns = std.time.wall_ns() + STATUS_TOP_BUDGET_MS * 1000000i64
     let reporter = ProgressReporter.new(false, "scan", "report")
@@ -317,7 +317,7 @@ pub fn collect_top_sources(config: ScourConfig, git: Option<str>) -> (StatusTopS
     }, scan_errors)
 }
 
-pub fn collect_status(config: ScourConfig, git: Option<str>) -> StatusReport needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+pub fn collect_status(config: ScourConfig, git: Option<str>) -> StatusReport needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let volumes = collect_volumes()
     let memory = collect_memory()
     let cpu = collect_cpu()
@@ -454,7 +454,7 @@ pub fn status_plain(report: StatusReport) -> str {
     join_strs(lines, "\n")
 }
 
-pub fn run_status(json: bool, config: ScourConfig, git: Option<str>) -> u8 needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+pub fn run_status(json: bool, config: ScourConfig, git: Option<str>) -> u8 needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let report = collect_status(config, git)
     if json {
         print_stdout(status_json(report.clone()))
