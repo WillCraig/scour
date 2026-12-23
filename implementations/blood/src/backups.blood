@@ -8,7 +8,7 @@ pub fn ios_backup_root(home: str) -> str {
 
 /// Returns (deviceName, deviceNameKnown, backupDateRFC3339, backupDateKnown, error?)
 /// Never guesses: unreadable plist or missing keys stay unknown.
-pub fn ios_parse_info_plist(backup_path: str) -> (Option<str>, bool, Option<str>, bool, Option<str>) needs { std.sys.Process, std.os.Libc } {
+pub fn ios_parse_info_plist(backup_path: str) -> (Option<str>, bool, Option<str>, bool, Option<str>) needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
     if ScourPaths.is_symlink(backup_path) {
         return (.None, false, .None, false, .Some("symlink backup; metadata not read"))
     }
