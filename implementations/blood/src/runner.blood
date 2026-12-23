@@ -11,6 +11,22 @@ pub fn is_executable_file(path: str) -> bool needs { std.os.Libc } {
     mode != 0u16 && (mode & 0o111u16) != 0u16
 }
 
+/// Map a finished `std.sys.Output` (from `run_status` or one slot of
+/// `run_batch`, which answer in input order) onto `CommandResult`.
+/// Identical mapping in both paths: a timed-out run loses its stdout
+/// and reads exit -1; a signalled or unknown exit also reads -1.
+pub fn command_result_of(out: std.sys.Output) -> CommandResult {
+    if out.timed_out {
+        return CommandResult { exit_code: -1, stdout: "", timed_out: true }
+    }
+    let code: i64 = match out.status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { .. } => -1i64,
+        std.sys.Exit.Unknown => -1i64,
+    }
+    CommandResult { exit_code: code, stdout: out.stdout.clone(), timed_out: false }
+}
+
 /// Run a command with a timeout, capturing stdout. Fail-closed: callers
 /// treat non-zero / timeout / spawn failure as "unsafe".
 pub fn run_command(executable: str, args: Vec<str>, timeout_seconds: f64) -> CommandResult needs { std.sys.Process } {
@@ -26,15 +42,7 @@ pub fn run_command(executable: str, args: Vec<str>, timeout_seconds: f64) -> Com
         std.sys.IoError { kind: .TimedOut, .. } => return CommandResult { exit_code: -1, stdout: "", timed_out: true },
         std.sys.IoError { .. } => return CommandResult { exit_code: -1, stdout: "", timed_out: false },
     }
-    if out.timed_out {
-        return CommandResult { exit_code: -1, stdout: "", timed_out: true }
-    }
-    let code: i64 = match out.status {
-        std.sys.Exit.Code { code } => code.to_i64(),
-        std.sys.Exit.Signal { .. } => -1i64,
-        std.sys.Exit.Unknown => -1i64,
-    }
-    CommandResult { exit_code: code, stdout: out.stdout.clone(), timed_out: false }
+    command_result_of(out)
 }
 
 pub fn find_git() -> Option<str> needs { scour.Seams, std.sys.Env, std.os.Libc } {

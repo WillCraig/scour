@@ -87,14 +87,28 @@ priv fn relative_to_repo(p: str, repo: str) -> str {
     else { ScourPaths.basename(p) }
 }
 
-/// Prewarm git verdict caches (sequential in v1; Swift ran concurrently).
+/// Prewarm git verdict caches. All queries (repo-guard quartets,
+/// per-candidate tracked and untracked checks, deduplicated exactly as
+/// the sequential version deduplicated them) are built up front and run
+/// in one `std.sys.run_batch` at cpu-count width; outputs map back
+/// through the same verdict helpers the sequential paths use, so
+/// verdicts and reason strings are identical. The quartet runs
+/// speculatively in batch (sequential `git_evaluate` stops at the first
+/// failing stage) — `git_evaluate_verdict` re-applies that order.
+///
+/// Two cases stay sequential, by design:
+/// - No git binary: every sequential verdict is an immediate fail-closed
+///   reason with nothing to spawn, so there is nothing to batch.
+/// - `run_batch` fails as a whole only when a command cannot start
+///   (spawn error discards all outputs; non-zero exits and timeouts are
+///   per-slot data and never fail the batch). On that error, fall back
+///   to the sequential loop below, whose per-command spawn failures map
+///   to the same fail-closed verdicts.
 pub fn SafetyEvaluator.prewarm(mut ev: SafetyEvaluator, repos: Vec<str>, candidates: Vec<(str, Category)>) needs { std.os.Libc, std.sys.Process } {
     let unique: Set<str> = Set.new()
     for r in repos { unique.insert(r.clone()) }
-    for repo in unique.items_view() {
-        let verdict = git_evaluate(repo.clone(), ev.git.clone())
-        ev.git_cache.insert(repo.clone(), verdict)
-    }
+    let repo_list: Vec<str> = []
+    for repo in unique.items_view() { repo_list.push(repo.clone()) }
     let queries: Map<str, (str, str)> = Map.new()
     let untracked_queries: Map<str, (str, str)> = Map.new()
     for (cand_path, cand_cat) in candidates {
@@ -106,15 +120,84 @@ pub fn SafetyEvaluator.prewarm(mut ev: SafetyEvaluator, repos: Vec<str>, candida
             .None => (),
         }
     }
-    for key in queries.keys_view() {
-        let qr = queries.lookup(key) ?? ("", "")
-        let verdict = git_check_tracked(qr.0.clone(), qr.1.clone(), ev.git.clone())
-        ev.tracked_cache.insert(key.clone(), verdict)
+    let populated = false
+    match ev.git.clone() {
+        .Some(git_str) => {
+            let cmds: Vec<std.sys.Command> = []
+            let repo_bases: Vec<u64> = []
+            for repo in repo_list.clone() {
+                repo_bases.push(cmds.len())
+                cmds.append_move(git_guard_commands(git_str.clone(), repo.clone()))
+            }
+            let tracked_base = cmds.len()
+            let tracked_order: Vec<str> = []
+            for key in queries.keys_view() {
+                let qr = queries.lookup(key) ?? ("", "")
+                tracked_order.push(key.clone())
+                cmds.push(git_tracked_command(git_str.clone(), qr.0.clone(), qr.1.clone()))
+            }
+            let untracked_base = cmds.len()
+            let untracked_order: Vec<str> = []
+            for key in untracked_queries.keys_view() {
+                let qr = untracked_queries.lookup(key) ?? ("", "")
+                untracked_order.push(key.clone())
+                cmds.push(git_untracked_command(git_str.clone(), qr.0.clone(), qr.1.clone()))
+            }
+            if cmds.is_empty() {
+                populated = true
+            } else {
+                let width = std.os.cpu_count()
+                let width = if width == 0u64 { 1u64 } else { width }
+                let batch_failed = false
+                let outputs = try { std.sys.run_batch(cmds.clone(), width)? } catch {
+                    std.sys.IoError { .. } => { batch_failed = true; [] }
+                }
+                if !batch_failed && outputs.len() == cmds.len() {
+                    for i in 0..repo_list.len() {
+                        let repo = repo_list[i].clone()
+                        let base = repo_bases[i]
+                        let verdict = git_evaluate_verdict(
+                            repo.clone(),
+                            command_result_of(outputs[base].clone()),
+                            command_result_of(outputs[base + 1u64].clone()),
+                            command_result_of(outputs[base + 2u64].clone()),
+                            command_result_of(outputs[base + 3u64].clone()),
+                        )
+                        ev.git_cache.insert(repo.clone(), verdict)
+                    }
+                    for i in 0..tracked_order.len() {
+                        let key = tracked_order[i].clone()
+                        let qr = queries.lookup(key.clone()) ?? ("", "")
+                        let verdict = git_tracked_verdict(qr.0.clone(), command_result_of(outputs[tracked_base + i].clone()))
+                        ev.tracked_cache.insert(key.clone(), verdict)
+                    }
+                    for i in 0..untracked_order.len() {
+                        let key = untracked_order[i].clone()
+                        let qr = untracked_queries.lookup(key.clone()) ?? ("", "")
+                        let verdict = git_untracked_verdict(qr.0.clone(), command_result_of(outputs[untracked_base + i].clone()))
+                        ev.untracked_cache.insert(key.clone(), verdict)
+                    }
+                    populated = true
+                }
+            }
+        }
+        .None => (),
     }
-    for key in untracked_queries.keys_view() {
-        let qr = untracked_queries.lookup(key) ?? ("", "")
-        let verdict = git_check_untracked(qr.0.clone(), qr.1.clone(), ev.git.clone())
-        ev.untracked_cache.insert(key.clone(), verdict)
+    if !populated {
+        for repo in repo_list.clone() {
+            let verdict = git_evaluate(repo.clone(), ev.git.clone())
+            ev.git_cache.insert(repo.clone(), verdict)
+        }
+        for key in queries.keys_view() {
+            let qr = queries.lookup(key) ?? ("", "")
+            let verdict = git_check_tracked(qr.0.clone(), qr.1.clone(), ev.git.clone())
+            ev.tracked_cache.insert(key.clone(), verdict)
+        }
+        for key in untracked_queries.keys_view() {
+            let qr = untracked_queries.lookup(key) ?? ("", "")
+            let verdict = git_check_untracked(qr.0.clone(), qr.1.clone(), ev.git.clone())
+            ev.untracked_cache.insert(key.clone(), verdict)
+        }
     }
 }
 
