@@ -241,7 +241,7 @@ priv fn tracked_refusal(mut ev: SafetyEvaluator, path: str, category: Category, 
 }
 
 /// Verdict: (safe, reason). Fail-closed throughout.
-pub fn SafetyEvaluator.evaluate(mut ev: SafetyEvaluator, path: str, category: Category, age_days: i64, age_threshold: i64, recheck: bool) -> (bool, str) needs { scour.Seams, scour.ParentPid, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn SafetyEvaluator.evaluate(mut ev: SafetyEvaluator, path: str, category: Category, age_days: i64, age_threshold: i64, recheck: bool) -> (bool, str) needs { scour.Seams, scour.ParentPid, scour.RunningBundleIds, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let p = ScourPaths.normalize(path)
     if is_core_device_path(p, ev.home) {
         return (false, CORE_DEVICE_REASON)

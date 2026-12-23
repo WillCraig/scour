@@ -173,7 +173,7 @@ pub struct OrphanInventory {
     pub saw_app_directory: bool,
 }
 
-pub fn orphan_build_inventory(home: str, mut running: RunningAppsProvider) -> OrphanInventory needs { scour.Seams, scour.ParentPid, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Process } {
+pub fn orphan_build_inventory(home: str, mut running: RunningAppsProvider) -> OrphanInventory needs { scour.Seams, scour.ParentPid, scour.RunningBundleIds, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Process } {
     let inv = OrphanInventory {
         apps: [],
         running_ids: Set.new(),
@@ -305,14 +305,18 @@ pub fn orphan_build_inventory(home: str, mut running: RunningAppsProvider) -> Or
         }
         .None => {
             // Production: derive running names from the ps table
-            // (identity names). Bundle ids are not available from ps;
-            // a running app is virtually always also installed (and so
-            // refused by the inventory checks). NSWorkspace bundle-id
-            // population is blocked on pkg/objc whole-workspace check
-            // semantics — see the detailed note in runningapps.blood.
+            // (identity names) and running bundle ids from NSWorkspace
+            // (cached on the provider by load; Empty layer in fixture/
+            // tests leaves ids empty — Swift parity, issue #52).
             // Fixture builds use the SCOUR_FAKE_RUNNING_APPS seam above
             // with exact semantics.
             RunningAppsProvider.load(mut running)
+            for bid in running.running_bundle_ids.clone() {
+                let t = orphan_normalize_name(bid.clone())
+                if !t.is_empty() {
+                    inv.running_ids.insert(t)
+                }
+            }
             for proc in running.processes {
                 for n in proc.identity_names {
                     let t = orphan_normalize_name(n)

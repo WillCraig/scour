@@ -40,29 +40,75 @@ pub layer ParentPid.Native: ParentPid needs { scour.Proc } {
     fn pid() -> Option<i64> { .Some(scour.Proc.getppid().to_i64()) }
 }
 
-// NSWorkspace bundle-id detection (issue #52 part 2) — probed, not landed:
-// The API shape works. `pkg/objc` `@objc`/`@objc_class` extern ops
-// (NSWorkspace sharedWorkspace -> runningApplications -> count ->
-// objectAtIndex: -> bundleIdentifier -> UTF8String, ids discharged via
-// `end_autoreleased` inside one autorelease pool) linked against AppKit
-// (scour manifest `macos: Link { frameworks: ["AppKit", "Foundation"] }`
-// plus selector/class symbols) returned 118 live bundle ids on this Mac,
-// including a synthetic .app launched for the probe; a `RunningBundleIds`
-// safe service mirroring `ParentPid` above (Empty default, Native only in
-// production `main`) passed scoped `blood check`, all unit tests, builds,
-// and suites 06/10. What blocks landing it here: with `objc` as a fetched
-// external Dep (`allow_ffi: true`), bare `blood check`/`blood lint` in
-// implementations/blood refuses 7 definitions inside pkg/objc's own
-// class_builder.blood (`add_class_method`, `add_method`, `add_method_to`,
-// `ivar_get`, `ivar_ptr`, `ivar_set`, `with_receiver`) because they need
-// `std.Unsafe`, which an external dependency may never hold — no
-// consumer-side knob found fixes that (a root `Grant { via }` needs a
-// >=2-name chain and does not apply to a direct dep; package `batches`
-// do not stop the dep's defs being checked). Until the toolchain lets
-// dep-internal Unsafe defs pass whole-workspace check (or upstream splits
-// class_builder out of the checked surface), orphan inventory
-// `running_ids` stays empty in production (running-name checks still
-// apply) and this file intentionally carries no NSWorkspace code.
+// NSWorkspace bundle-id detection (issue #52 part 2), landed via a
+// dep-free route: `pkg/objc` as a fetched external Dep does NOT work
+// here — bare `blood check`/`blood lint` in implementations/blood
+// refuses 7 definitions inside pkg/objc's own class_builder.blood
+// (`add_class_method`, `add_method`, `add_method_to`, `ivar_get`,
+// `ivar_ptr`, `ivar_set`, `with_receiver`) because they need
+// `std.Unsafe`, which an external dependency may never hold, and no
+// consumer-side knob fixes that. So instead this package — itself the
+// local FFI package, which may hold `std.Unsafe` — calls the libobjc
+// runtime directly (`objc_getClass`/`sel_registerName`/`objc_msgSend`)
+// through the narrow extern service below, wrapped in the safe
+// `RunningBundleIds` service mirroring `ParentPid`: Empty default
+// (fixture/tests: no ids, ps-only path unchanged), Native provided
+// only by production `main`. Ids are fetched once per provider load
+// inside a short-lived autorelease pool and cached on the provider;
+// orphan inventory and the mapped browser check consume the cache.
+extern service ObjCRt {
+    fn get_class(name: std.ffi.CStr) -> u64 = "objc_getClass";
+    fn register_sel(name: std.ffi.CStr) -> u64 = "sel_registerName";
+    fn send_id(recv: u64, sel: u64) -> u64 = "objc_msgSend";
+    fn send_u64(recv: u64, sel: u64) -> u64 = "objc_msgSend";
+    fn send_id_at(recv: u64, sel: u64, arg: u64) -> u64 = "objc_msgSend";
+    fn send_cstr(recv: u64, sel: u64) -> std.ffi.CStr = "objc_msgSend";
+}
+
+pub service RunningBundleIds default RunningBundleIds.Empty {
+    fn ids() -> Vec<str>;
+}
+
+pub layer RunningBundleIds.Empty: RunningBundleIds {
+    fn ids() -> Vec<str> { [] }
+}
+
+pub layer RunningBundleIds.Native: RunningBundleIds needs { scour.ObjCRt } {
+    fn ids() -> Vec<str> {
+        let out: Vec<str> = []
+        let pool_cls = scour.ObjCRt.get_class(c"NSAutoreleasePool")
+        let pool = if pool_cls == 0u64 {
+            0u64
+        } else {
+            scour.ObjCRt.send_id(scour.ObjCRt.send_id(pool_cls, scour.ObjCRt.register_sel(c"alloc")), scour.ObjCRt.register_sel(c"init"))
+        }
+        let ws = scour.ObjCRt.send_id(scour.ObjCRt.get_class(c"NSWorkspace"), scour.ObjCRt.register_sel(c"sharedWorkspace"))
+        if ws == 0u64 { return out }
+        let apps = scour.ObjCRt.send_id(ws, scour.ObjCRt.register_sel(c"runningApplications"))
+        if apps == 0u64 { return out }
+        let count = scour.ObjCRt.send_u64(apps, scour.ObjCRt.register_sel(c"count"))
+        let sel_at = scour.ObjCRt.register_sel(c"objectAtIndex:")
+        let sel_bid = scour.ObjCRt.register_sel(c"bundleIdentifier")
+        let sel_utf8 = scour.ObjCRt.register_sel(c"UTF8String")
+        loop (i: u64 = 0) {
+            if i >= count { break i }
+            let app = scour.ObjCRt.send_id_at(apps, sel_at, i)
+            if app != 0u64 {
+                let bid = scour.ObjCRt.send_id(app, sel_bid)
+                if bid != 0u64 {
+                    let cs = scour.ObjCRt.send_cstr(bid, sel_utf8)
+                    let s = try { cs.to_str()? } catch { std.Malformed { .. } => "" }
+                    if !s.is_empty() { out.push(s.clone()) }
+                }
+            }
+            continue(i + 1)
+        }
+        if pool != 0u64 {
+            let _drained = scour.ObjCRt.send_id(pool, scour.ObjCRt.register_sel(c"drain"))
+        }
+        out
+    }
+}
 
 /// Running-app detection for per-app Library caches. The snapshot loads
 /// once per provider (fresh instances at deletion time). Any failure to
@@ -72,10 +118,13 @@ pub struct RunningAppsProvider {
     pub loaded: bool,
     pub known: bool,
     pub processes: Vec<RunningProcess>,
+    /// NSWorkspace bundle ids cached at load (production Native layer
+    /// only; Empty layer leaves this empty and behavior is ps-only).
+    pub running_bundle_ids: Vec<str>,
 }
 
 pub fn RunningAppsProvider.new() -> RunningAppsProvider {
-    RunningAppsProvider { loaded: false, known: false, processes: [] }
+    RunningAppsProvider { loaded: false, known: false, processes: [], running_bundle_ids: [] }
 }
 
 /// Ancestor-chain exclusion set: own pid plus ps ancestors up to
@@ -104,9 +153,16 @@ pub fn ancestor_excluded(my_pid: i64, parent_by_pid: Map<i64, i64>, fallback_ppi
     excluded
 }
 
-pub fn RunningAppsProvider.load(mut p: RunningAppsProvider) needs { scour.Seams, scour.ParentPid, std.sys.Env, std.os.Libc, std.sys.Process } {
+pub fn RunningAppsProvider.load(mut p: RunningAppsProvider) needs { scour.Seams, scour.ParentPid, scour.RunningBundleIds, std.sys.Env, std.os.Libc, std.sys.Process } {
     if p.loaded { return }
     p.loaded = true
+    // Cache NSWorkspace bundle ids once (Empty layer -> no-op). Runs
+    // before the ps early-return so orphan inventory can use them even
+    // when ps itself fails; check paths still gate on `known`.
+    for bid in scour.RunningBundleIds.ids() {
+        let t = std.text.lower(bid)
+        if !t.is_empty() { p.running_bundle_ids.push(t.clone()) }
+    }
     let seam_ps = seam_env("SCOUR_PS") ?? ""
     let exe = if seam_ps.is_empty() { "/bin/ps" } else { seam_ps }
     let result = run_command(exe, ["-axo", "pid=,ppid=,command="], 10.0)
@@ -152,10 +208,13 @@ pub fn RunningAppsProvider.load(mut p: RunningAppsProvider) needs { scour.Seams,
 /// mapped names use enumerated tokens over the command line; unknown
 /// names match only process identity (executable basename, `.app`
 /// bundle name, interpreter script name).
-pub fn RunningAppsProvider.check(mut p: RunningAppsProvider, app_name: str) -> AppCheck needs { scour.Seams, scour.ParentPid, std.sys.Env, std.os.Libc, std.sys.Process } {
+pub fn RunningAppsProvider.check(mut p: RunningAppsProvider, app_name: str) -> AppCheck needs { scour.Seams, scour.ParentPid, scour.RunningBundleIds, std.sys.Env, std.os.Libc, std.sys.Process } {
     RunningAppsProvider.load(mut p)
     if !p.known { return AppCheck { known: false, running: false } }
     let lower = std.text.lower(app_name)
+    if p.running_bundle_ids.contains(lower.clone()) {
+        return AppCheck { known: true, running: true }
+    }
     let mapped = owner_tokens(app_name)
     if !mapped.is_empty() {
         for proc in p.processes {
@@ -189,10 +248,13 @@ pub fn RunningAppsProvider.check(mut p: RunningAppsProvider, app_name: str) -> A
 
 /// Mapping-only variant (browser caches): exact bundle id or mapped
 /// tokens, no broad fallback.
-pub fn RunningAppsProvider.check_mapped(mut p: RunningAppsProvider, name: str) -> AppCheck needs { scour.Seams, scour.ParentPid, std.sys.Env, std.os.Libc, std.sys.Process } {
+pub fn RunningAppsProvider.check_mapped(mut p: RunningAppsProvider, name: str) -> AppCheck needs { scour.Seams, scour.ParentPid, scour.RunningBundleIds, std.sys.Env, std.os.Libc, std.sys.Process } {
     RunningAppsProvider.load(mut p)
     if !p.known { return AppCheck { known: false, running: false } }
     let lower = std.text.lower(name)
+    if p.running_bundle_ids.contains(lower.clone()) {
+        return AppCheck { known: true, running: true }
+    }
     for proc in p.processes {
         if proc.command.contains(lower) { return AppCheck { known: true, running: true } }
     }
@@ -517,5 +579,28 @@ test "parent pid seam empty and native" {
             .Some(p) => assert p > 0i64,
             .None => assert false,
         }
+    }
+}
+
+test "running bundle ids seam empty and native" {
+    provide { scour.RunningBundleIds.Empty } {
+        assert scour.RunningBundleIds.ids().is_empty()
+    }
+    provide { scour.RunningBundleIds.Native } {
+        let ids = scour.RunningBundleIds.ids()
+        assert !ids.is_empty()
+        assert ids.contains("com.apple.loginwindow")
+    }
+}
+
+test "check_mapped hits cached bundle id" {
+    let p = RunningAppsProvider { loaded: true, known: true, processes: [], running_bundle_ids: ["com.example.foo"] }
+    provide { std.sys.Host, std.os.Libc, scour.Seams.Empty, scour.ParentPid.Empty, scour.RunningBundleIds.Empty } {
+        let hit = RunningAppsProvider.check_mapped(mut p, "COM.EXAMPLE.FOO")
+        assert hit.known
+        assert hit.running
+        let miss = RunningAppsProvider.check_mapped(mut p, "com.example.bar")
+        assert miss.known
+        assert !miss.running
     }
 }
