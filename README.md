@@ -43,6 +43,7 @@ scour/
 - [**Spec**](docs/SPEC.md): CLI commands and flags, JSON output schema, target categories, and hard safety invariants.
 - [**Architecture**](docs/ARCHITECTURE.md): how v1 (Swift + C++) and v2 (Blood) are built, plus the shared benchmark and verification harness.
 - [**Roadmap**](docs/ROADMAP.md): phased plan from test harness to v1 baseline to the Blood port and polish.
+- [**Packaging**](packaging/README.md): Homebrew formula (placeholder until first release), shell completions, man page, and a report-only scheduled-scan example.
 
 ## Safety at a glance
 
