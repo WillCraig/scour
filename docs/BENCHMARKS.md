@@ -346,7 +346,29 @@ are directional only and are not directly comparable to the earlier
 tables. Within this run the scan median is ~2.7× the `du` baseline,
 compared with ~3.4× in the 2026-12-22 hyperfine table above; the
 parallel walker and prewarm are the only engine changes between the
-two. Re-run on a quiet machine for a publishable comparison.
+two. A follow-up run after the 1-minute load dropped is below.
+
+### Quiet-window re-run (2026-12-23T04:54:54Z, same binary/fixture)
+
+The background quiet-window harness waited for the 1-minute load average to
+drop to ≤ 15 and ran the same warm benchmark with **10** runs
+(`BENCH_FIXTURE=<medium fixture> BENCH_SCALE=medium BENCH_RUNS=10 bash
+bench/bench.sh <release binary>`). At start `uptime` was **7.05 / 26.42 /
+140.45**; at finish **6.30 / 25.30 / 138.06** — the 1-minute load was quiet,
+while the 5/15-minute trailing averages still reflected the earlier load
+spike, so treat these as cleaner but not a fully cold-start machine.
+
+| Benchmark | Min | Median | Mean | Runs |
+|---|---|---|---|---|
+| `scour scan --json --include-global-caches` (warm) | 627.8 ms | 767.0 ms | 782.0 ms | 10 |
+| `scour --version` (cold start) | 4.8 ms | 5.3 ms | 5.3 ms | 10 |
+| `du -s` fixture home (baseline) | 285.5 ms | 288.0 ms | 290.3 ms | 10 |
+
+Peak RSS for one full scan: 11,239,424 bytes (~10.7 MiB). Same release binary
+(1,413,323 bytes), fixture (136,400 generated files, 2.8 MiB fixture home),
+hyperfine 2.0.0, warm cache. The scan median is ~2.7× the `du` median here as
+well; absolute times improved versus the heavily loaded run above, consistent
+with a quieter 1-minute window.
 
 Remaining known optimization: `getattrlistbulk` via Blood FFI `extern
 service`, only if the parallel lstat walker is not enough on quiet
