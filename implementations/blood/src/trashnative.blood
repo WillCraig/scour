@@ -1,0 +1,103 @@
+namespace scour
+
+/// Cross-volume Trash via `NSFileManager` (issue #51).
+///
+/// `trash_item` (main.blood) first tries the cheap same-volume rename
+/// into `$HOME/.Trash`. That rename fails with `EXDEV` when the item
+/// lives on another volume, where Swift's `FileManager.trashItem`
+/// succeeded. Only on that `EXDEV` failure — and never in fixture
+/// builds — this service calls `NSFileManager`
+/// `trashItemAtURL:resultingItemURL:error:` through the narrow C
+/// wrapper in `native_trash.m` and returns the resulting Trash path
+/// so `trash_path` reporting stays truthful.
+///
+/// Route chosen after a /tmp probe (see PR notes): a narrow extern
+/// wrapper, not pkg/objc message sends. pkg/objc exposes sealed
+/// handles/autorelease-pool/class-builder services but no generic
+/// `objc_msgSend`, so calling the three-argument selector with
+/// `NSURL **`/`NSError **` out-pointers would need hand-declared
+/// variadic msgSend externs plus `NSString`/`NSURL` construction —
+/// a wider unsafe surface than one documented C function that
+/// catches `NSException` and returns -1 on any failure.
+///
+/// Fixture gating is doubled, mirroring `scour.Seams`:
+/// - the fixture entrypoint (`fixture/main.blood`) does not provide
+///   `NativeTrash.System`, so the service default
+///   (`NativeTrash.Unsupported`) applies there, and
+/// - `trash_fallback` refuses to consult this service at all when
+///   the `SCOUR_TRASH_DIR` seam is set.
+/// Either alone keeps contract suites byte-identical; together they
+/// cannot silently drift.
+pub extern service NativeTrashSys {
+    fn trash_item(path: [u8], mut out: [u8]) -> i32 = "scour_trash_item";
+}
+
+/// Safe cross-volume mover. `trash` returns the resulting Trash path
+/// on success, `None` on any failure (fail closed: callers report
+/// `deleted=false` and never fall back to a hard delete).
+pub service NativeTrash default NativeTrash.Unsupported {
+    fn trash(path: str) -> Option<str>;
+}
+
+/// Default (fixture/test) layer: no native call is ever made.
+pub layer NativeTrash.Unsupported: NativeTrash {
+    fn trash(_path: str) -> Option<str> { .None }
+}
+
+/// Production layer over the extern wrapper. Provided only by the
+/// production entrypoint (`scour.main`).
+pub layer NativeTrash.System: NativeTrash needs { NativeTrashSys } {
+    fn trash(path: str) -> Option<str> {
+        let out: Vec<u8> = std.Vec.zeroed_u8(4096u64)
+        let pv: Vec<u8> = std.bytes.of_str(path)
+        let path_bytes: [u8] = pv.view_of()
+        let n = NativeTrashSys.trash_item(path_bytes, mut out.view_of_mut())
+        if n < 0 { return .None }
+        let len = n.to_u64()
+        if len == 0u64 || len > 4096u64 { return .None }
+        let s = try { out.to_str_range(0u64, len)? } catch { std.Malformed { .. } => "" }
+        if s.is_empty() { return .None }
+        .Some(s)
+    }
+}
+
+/// Post-rename-failure fallback: consult the native mover only for a
+/// genuine cross-device failure (`EXDEV`) outside fixture-seam mode.
+/// Every other outcome — seam-gated, non-EXDEV errno, native failure —
+/// returns `None` so the caller reports the delete as failed.
+pub fn trash_fallback(path: str, errno_code: i32, seam_gated: bool) -> Option<str> needs { scour.NativeTrash } {
+    if seam_gated { return .None }
+    if errno_code != std.os.EXDEV { return .None }
+    scour.NativeTrash.trash(path)
+}
+
+/// Test stub: pretends the native mover succeeded, naming a sentinel
+/// destination. Used only by the tests below.
+priv layer NativeTrash.Stub: NativeTrash {
+    fn trash(path: str) -> Option<str> { .Some("/stub-trash/${ScourPaths.basename(path)}") }
+}
+
+test "unsupported native trash fails closed" {
+    provide { NativeTrash = NativeTrash.Unsupported } {
+        assert trash_fallback("/some/item", std.os.EXDEV, false).is_none()
+    }
+}
+
+test "exdev fallback uses stubbed native mover" {
+    provide { NativeTrash = NativeTrash.Stub } {
+        assert trash_fallback("/some/item", std.os.EXDEV, false) == .Some("/stub-trash/item")
+    }
+}
+
+test "seam-gated fallback never consulted native mover" {
+    provide { NativeTrash = NativeTrash.Stub } {
+        assert trash_fallback("/some/item", std.os.EXDEV, true).is_none()
+    }
+}
+
+test "non-exdev rename failure never uses native mover" {
+    provide { NativeTrash = NativeTrash.Stub } {
+        assert trash_fallback("/some/item", std.os.EACCES, false).is_none()
+        assert trash_fallback("/some/item", std.os.ENOENT, false).is_none()
+    }
+}

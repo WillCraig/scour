@@ -3,7 +3,11 @@ namespace scourfixture
 /// Fixture entry point: built only for contract tests. Identical to the
 /// production `scour.main` except the seam layer reads the real
 /// environment (Blood equivalent of Swift's -DSCOUR_TEST_SEAMS gate).
-pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.FsSys, scour.Seams } {
+/// `scour.NativeTrash` is deliberately NOT provided here: the service
+/// default (`NativeTrash.Unsupported`) applies, so fixture builds never
+/// call the native cross-volume mover (issue #51) — `trash_item` keeps
+/// its rename-into-fixture-Trash behavior byte-identical.
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.FsSys, scour.Seams, scour.NativeTrash } {
     provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, scour.Seams = scour.Seams.Fixture } {
         scour.run_all(std.os.args())
     }

@@ -2,5 +2,11 @@ Package {
     name: "scour"
     version: "0.1.0"
     entry: "scour.main"
-    ffi: Ffi { symbols: ["getppid"] }
+    ffi: Ffi {
+        symbols: ["getppid", "scour_trash_item"]
+        macos: Link {
+            c_sources: ["src/native_trash.m"]
+            frameworks: ["Foundation"]
+        }
+    }
 }
