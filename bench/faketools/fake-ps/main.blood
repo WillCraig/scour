@@ -7,7 +7,8 @@ namespace fakeps
 /// the SCOUR_FAKE_PS_STATE file (bare app names such as "Safari"),
 /// always exiting 0. The queue/`__SELF_PID__` variant used only by
 /// suite 10 remains a suite-local Python double in
-/// bench/runner/suite10.blood (Blood 0.0.19 std has no getppid).
+/// bench/runner/suite10.blood (its __SELF_PID__ needs getppid, which
+/// Blood 0.0.19 std does not expose).
 pub fn app_path(name: str) -> str {
     "/Applications/${name}.app/Contents/MacOS/${name}"
 }

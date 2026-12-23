@@ -366,9 +366,11 @@ pub fn chmod755(path: str) -> bool needs { std.os.Libc } {
 
 /// Locates the bench/faketools package tree holding the Blood
 /// fake-simctl/fake-ps doubles (issue #58). Search order:
-/// $SCOUR_FAKETOOLS_DIR, then ancestors of this generator binary
-/// (covers bench/.benchtools-cache/gen-fixtures -> bench/faketools and
-/// a benchtools build dropped in bench/benchtools), then cwd-relative
+/// $SCOUR_FAKETOOLS_DIR (an invalid value is a hard error — no
+/// fallthrough, so a typo cannot silently build the wrong tree), then
+/// ancestors of this generator binary (covers
+/// bench/.benchtools-cache/gen-fixtures -> bench/faketools and a
+/// benchtools build dropped in bench/benchtools), then cwd-relative
 /// bench/faketools or faketools.
 pub fn faketools_dir() -> Option<str> needs { std.sys.Env, std.sys.FsSys, std.os.Libc } {
     let env_dir = std.sys.Env.var("SCOUR_FAKETOOLS_DIR") ?? ""
@@ -377,6 +379,7 @@ pub fn faketools_dir() -> Option<str> needs { std.sys.Env, std.sys.FsSys, std.os
         if exists_lp("${abs}/fake-simctl/package.blood") && exists_lp("${abs}/fake-ps/package.blood") {
             return .Some(abs)
         }
+        return .None
     }
     let self_path = try { std.os.self_path()? } catch { std.os.Errno { .. } => "" }
     let cur = parent_of(self_path.clone())
@@ -451,7 +454,7 @@ pub fn install_fake_tools(out: str) -> bool needs { std.sys.Env, std.sys.FsSys, 
     let root = match faketools_dir() {
         .Some(r) => r.clone(),
         .None => {
-            std.sys.Stdio.eprintln("error: cannot locate bench/faketools package tree (set SCOUR_FAKETOOLS_DIR)")
+            std.sys.Stdio.eprintln("error: cannot locate bench/faketools package tree (check SCOUR_FAKETOOLS_DIR)")
             return false
         }
     }
