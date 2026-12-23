@@ -60,6 +60,88 @@ pub fn clean_state_confirmed_freed(s: CleanRunState) -> u64 {
     total
 }
 
+@derive(std.Eq, std.Copy)
+pub enum ActiveRunKind {
+    Scan,
+    Preview,
+    ConfirmSelection,
+    CleanApply,
+}
+
+/// A live (streaming) engine run. Held outside `AppState` in the `on`
+/// closure's slot because `StreamingEngineRun` is linear and `ui.app.run`
+/// requires the state `S: Clone + Storable`. `applied_events` counts events
+/// already fed into state (progress display + clean reducer) so finish and
+/// cancel paths apply only the tail they have not seen live.
+pub struct ActiveRun {
+    pub id: u64,
+    pub kind: ActiveRunKind,
+    pub run: StreamingEngineRun,
+    pub applied_events: u64,
+    pub options_args: Vec<str>,
+    pub safe_paths: Vec<str>,
+    pub selection_file: str,
+}
+
+pub fn state_reset_progress(mut s: AppState) {
+    s.progress_phase = ""
+    s.progress_percent = .None
+    s.progress_current_path = .None
+    s.progress_items_scanned = 0i64
+    s.progress_bytes_found = 0u64
+    s.cancel_requested = false
+}
+
+/// Fold one streamed engine event into the display progress fields, and —
+/// for a clean-apply run — into the audit reducer. The audit is still built
+/// ONLY from engine-confirmed events; this just applies them as they arrive
+/// instead of after the process exits.
+pub fn state_apply_streamed_event(mut s: AppState, kind: ActiveRunKind, e: ProgressEvent) {
+    if !e.phase.is_empty() { s.progress_phase = e.phase.clone() }
+    s.progress_percent = e.percent
+    s.progress_current_path = e.current_path.clone()
+    s.progress_items_scanned = e.items_scanned
+    s.progress_bytes_found = e.bytes_found
+    if kind == .CleanApply { clean_state_apply(mut s.clean_state, e) }
+}
+
+/// Apply every event in `events` past the first `from` (events already
+/// applied live during earlier polls). Used for the tail drained at finish
+/// close and at cancel abort.
+pub fn state_apply_events_from(mut s: AppState, kind: ActiveRunKind, events: Vec<ProgressEvent>, from: u64) {
+    let ix: u64 = 0
+    for ev in events.clone() {
+        if ix >= from { state_apply_streamed_event(mut s, kind, ev.clone()) }
+        ix += 1u64
+    }
+}
+
+pub fn state_progress_text(s: AppState) -> str {
+    let parts: Vec<str> = []
+    match s.phase {
+        .Scanning => parts.push("Scanning…"),
+        .Cleaning => parts.push("Cleaning…"),
+        .Idle => (),
+    }
+    if !s.progress_phase.is_empty() { parts.push(s.progress_phase.clone()) }
+    match s.progress_percent {
+        .Some(p) => parts.push("${p}%"),
+        .None => (),
+    }
+    match s.progress_current_path.clone() {
+        .Some(cp) => {
+            if !cp.is_empty() { parts.push(cp) }
+        }
+        .None => (),
+    }
+    if s.progress_items_scanned > 0i64 { parts.push("${s.progress_items_scanned} items") }
+    if s.progress_bytes_found > 0u64 { parts.push("${format_bytes(s.progress_bytes_found)} found") }
+    if s.phase == .Cleaning {
+        parts.push("${s.clean_state.deleted.len()} deleted · ${format_bytes(clean_state_confirmed_freed(s.clean_state.clone()))} freed")
+    }
+    std.text.join(parts, " · ")
+}
+
 pub struct ConfirmModel {
     pub items: Vec<ScanItem>,
     pub counted_bytes: u64,
@@ -137,6 +219,18 @@ pub struct AppState {
     pub has_scan_options: bool,
     pub paths: AppPaths,
     pub engine_override: str,
+    // Issue #47: live progress from streamed engine events. The
+    // `StreamingEngineRun` handle itself lives outside AppState (it is
+    // linear; `ui.app.run` requires `S: Clone + Storable`) in the `on`
+    // closure's captured slot — only these cloneable display fields and the
+    // run id (stale-tick guard) live in state.
+    pub active_run_id: u64,
+    pub cancel_requested: bool,
+    pub progress_phase: str,
+    pub progress_percent: Option<f64>,
+    pub progress_current_path: Option<str>,
+    pub progress_items_scanned: i64,
+    pub progress_bytes_found: u64,
 }
 
 pub fn AppState.new(paths: AppPaths) -> AppState {
@@ -165,6 +259,13 @@ pub fn AppState.new(paths: AppPaths) -> AppState {
         has_scan_options: false,
         paths: paths.clone(),
         engine_override: "",
+        active_run_id: 0u64,
+        cancel_requested: false,
+        progress_phase: "",
+        progress_percent: .None,
+        progress_current_path: .None,
+        progress_items_scanned: 0i64,
+        progress_bytes_found: 0u64,
     }
 }
 
@@ -303,20 +404,35 @@ pub fn state_set_engine_override(mut s: AppState, path: str) needs { std.sys.Fs,
     }
 }
 
-pub fn state_run_scan(mut s: AppState) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+/// Start a scan without blocking: spawn the engine and hand the live run
+/// back for the closure slot + Cmds.after poll loop (issue #47). The old
+/// blocking tail lives in `state_finish_scan`.
+pub fn state_run_scan(mut s: AppState) -> Option<ActiveRun> needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     match prefs_validation_error(s.prefs.clone()) {
         .Some(msg) => {
             s.error_message = .Some(msg)
-            return
+            return .None
         }
         .None => (),
     }
-    if !state_can_scan(s) { return }
+    if !state_can_scan(s) { return .None }
     let options = prefs_engine_arguments(s.prefs.clone())
-    s.phase = .Scanning
-    s.error_message = .None
-    let client = EngineClient { binary: s.engine_path.clone() }
-    let result = EngineClient.scan(client, options.clone())
+    match engine_spawn(s.engine_path.clone(), scan_args(options.clone())) {
+        .Some(run) => {
+            s.phase = .Scanning
+            s.error_message = .None
+            s.active_run_id = s.active_run_id + 1u64
+            state_reset_progress(mut s)
+            .Some(ActiveRun { id: s.active_run_id, kind: .Scan, run, applied_events: 0u64, options_args: options, safe_paths: [], selection_file: "" })
+        }
+        .None => {
+            s.error_message = .Some("Scan failed: engine could not be started.")
+            .None
+        }
+    }
+}
+
+pub fn state_finish_scan(mut s: AppState, options: Vec<str>, result: Option<ScanResult>) needs { std.os.Libc, std.sys.Fs } {
     s.phase = .Idle
     match result {
         .Some(r) => {
@@ -326,7 +442,7 @@ pub fn state_run_scan(mut s: AppState) needs { std.os.Libc, std.sys.Env, std.sys
             let record = last_scan_from_result(r.clone())
             s.last_scan = .Some(record.clone())
             last_scan_save(s.paths.clone(), record)
-            s.scan_result = .Some(r)
+            s.scan_result = .Some(r.clone())
         }
         .None => {
             s.error_message = .Some("Scan failed: engine did not return schema_version 1 JSON.")
@@ -334,14 +450,13 @@ pub fn state_run_scan(mut s: AppState) needs { std.os.Libc, std.sys.Env, std.sys
     }
 }
 
-pub fn state_start_preview(mut s: AppState) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
-    if !state_can_clean(s) { return }
+pub fn state_start_preview(mut s: AppState) -> Option<ActiveRun> needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if !state_can_clean(s) { return .None }
     let scan_result = match s.scan_result.clone() {
         .Some(r) => r,
-        .None => return,
+        .None => return .None,
     }
     let options: Vec<str> = if s.has_scan_options { s.scan_options_used.clone() } else { [] }
-    s.phase = .Scanning
     s.sheet_error = .None
     let safe_paths: Vec<str> = []
     for it in scan_result.items.clone() {
@@ -353,13 +468,25 @@ pub fn state_start_preview(mut s: AppState) needs { std.os.Libc, std.sys.Env, st
     let sel_file = match write_selection_file(s.paths.clone(), safe_paths.clone(), .None, now_timestamp(), make_unique_id()) {
         .Some(f) => f,
         .None => {
-            s.phase = .Idle
             s.sheet_error = .Some("Preview failed: cannot write selection file.")
-            return
+            return .None
         }
     }
-    let client = EngineClient { binary: s.engine_path.clone() }
-    let result = EngineClient.clean_dry_run(client, .Some(sel_file.clone()), options.clone())
+    match engine_spawn(s.engine_path.clone(), clean_dry_run_args(.Some(sel_file.clone()), options.clone())) {
+        .Some(run) => {
+            s.phase = .Scanning
+            s.active_run_id = s.active_run_id + 1u64
+            state_reset_progress(mut s)
+            .Some(ActiveRun { id: s.active_run_id, kind: .Preview, run, applied_events: 0u64, options_args: options, safe_paths: safe_paths.clone(), selection_file: sel_file })
+        }
+        .None => {
+            s.sheet_error = .Some("Preview failed: engine could not be started.")
+            .None
+        }
+    }
+}
+
+pub fn state_finish_preview(mut s: AppState, safe_paths: Vec<str>, result: Option<ScanResult>) {
     s.phase = .Idle
     match result {
         .Some(r) => {
@@ -384,25 +511,36 @@ pub fn state_start_preview(mut s: AppState) needs { std.os.Libc, std.sys.Env, st
     }
 }
 
-pub fn state_confirm_selection(mut s: AppState) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+pub fn state_confirm_selection(mut s: AppState) -> Option<ActiveRun> needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let preview = match s.preview.clone() {
         .Some(p) => p,
-        .None => return,
+        .None => return .None,
     }
-    if preview_selected_items(preview.clone()).is_empty() { return }
+    if preview_selected_items(preview.clone()).is_empty() { return .None }
     let options: Vec<str> = if s.has_scan_options { s.scan_options_used.clone() } else { [] }
-    s.phase = .Scanning
     s.sheet_error = .None
     let sel_file = match write_selection_file(s.paths.clone(), preview_sorted_selected_paths(preview.clone()), .None, now_timestamp(), make_unique_id()) {
         .Some(f) => f,
         .None => {
-            s.phase = .Idle
             s.sheet_error = .Some("Selection check failed: cannot write selection file.")
-            return
+            return .None
         }
     }
-    let client = EngineClient { binary: s.engine_path.clone() }
-    let result = EngineClient.clean_dry_run(client, .Some(sel_file.clone()), options.clone())
+    match engine_spawn(s.engine_path.clone(), clean_dry_run_args(.Some(sel_file.clone()), options.clone())) {
+        .Some(run) => {
+            s.phase = .Scanning
+            s.active_run_id = s.active_run_id + 1u64
+            state_reset_progress(mut s)
+            .Some(ActiveRun { id: s.active_run_id, kind: .ConfirmSelection, run, applied_events: 0u64, options_args: options, safe_paths: [], selection_file: sel_file })
+        }
+        .None => {
+            s.sheet_error = .Some("Selection check failed: engine could not be started.")
+            .None
+        }
+    }
+}
+
+pub fn state_finish_confirm_selection(mut s: AppState, sel_file: str, options: Vec<str>, result: Option<ScanResult>) {
     s.phase = .Idle
     match result {
         .Some(r) => {
@@ -453,34 +591,88 @@ pub fn state_cancel_confirm(mut s: AppState) {
     s.confirm = .None
 }
 
-pub fn state_confirm_clean(mut s: AppState) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+pub fn state_confirm_clean(mut s: AppState) -> Option<ActiveRun> needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let model = match s.confirm.clone() {
         .Some(m) => m,
-        .None => return,
+        .None => return .None,
     }
-    if !state_is_ready(s) || s.phase != .Idle { return }
-    s.confirm = .None
-    s.preview = .None
-    s.preview_refused_count = 0
-    s.completion = .None
-    s.error_message = .None
-    s.clean_state = CleanRunState.new()
-    s.phase = .Cleaning
-    let client = EngineClient { binary: s.engine_path.clone() }
-    let outcome = EngineClient.clean_apply(client, model.selection_file_path.clone(), model.options_args.clone())
-    let run_state = CleanRunState.new()
-    for e in outcome.events.clone() {
-        clean_state_apply(mut run_state, e)
+    if !state_is_ready(s) || s.phase != .Idle { return .None }
+    match engine_spawn(s.engine_path.clone(), clean_apply_args(model.selection_file_path.clone(), model.options_args.clone())) {
+        .Some(run) => {
+            s.confirm = .None
+            s.preview = .None
+            s.preview_refused_count = 0
+            s.completion = .None
+            s.error_message = .None
+            s.clean_state = CleanRunState.new()
+            s.phase = .Cleaning
+            s.active_run_id = s.active_run_id + 1u64
+            state_reset_progress(mut s)
+            .Some(ActiveRun { id: s.active_run_id, kind: .CleanApply, run, applied_events: 0u64, options_args: model.options_args.clone(), safe_paths: [], selection_file: model.selection_file_path.clone() })
+        }
+        .None => {
+            s.confirm = .None
+            s.preview = .None
+            s.preview_refused_count = 0
+            s.clean_state = CleanRunState.new()
+            s.error_message = .Some("Clean failed: engine could not be started.")
+            .None
+        }
     }
-    s.clean_state = run_state.clone()
+}
+
+/// Partial-clean audit path, shared by engine failure (no usable final
+/// JSON) and user cancel: the audit entry is built solely from the
+/// engine-confirmed events already folded into `s.clean_state`.
+pub fn state_finish_clean_partial(mut s: AppState, cancelled: bool) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     s.phase = .Idle
-    match outcome.result.clone() {
-        .Some(result) => {
+    let run_state = s.clean_state.clone()
+    let resolved = clean_state_resolved_count(run_state.clone())
+    if resolved > 0 {
+        let entry = AuditEntry {
+            id: make_unique_id(),
+            timestamp: now_rfc3339(),
+            partial: true,
+            freed_bytes: clean_state_confirmed_freed(run_state.clone()),
+            deleted: run_state.deleted.clone(),
+            failed: run_state.failed.clone(),
+            skipped: run_state.skipped.clone(),
+        }
+        let entry_id = entry.id.clone()
+        let audit_ok = audit_append(s.paths.clone(), entry)
+        if audit_ok {
+            s.audit_entries = audit_load_entries(s.paths.clone())
+        }
+        if cancelled {
+            s.completion = .Some(CompletionSummary {
+                freed_bytes: clean_state_confirmed_freed(run_state.clone()),
+                entry_id,
+                deleted: run_state.deleted.clone(),
+                failed: run_state.failed.clone(),
+                skipped: run_state.skipped.clone(),
+                partial: true,
+            })
+        }
+        s.error_message = .Some(if cancelled { "Clean cancelled. The audit below reflects only engine-confirmed deletions." } else { "Clean failed. The audit below reflects only engine-confirmed deletions." })
+        s.scan_result = .None
+        s.disk_free = disk_free_bytes()
+    } else if cancelled {
+        s.error_message = .Some("Clean cancelled before any deletions were engine-confirmed.")
+    } else {
+        s.error_message = .Some("Clean failed: engine did not return schema_version 1 JSON.")
+    }
+}
+
+pub fn state_finish_clean(mut s: AppState, result: Option<ScanResult>) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let run_state = s.clean_state.clone()
+    s.phase = .Idle
+    match result {
+        .Some(res) => {
             let entry = AuditEntry {
                 id: make_unique_id(),
                 timestamp: now_rfc3339(),
                 partial: false,
-                freed_bytes: result.summary.freed_bytes,
+                freed_bytes: res.summary.freed_bytes,
                 deleted: run_state.deleted.clone(),
                 failed: run_state.failed.clone(),
                 skipped: run_state.skipped.clone(),
@@ -491,7 +683,7 @@ pub fn state_confirm_clean(mut s: AppState) needs { std.os.Libc, std.sys.Env, st
                 s.audit_entries = audit_load_entries(s.paths.clone())
             }
             s.completion = .Some(CompletionSummary {
-                freed_bytes: result.summary.freed_bytes,
+                freed_bytes: res.summary.freed_bytes,
                 entry_id,
                 deleted: run_state.deleted.clone(),
                 failed: run_state.failed.clone(),
@@ -504,29 +696,88 @@ pub fn state_confirm_clean(mut s: AppState) needs { std.os.Libc, std.sys.Env, st
             s.scan_result = .None
             s.disk_free = disk_free_bytes()
         }
-        .None => {
-            let resolved = clean_state_resolved_count(run_state.clone())
-            if resolved > 0 {
-                let entry = AuditEntry {
-                    id: make_unique_id(),
-                    timestamp: now_rfc3339(),
-                    partial: true,
-                    freed_bytes: clean_state_confirmed_freed(run_state.clone()),
-                    deleted: run_state.deleted.clone(),
-                    failed: run_state.failed.clone(),
-                    skipped: run_state.skipped.clone(),
-                }
-                let audit_ok = audit_append(s.paths.clone(), entry)
-                if audit_ok {
-                    s.audit_entries = audit_load_entries(s.paths.clone())
-                }
-                s.error_message = .Some("Clean failed. The audit below reflects only engine-confirmed deletions.")
-                s.scan_result = .None
-                s.disk_free = disk_free_bytes()
+        .None => state_finish_clean_partial(mut s, false),
+    }
+}
+
+/// One poll tick of the live run (driven by `Cmds.after` in the UI; also the
+/// headless test driver). Drains newly arrived events into state, then
+/// either returns the slot with `want_tick = true` to schedule the next
+/// poll, or consumes the run, parses the final stdout JSON through the same
+/// schema gate as the blocking path, and dispatches the kind's finish fn.
+pub fn state_poll_run(mut s: AppState, mut slot: Vec<ActiveRun>, run_id: u64) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let taken: Option<ActiveRun> = try { .Some(slot.pop()?) } catch { std.NotFound { .. } => .None }
+    match move taken {
+        .Some(active) => {
+            if active.id != run_id {
+                slot.push(active)
+                false
             } else {
-                s.error_message = .Some("Clean failed: engine did not return schema_version 1 JSON.")
+                let kind = active.kind
+                let fresh = StreamingEngineRun.poll(mut active.run)
+                for ev in fresh.clone() {
+                    state_apply_streamed_event(mut s, kind, ev.clone())
+                    active.applied_events = active.applied_events + 1u64
+                }
+                if !StreamingEngineRun.has_exited(mut active.run) {
+                    slot.push(active)
+                    true
+                } else {
+                    let options = active.options_args.clone()
+                    let safe_paths = active.safe_paths.clone()
+                    let sel_file = active.selection_file.clone()
+                    let applied = active.applied_events
+                    let fin = StreamingEngineRun.finish(move active.run)
+                    state_apply_events_from(mut s, kind, fin.events.clone(), applied)
+                    let result: Option<ScanResult> = if fin.exit_code == 0i64 || fin.exit_code == 1i64 { parse_scan_result(fin.stdout.clone()) } else { .None }
+                    match kind {
+                        .Scan => state_finish_scan(mut s, options, result),
+                        .Preview => state_finish_preview(mut s, safe_paths, result),
+                        .ConfirmSelection => state_finish_confirm_selection(mut s, sel_file, options, result),
+                        .CleanApply => state_finish_clean(mut s, result),
+                    }
+                    false
+                }
             }
         }
+        .None => false,
+    }
+}
+
+/// Cancel the live run: abort the engine subprocess (only it — it runs in
+/// its own process group), then run the cancelled finish path. For a clean
+/// this is the partial-clean audit path over engine-confirmed events.
+pub fn state_cancel_run(mut s: AppState, mut slot: Vec<ActiveRun>) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let taken: Option<ActiveRun> = try { .Some(slot.pop()?) } catch { std.NotFound { .. } => .None }
+    match move taken {
+        .Some(active) => {
+            if active.id != s.active_run_id {
+                slot.push(active)
+            } else {
+                s.cancel_requested = true
+                let kind = active.kind
+                let applied = active.applied_events
+                let events = StreamingEngineRun.cancel(move active.run)
+                state_apply_events_from(mut s, kind, events, applied)
+                match kind {
+                    .Scan => {
+                        s.phase = .Idle
+                        s.error_message = .Some("Scan cancelled.")
+                    }
+                    .Preview => {
+                        s.phase = .Idle
+                        s.sheet_error = .Some("Preview cancelled.")
+                    }
+                    .ConfirmSelection => {
+                        s.phase = .Idle
+                        s.sheet_error = .Some("Selection check cancelled.")
+                    }
+                    .CleanApply => state_finish_clean_partial(mut s, true),
+                }
+            }
+            ()
+        }
+        .None => (),
     }
 }
 
@@ -538,4 +789,146 @@ test "clean state reducer" {
         .None => assert false,
     }
     assert clean_state_confirmed_freed(st) == 10u64
+}
+
+test "poll streams scan progress into state then finishes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("scourmb_poll_scan")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let script = td.join("stub_engine")?
+        let stub: str = "#!/usr/bin/env python3\n"
+        stub.push("""
+import json, sys, time
+def ev(**kw):
+    d = {"schema_version": 1, "command": "scan", "mode": "report", "phase": "walk"}
+    d.update(kw)
+    sys.stderr.write(json.dumps(d) + "\\n")
+    sys.stderr.flush()
+time.sleep(0.4)
+ev(event="progress", items_scanned=5, bytes_found=500, current_path="/a", percent=40)
+time.sleep(0.3)
+ev(event="progress", items_scanned=9, bytes_found=900, current_path="/b", percent=90)
+result = {"schema_version": 1, "tool": {"name": "scour", "version": "0.0.0-test", "implementation": "stub"}, "command": "scan", "mode": "report", "summary": {"item_count": 0, "total_bytes": 0, "reclaimable_bytes": 0, "skipped_bytes": 0, "freed_bytes": 0, "by_category": {}}, "items": [], "errors": []}
+sys.stdout.write(json.dumps(result))
+sys.stdout.flush()
+""")
+        assert write_text_file(script.clone(), stub)
+        match run_engine_raw("/bin/chmod", ["+x", script.clone()], 10.0) {
+            .Some(_) => (),
+            .None => assert false,
+        }
+        let paths = AppPaths { support_dir: td.path() }
+        let s = AppState.new(paths)
+        s.engine_kind = .Ready
+        s.engine_path = script.clone()
+        let slot: Vec<ActiveRun> = []
+        match state_run_scan(mut s) {
+            .Some(active) => slot.push(active),
+            .None => assert false,
+        }
+        assert s.phase == .Scanning
+        assert slot.len() == 1u64
+        assert !state_poll_run(mut s, mut slot, 999u64)
+        assert slot.len() == 1u64
+        let run_id = s.active_run_id
+        let saw_40 = false
+        let rounds: u64 = 0
+        while rounds < 200u64 {
+            rounds += 1u64
+            if s.progress_percent == .Some(40.0) { saw_40 = true }
+            let again = state_poll_run(mut s, mut slot, run_id)
+            if !again { break }
+            std.time.sleep(std.time.millis(50))
+        }
+        assert saw_40
+        assert s.phase == .Idle
+        assert slot.is_empty()
+        match s.scan_result.clone() {
+            .Some(_) => (),
+            .None => assert false,
+        }
+        match s.error_message.clone() {
+            .Some(_) => assert false,
+            .None => (),
+        }
+        slot.drain_with { move active =>
+            let ActiveRun { run, .. } = move active
+            let _ev = StreamingEngineRun.cancel(move run)
+        }
+    }
+}
+
+test "cancel clean writes partial audit from confirmed events" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("scourmb_cancel_clean")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let script = td.join("stub_engine")?
+        let stub: str = "#!/usr/bin/env python3\n"
+        stub.push("""
+import json, sys, time
+def ev(**kw):
+    d = {"schema_version": 1, "command": "clean", "mode": "apply", "phase": "delete"}
+    d.update(kw)
+    sys.stderr.write(json.dumps(d) + "\\n")
+    sys.stderr.flush()
+ev(event="item_delete_started", items_scanned=0, bytes_found=0, current_path=None, percent=10, path="/x", category="swift-build", bytes=10)
+ev(event="item_deleted", items_scanned=1, bytes_found=10, current_path=None, percent=20, path="/x", category="swift-build", bytes=10, bytes_freed=10, verdict="deleted")
+time.sleep(30)
+ev(event="item_deleted", items_scanned=2, bytes_found=30, current_path=None, percent=100, path="/y", category="swift-build", bytes=20, bytes_freed=20, verdict="deleted")
+""")
+        assert write_text_file(script.clone(), stub)
+        match run_engine_raw("/bin/chmod", ["+x", script.clone()], 10.0) {
+            .Some(_) => (),
+            .None => assert false,
+        }
+        let paths = AppPaths { support_dir: td.path() }
+        let s = AppState.new(paths)
+        s.engine_kind = .Ready
+        s.engine_path = script.clone()
+        s.confirm = .Some(ConfirmModel { items: [], counted_bytes: 0u64, gross_bytes: 0u64, selection_file_path: "${td.path()}/sel.json", options_args: [] })
+        let slot: Vec<ActiveRun> = []
+        match state_confirm_clean(mut s) {
+            .Some(active) => slot.push(active),
+            .None => assert false,
+        }
+        assert s.phase == .Cleaning
+        let run_id = s.active_run_id
+        let rounds: u64 = 0
+        while rounds < 100u64 {
+            if s.clean_state.deleted.len() >= 1u64 { break }
+            let again = state_poll_run(mut s, mut slot, run_id)
+            assert again
+            std.time.sleep(std.time.millis(50))
+        }
+        assert s.clean_state.deleted.len() == 1u64
+        assert s.clean_state.deleted[0].path == "/x"
+        assert s.clean_state.started_count == 1i64
+        let t0: u64 = std.time.wall_ns().to_u64()
+        state_cancel_run(mut s, mut slot)
+        let elapsed: u64 = std.time.wall_ns().to_u64() - t0
+        assert elapsed < 3000000000u64
+        assert slot.is_empty()
+        assert s.phase == .Idle
+        match s.error_message.clone() {
+            .Some(m) => assert m.contains("cancelled"),
+            .None => assert false,
+        }
+        match s.completion.clone() {
+            .Some(c) => {
+                assert c.partial
+                assert c.freed_bytes == 10u64
+                assert c.deleted.len() == 1u64
+            }
+            .None => assert false,
+        }
+        assert s.audit_entries.len() == 1u64
+        assert s.audit_entries[0].partial
+        assert s.audit_entries[0].freed_bytes == 10u64
+        assert s.audit_entries[0].deleted.len() == 1u64
+        assert s.audit_entries[0].deleted[0].path == "/x"
+        slot.drain_with { move active =>
+            let ActiveRun { run, .. } = move active
+            let _ev = StreamingEngineRun.cancel(move run)
+        }
+    }
 }

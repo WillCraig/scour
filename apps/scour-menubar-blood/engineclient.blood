@@ -132,15 +132,13 @@ pub fn EngineClient.doctor(self_: EngineClient) -> Option<DoctorResult> needs { 
     parse_doctor_result(out.stdout)
 }
 
-pub fn EngineClient.scan(self_: EngineClient, options_args: Vec<str>) -> Option<ScanResult> needs { std.sys.Process } {
+pub fn scan_args(options_args: Vec<str>) -> Vec<str> {
     let args: Vec<str> = ["scan", "--json", "--progress"]
     for a in options_args { args.push(a.clone()) }
-    let out = EngineClient.run(self_, args, 0.0)
-    if out.exit_code != 0 && out.exit_code != 1 { return .None }
-    parse_scan_result(out.stdout)
+    args
 }
 
-pub fn EngineClient.clean_dry_run(self_: EngineClient, selection_file: Option<str>, options_args: Vec<str>) -> Option<ScanResult> needs { std.sys.Process } {
+pub fn clean_dry_run_args(selection_file: Option<str>, options_args: Vec<str>) -> Vec<str> {
     let args: Vec<str> = ["clean", "--json", "--progress"]
     for a in options_args { args.push(a.clone()) }
     match selection_file {
@@ -150,29 +148,166 @@ pub fn EngineClient.clean_dry_run(self_: EngineClient, selection_file: Option<st
         }
         .None => (),
     }
-    let out = EngineClient.run(self_, args, 0.0)
-    if out.exit_code != 0 && out.exit_code != 1 { return .None }
-    parse_scan_result(out.stdout)
+    args
 }
 
-pub struct CleanApplyOutcome {
-    pub result: Option<ScanResult>,
-    pub events: Vec<ProgressEvent>,
-    pub exit_code: i64,
-}
-
-pub fn EngineClient.clean_apply(self_: EngineClient, selection_file: str, options_args: Vec<str>) -> CleanApplyOutcome needs { std.sys.Process } {
+pub fn clean_apply_args(selection_file: str, options_args: Vec<str>) -> Vec<str> {
     let args: Vec<str> = ["clean", "--json", "--progress", "--apply"]
     for a in options_args { args.push(a.clone()) }
     args.push("--selection-file")
     args.push(selection_file.clone())
-    let out = EngineClient.run(self_, args, 0.0)
-    let result: Option<ScanResult> = if out.exit_code == 0 || out.exit_code == 1 {
-        parse_scan_result(out.stdout.clone())
-    } else {
-        Option.None
+    args
+}
+
+// The blocking scan/clean wrappers were replaced by the streaming layer
+// below (issue #47); the short probe/doctor/gate calls above still use the
+// blocking `EngineClient.run`, and final-stdout parsing is unchanged.
+
+// MARK: - Streaming engine runs (issue #47)
+//
+// `std.sys.IoChild` is linear (guarded; must be consumed by close/abort), so a
+// streaming run can never live inside `AppState` (`ui.app.run` requires
+// `S: Clone + Storable`). The UI keeps the run in the `on` closure's captured
+// slot and polls it from Cmds.after ticks; this layer is the testable core:
+// spawn without blocking, drain NDJSON progress lines as they arrive, parse
+// the final stdout JSON at completion (schema gate unchanged), and abort
+// (process-group kill) on cancel.
+
+pub struct StreamingEngineRun {
+    pub child: std.sys.IoChild,
+    pub stderr_pending: std.bytes.Bytes,
+    pub stdout_bytes: std.bytes.Bytes,
+    pub events: Vec<ProgressEvent>,
+}
+
+/// Spawn `binary` with captured stdout/stderr; stdin is closed immediately
+/// (the engine never reads it). `SpawnOptions.piped()` puts the child in its
+/// own process group, so `abort` terminates only the engine subtree.
+pub fn engine_spawn(binary: str, args: Vec<str>) -> Option<StreamingEngineRun> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: binary.clone(),
+        args: args.clone(),
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0u64,
     }
-    CleanApplyOutcome { result, events: parse_progress_lines(out.stderr.clone()), exit_code: out.exit_code }
+    let child: std.sys.IoChild = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { std.sys.IoError { .. } => return .None }
+    std.sys.IoChild.close_stdin(mut child)
+    .Some(StreamingEngineRun { child, stderr_pending: std.bytes.Bytes.new(), stdout_bytes: std.bytes.Bytes.new(), events: [] })
+}
+
+/// Pure core of the line drain: consume complete `\n`-terminated lines from
+/// `pending`, parse each NDJSON line into `into` (returned events are those
+/// just parsed), and return the trailing partial line as the new pending
+/// buffer. Malformed lines are skipped, matching `parse_progress_lines`.
+pub fn progress_events_from_pending(pending: std.bytes.Bytes) -> (std.bytes.Bytes, Vec<ProgressEvent>) {
+    let work: std.bytes.Bytes = pending.clone()
+    let fresh: Vec<ProgressEvent> = []
+    loop {
+        let view: [u8] = work.view_of()
+        let nl: u64 = u64.MAX
+        for i in 0..view.len() {
+            if view[i] == 10u8 { nl = i }
+            if nl != u64.MAX { break }
+        }
+        if nl == u64.MAX { break }
+        let line_bytes: Vec<u8> = []
+        for i in 0..nl { line_bytes.push(view[i]) }
+        let rest: Vec<u8> = []
+        for i in (nl + 1u64)..view.len() { rest.push(view[i]) }
+        let line = std.text.from_utf8_lossy(line_bytes.view_of())
+        work.clear()
+        work.push_bytes(rest.view_of())
+        match parse_progress_event(line.clone()) {
+            .Some(ev) => fresh.push(ev),
+            .None => (),
+        }
+    }
+    (work, fresh)
+}
+
+/// Non-blocking drain: read whatever stdout/stderr is currently available
+/// (bounded rounds), parse newly completed progress lines, and return the
+/// events that arrived since the last poll. Never waits for the child.
+/// Uses `read_*_within(0)`: the `read_*_some` variants block until data or
+/// EOF on that pipe (measured: a poll against a silent-stdout child hung),
+/// which would freeze the UI thread this poll is meant to keep responsive.
+pub fn StreamingEngineRun.poll(mut run: StreamingEngineRun) -> Vec<ProgressEvent> {
+    let fresh: Vec<ProgressEvent> = []
+    let rounds: u64 = 0
+    while rounds < 64u64 {
+        rounds += 1u64
+        let echunk = std.bytes.Bytes.new()
+        let n_err: u64 = try { std.sys.IoChild.read_stderr_within(mut run.child, mut echunk, 0u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n_err > 0u64 { run.stderr_pending.push_bytes(echunk.view_of()) }
+        let ochunk = std.bytes.Bytes.new()
+        let n_out: u64 = try { std.sys.IoChild.read_stdout_within(mut run.child, mut ochunk, 0u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n_out > 0u64 { run.stdout_bytes.push_bytes(ochunk.view_of()) }
+        let (rest, drained) = progress_events_from_pending(run.stderr_pending)
+        run.stderr_pending = rest
+        for ev in drained.clone() {
+            run.events.push(ev.clone())
+            fresh.push(ev.clone())
+        }
+        if n_err == 0u64 && n_out == 0u64 { break }
+    }
+    fresh
+}
+
+/// True once the child has exited (non-blocking `try_wait`). A `try_wait`
+/// error is treated as exited so the caller proceeds to `finish`, which
+/// surfaces the failure through the close path instead of polling forever.
+pub fn StreamingEngineRun.has_exited(mut run: StreamingEngineRun) -> bool {
+    let w: Option<std.sys.Exit> = try { std.sys.IoChild.try_wait(mut run.child)? } catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+    match w {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub struct StreamingFinished {
+    pub exit_code: i64,
+    pub stdout: str,
+    pub events: Vec<ProgressEvent>,
+}
+
+/// Consume the run after exit: close the child (draining any unread output),
+/// combine buffered + remaining stdout, parse any remaining stderr lines,
+/// and return everything. The caller applies the usual schema gate to
+/// `stdout` exactly as the blocking path did.
+pub fn StreamingEngineRun.finish(move run: StreamingEngineRun) -> StreamingFinished needs { std.sys.Process } {
+    let _drained = StreamingEngineRun.poll(mut run)
+    let buffered_stdout: str = try { run.stdout_bytes.to_str()? } catch { std.Malformed { .. } => "" }
+    let pending: std.bytes.Bytes = run.stderr_pending.clone()
+    let events: Vec<ProgressEvent> = run.events.clone()
+    let child = move run.child
+    let out: Option<std.sys.Output> = try { .Some(std.sys.IoChild.close(move child)?) } catch { std.sys.IoError { .. } => .None }
+    match out {
+        .Some(o) => {
+            let code: i64 = match o.status {
+                std.sys.Exit.Code { code } => code.to_i64(),
+                _ => -1i64,
+            }
+            pending.push_str(o.stderr.clone())
+            let (_rest, rem) = progress_events_from_pending(pending)
+            for ev in rem.clone() { events.push(ev.clone()) }
+            StreamingFinished { exit_code: code, stdout: "${buffered_stdout}${o.stdout}", events }
+        }
+        .None => StreamingFinished { exit_code: -1, stdout: buffered_stdout, events },
+    }
+}
+
+/// Cancel a running engine: drain whatever progress is already available,
+/// then abort the child (process-group kill via `SpawnOptions.piped`).
+/// Returns every engine-confirmed event seen so far — the audit/audit-partial
+/// path is built from exactly these, never from UI-side guesses.
+pub fn StreamingEngineRun.cancel(move run: StreamingEngineRun) -> Vec<ProgressEvent> needs { std.sys.Process } {
+    let _drained = StreamingEngineRun.poll(mut run)
+    let events: Vec<ProgressEvent> = run.events.clone()
+    let child = move run.child
+    std.sys.IoChild.abort(move child)
+    events
 }
 
 pub fn engine_gate_check(binary: str) -> EngineAvailability needs { std.sys.Process } {
@@ -187,5 +322,111 @@ pub fn engine_gate_check(binary: str) -> EngineAvailability needs { std.sys.Proc
     match EngineClient.doctor(client.clone()) {
         .Some(_) => EngineAvailability { kind: .Ready, path: binary.clone(), version, reason: "" },
         .None => EngineAvailability { kind: .Incompatible, path: binary.clone(), version: version.clone(), reason: "Engine doctor check failed: not schema_version 1 JSON." },
+    }
+}
+
+test "streaming poll streams live events then final stdout" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("scourmb_stream")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let script = td.join("stub_engine.py")?
+        let stub = """
+import json, sys, time
+def ev(**kw):
+    d = {"schema_version": 1, "command": "scan", "mode": "report", "phase": "walk"}
+    d.update(kw)
+    sys.stderr.write(json.dumps(d) + "\\n")
+    sys.stderr.flush()
+time.sleep(0.5)
+ev(event="progress", items_scanned=3, bytes_found=100, current_path="/tmp/a", percent=25)
+time.sleep(0.3)
+ev(event="progress", items_scanned=9, bytes_found=300, current_path="/tmp/b", percent=75)
+result = {"schema_version": 1, "tool": {"name": "scour", "version": "0.0.0-test", "implementation": "stub"}, "command": "scan", "mode": "report", "summary": {"item_count": 0, "total_bytes": 0, "reclaimable_bytes": 0, "skipped_bytes": 0, "freed_bytes": 0, "by_category": {}}, "items": [], "errors": []}
+sys.stdout.write(json.dumps(result))
+sys.stdout.flush()
+"""
+        assert write_text_file(script.clone(), stub)
+        match engine_spawn("/usr/bin/python3", [script.clone()]) {
+            .Some(run) => {
+                let t0: u64 = std.time.wall_ns().to_u64()
+                let first = StreamingEngineRun.poll(mut run)
+                let elapsed: u64 = std.time.wall_ns().to_u64() - t0
+                assert elapsed < 400000000u64
+                assert first.is_empty()
+                let seen: Vec<ProgressEvent> = []
+                let rounds: u64 = 0
+                while rounds < 200u64 {
+                    rounds += 1u64
+                    for ev in StreamingEngineRun.poll(mut run).clone() { seen.push(ev.clone()) }
+                    if StreamingEngineRun.has_exited(mut run) { break }
+                    std.time.sleep(std.time.millis(50))
+                }
+                assert seen.len() == 2u64
+                assert seen[0].kind == .Progress
+                assert seen[0].percent == .Some(25.0)
+                assert seen[0].current_path == .Some("/tmp/a")
+                assert seen[1].percent == .Some(75.0)
+                let fin = StreamingEngineRun.finish(move run)
+                assert fin.exit_code == 0i64
+                assert fin.events.len() == 2u64
+                match parse_scan_result(fin.stdout.clone()) {
+                    .Some(_) => (),
+                    .None => assert false,
+                }
+            }
+            .None => assert false,
+        }
+    }
+}
+
+test "streaming cancel aborts promptly keeping confirmed events" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("scourmb_cancel")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let script = td.join("stub_engine.py")?
+        let stub = """
+import json, sys, time
+def ev(**kw):
+    d = {"schema_version": 1, "command": "clean", "mode": "apply", "phase": "delete"}
+    d.update(kw)
+    sys.stderr.write(json.dumps(d) + "\\n")
+    sys.stderr.flush()
+ev(event="progress", items_scanned=0, bytes_found=0, current_path=None, percent=0)
+ev(event="item_deleted", items_scanned=1, bytes_found=10, current_path=None, percent=50, path="/x", category="swift-build", bytes=10, bytes_freed=10, verdict="deleted")
+time.sleep(30)
+ev(event="item_deleted", items_scanned=2, bytes_found=30, current_path=None, percent=100, path="/y", category="swift-build", bytes=20, bytes_freed=20, verdict="deleted")
+"""
+        assert write_text_file(script.clone(), stub)
+        match engine_spawn("/usr/bin/python3", [script.clone()]) {
+            .Some(run) => {
+                let st = CleanRunState.new()
+                let found_deleted = false
+                let rounds: u64 = 0
+                while rounds < 100u64 {
+                    rounds += 1u64
+                    for ev in StreamingEngineRun.poll(mut run).clone() {
+                        if ev.kind == .ItemDeleted { found_deleted = true }
+                        clean_state_apply(mut st, ev.clone())
+                    }
+                    if found_deleted { break }
+                    std.time.sleep(std.time.millis(50))
+                }
+                assert found_deleted
+                let t0: u64 = std.time.wall_ns().to_u64()
+                let events = StreamingEngineRun.cancel(move run)
+                let elapsed: u64 = std.time.wall_ns().to_u64() - t0
+                assert elapsed < 3000000000u64
+                assert events.len() == 2u64
+                for ev in events.clone() {
+                    match ev.path.clone() {
+                        .Some(p) => assert p != "/y",
+                        .None => (),
+                    }
+                }
+                assert clean_state_confirmed_freed(st) == 10u64
+                assert clean_state_resolved_count(st) == 1i64
+            }
+            .None => assert false,
+        }
     }
 }
