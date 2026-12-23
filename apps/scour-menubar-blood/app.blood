@@ -8,10 +8,11 @@ namespace scourmb
 // with audit history from engine events. Subprocess-only: this app
 // contains no deletion code (grep-verifiable).
 //
-// v1 gaps vs the SwiftUI app (documented, see conversion plan):
-// progress is not streamed live (engine runs block the UI thread;
-// events are parsed from captured stderr afterwards, so the audit
-// remains engine-event-derived), no launch-at-login, no notifications.
+// Engine runs are non-blocking (issue #47): they spawn via
+// std.sys.spawn_io and are polled from Cmds.after ticks, streaming
+// --progress NDJSON events into state as they arrive; the audit remains
+// built solely from engine-confirmed events. Remaining v1 gaps vs the
+// SwiftUI app: no launch-at-login, no notifications.
 
 pub enum Msg {
     Scan,
@@ -31,6 +32,8 @@ pub enum Msg {
     CancelConfirm,
     ConfirmClean,
     DismissCompletion,
+    PollEngine { run_id: u64 },
+    CancelEngine,
 }
 
 pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
@@ -49,6 +52,17 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
         match s.sheet_error.clone() {
             .Some(e) => v.label("Preview: ${e}"),
             .None => (),
+        }
+        match s.phase {
+            .Scanning => {
+                v.label(state_progress_text(s.clone()))
+                v.button("cancel-engine", "Cancel", .CancelEngine)
+            }
+            .Cleaning => {
+                v.label(state_progress_text(s.clone()))
+                v.button("cancel-engine", "Cancel", .CancelEngine)
+            }
+            .Idle => (),
         }
         for a in s.attention.clone() {
             v.label("Attention: ${a.title} — ${a.detail}")
@@ -170,9 +184,24 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs,
         state_load_persisted(mut state)
         state_refresh_disk_free(mut state)
         state_refresh_engine(mut state)
-        ui.app.run("Scour", 760.0, 600.0, move state, draw_app, { mut s, move msg, mut _cmds =>
+        let slot: Vec<ActiveRun> = []
+        let rc: u8 = ui.app.run("Scour", 760.0, 600.0, move state, draw_app, { mut s, move msg, mut cmds =>
             match move msg {
-                .Scan => state_run_scan(mut s),
+                .Scan => {
+                    match state_run_scan(mut s) {
+                        .Some(active) => {
+                            let id = active.id
+                            slot.push(active)
+                            schedule_poll(mut cmds, id)
+                        }
+                        .None => (),
+                    }
+                }
+                .PollEngine { run_id } => {
+                    let again = state_poll_run(mut s, mut slot, run_id)
+                    if again { schedule_poll(mut cmds, run_id) }
+                }
+                .CancelEngine => state_cancel_run(mut s, mut slot),
                 .RefreshDoctor => state_refresh_doctor(mut s),
                 .RefreshEngine => state_refresh_engine(mut s),
                 .ToggleGlobal => s.prefs.include_global_caches = !s.prefs.include_global_caches,
@@ -201,7 +230,16 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs,
                     state_set_engine_override(mut s, s.engine_override.clone())
                     state_refresh_engine(mut s)
                 }
-                .StartPreview => state_start_preview(mut s),
+                .StartPreview => {
+                    match state_start_preview(mut s) {
+                        .Some(active) => {
+                            let id = active.id
+                            slot.push(active)
+                            schedule_poll(mut cmds, id)
+                        }
+                        .None => (),
+                    }
+                }
                 .ToggleItem { path } => {
                     match s.preview.clone() {
                         .Some(p) => {
@@ -222,13 +260,40 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs,
                     }
                 }
                 .CancelPreview => state_cancel_preview(mut s),
-                .ConfirmSelection => state_confirm_selection(mut s),
+                .ConfirmSelection => {
+                    match state_confirm_selection(mut s) {
+                        .Some(active) => {
+                            let id = active.id
+                            slot.push(active)
+                            schedule_poll(mut cmds, id)
+                        }
+                        .None => (),
+                    }
+                }
                 .CancelConfirm => state_cancel_confirm(mut s),
-                .ConfirmClean => state_confirm_clean(mut s),
+                .ConfirmClean => {
+                    match state_confirm_clean(mut s) {
+                        .Some(active) => {
+                            let id = active.id
+                            slot.push(active)
+                            schedule_poll(mut cmds, id)
+                        }
+                        .None => (),
+                    }
+                }
                 .DismissCompletion => s.completion = .None,
             }
         })
+        slot.drain_with { move active =>
+            let ActiveRun { run, .. } = move active
+            let _ev = StreamingEngineRun.cancel(move run)
+        }
+        rc
     }
+}
+
+pub fn schedule_poll(mut cmds: ui.Cmds<Msg>, run_id: u64) {
+    cmds.after(std.time.millis(100), Msg.PollEngine { run_id })
 }
 
 pub fn parse_int_or_none(s: str) -> Option<i64> {

@@ -11,6 +11,7 @@
     "large_copy_struct",
     "unmarked_copy",
     "swappable_str_params",
-    "silent_try_discard"
+    "silent_try_discard",
+    "sleep_in_test"
   ]
 }

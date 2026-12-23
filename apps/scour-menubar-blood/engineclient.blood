@@ -159,34 +159,9 @@ pub fn clean_apply_args(selection_file: str, options_args: Vec<str>) -> Vec<str>
     args
 }
 
-pub fn EngineClient.scan(self_: EngineClient, options_args: Vec<str>) -> Option<ScanResult> needs { std.sys.Process } {
-    let out = EngineClient.run(self_, scan_args(options_args), 0.0)
-    if out.exit_code != 0 && out.exit_code != 1 { return .None }
-    parse_scan_result(out.stdout)
-}
-
-pub fn EngineClient.clean_dry_run(self_: EngineClient, selection_file: Option<str>, options_args: Vec<str>) -> Option<ScanResult> needs { std.sys.Process } {
-    let out = EngineClient.run(self_, clean_dry_run_args(selection_file, options_args), 0.0)
-    if out.exit_code != 0 && out.exit_code != 1 { return .None }
-    parse_scan_result(out.stdout)
-}
-
-pub struct CleanApplyOutcome {
-    pub result: Option<ScanResult>,
-    pub events: Vec<ProgressEvent>,
-    pub exit_code: i64,
-}
-
-pub fn EngineClient.clean_apply(self_: EngineClient, selection_file: str, options_args: Vec<str>) -> CleanApplyOutcome needs { std.sys.Process } {
-    let args = clean_apply_args(selection_file.clone(), options_args)
-    let out = EngineClient.run(self_, args, 0.0)
-    let result: Option<ScanResult> = if out.exit_code == 0 || out.exit_code == 1 {
-        parse_scan_result(out.stdout.clone())
-    } else {
-        Option.None
-    }
-    CleanApplyOutcome { result, events: parse_progress_lines(out.stderr.clone()), exit_code: out.exit_code }
-}
+// The blocking scan/clean wrappers were replaced by the streaming layer
+// below (issue #47); the short probe/doctor/gate calls above still use the
+// blocking `EngineClient.run`, and final-stdout parsing is unchanged.
 
 // MARK: - Streaming engine runs (issue #47)
 //
