@@ -14,8 +14,9 @@ namespace scourmb
 // built solely from engine-confirmed events. Clean-completion
 // notifications (issue #49) are presentation only: posted from the
 // finish tails after the audit append, at most one per run, and a
-// failed post never fails the clean. Remaining v1 gap vs the SwiftUI
-// app: no launch-at-login.
+// failed post never fails the clean. Launch-at-login (issue #48)
+// goes through SMAppService via loginitem.blood's LoginItem service;
+// it only takes effect from the installed signed bundle.
 
 pub enum Msg {
     Scan,
@@ -24,6 +25,7 @@ pub enum Msg {
     ToggleGlobal,
     ToggleOptIn { id: str },
     ToggleTrash,
+    ToggleLoginItem,
     TrashAge { text: str },
     SetOverride { text: str },
     ApplyOverride,
@@ -89,6 +91,19 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
         v.label("Engine path override (empty = auto-detect):")
         v.field("engine-override", "Engine path", s.engine_override.clone(), ui.FieldSpec {}, { move t => Msg.SetOverride { text: t } })
         v.button("apply-override", "Use engine path", .ApplyOverride)
+        let login_props = login_item_props(s.login_status)
+        if login_props.shows_toggle {
+            ui.kit.switch(mut v, "login-item", "Launch at login", login_props.checked, .ToggleLoginItem, .Dark)
+            if !login_props.detail.is_empty() {
+                v.label(login_props.detail.clone())
+            }
+        } else {
+            v.label("Launch at login unavailable: ${login_props.detail}")
+        }
+        match s.login_error.clone() {
+            .Some(e) => v.label(e),
+            .None => (),
+        }
 
         match s.scan_result.clone() {
             .Some(r) => {
@@ -181,12 +196,13 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
 }
 
 pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
-    provide { std.sys.Host, std.sys.FsSys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+    provide { std.sys.Host, std.sys.FsSys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, LoginItem.Live } {
         let paths = AppPaths { support_dir: AppPaths.default_support_dir() }
         let state = AppState.new(paths)
         state_load_persisted(mut state)
         state_refresh_disk_free(mut state)
         state_refresh_engine(mut state)
+        state_refresh_login_item(mut state)
         let slot: Vec<ActiveRun> = []
         let rc: u8 = ui.app.run("Scour", 760.0, 600.0, move state, draw_app, { mut s, move msg, mut cmds =>
             match move msg {
@@ -221,6 +237,10 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs,
                         .Some(d) => s.prefs.trash_age_days = .Some(d),
                         .None => (),
                     }
+                }
+                .ToggleLoginItem => {
+                    let want = !login_item_props(s.login_status).checked
+                    state_set_login_item(mut s, want)
                 }
                 .TrashAge { text } => {
                     s.trash_age_text = text.clone()
