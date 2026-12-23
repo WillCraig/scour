@@ -92,6 +92,19 @@ priv fn volume_fallback_name(mount: str) -> str {
     if mount == "/" { "/" } else { ScourPaths.basename(mount) }
 }
 
+priv fn volume_from(mount: str, total: u64, free: u64) -> StatusVolume needs { std.sys.Process } {
+    let used = total - free
+    let pct: i64 = ((used.to_f64() / total.to_f64() * 100.0) + 0.5).to_i64()
+    StatusVolume {
+        mount: mount.clone(),
+        name: volume_name_for(mount),
+        total_bytes: total,
+        free_bytes: free,
+        used_bytes: used,
+        used_percent: pct,
+    }
+}
+
 /// df -k <mount>: total/free KiB. used = total - free (Swift rule).
 priv fn df_volume(mount: str) -> Option<StatusVolume> needs { std.sys.Process } {
     let r = run_command("/bin/df", ["-k", mount.clone()], 5.0)
@@ -104,19 +117,19 @@ priv fn df_volume(mount: str) -> Option<StatusVolume> needs { std.sys.Process } 
     let avail = parse_u64_loose(fields[3])
     if total == 0u64 { return .None }
     let free = std.num.min(total, avail * 1024u64)
-    let used = total - free
-    let pct: i64 = ((used.to_f64() / total.to_f64() * 100.0) + 0.5).to_i64()
-    .Some(StatusVolume {
-        mount: mount.clone(),
-        name: volume_name_for(mount),
-        total_bytes: total,
-        free_bytes: free,
-        used_bytes: used,
-        used_percent: pct,
-    })
+    .Some(volume_from(mount, total, free))
 }
 
-pub fn collect_volumes() -> Vec<StatusVolume> needs { std.sys.Process, std.sys.Fs } {
+/// Native statfs (identical totals/free to df -k; see native.blood)
+/// with the df subprocess as fallback on any FFI failure.
+priv fn native_volume(mount: str) -> Option<StatusVolume> needs { scour.NativeStatus, std.sys.Process } {
+    match NativeStatus.disk_stats(mount) {
+        .Some((total, free)) if total > 0u64 => .Some(volume_from(mount, total, free)),
+        _ => df_volume(mount),
+    }
+}
+
+pub fn collect_volumes() -> Vec<StatusVolume> needs { scour.NativeStatus, std.sys.Process, std.sys.Fs } {
     let mounts: Vec<str> = ["/"]
     let vols = try { std.sys.Fs.list("/Volumes")? } catch { std.sys.IoError { .. } => Vec.new() }
     for e in vols {
@@ -127,7 +140,7 @@ pub fn collect_volumes() -> Vec<StatusVolume> needs { std.sys.Process, std.sys.F
     for m in mounts {
         let norm = ScourPaths.normalize(m)
         if !seen.insert(norm.clone()) { continue }
-        match df_volume(norm.clone()) {
+        match native_volume(norm.clone()) {
             .Some(v) => result.push(v),
             .None => (),
         }
@@ -142,39 +155,60 @@ pub fn collect_volumes() -> Vec<StatusVolume> needs { std.sys.Process, std.sys.F
     result
 }
 
-pub fn collect_memory() -> StatusMemory needs { std.sys.Process } {
-    let total = sysctl_u64("hw.memsize")
+pub fn collect_memory() -> StatusMemory needs { scour.NativeStatus, std.sys.Process } {
+    let total = NativeStatus.memsize()
+    if total == 0u64 { total = sysctl_u64("hw.memsize") }
     let page_size: u64 = 16384u64
     let free_p: u64 = 0
     let active_p: u64 = 0
     let inactive_p: u64 = 0
     let wired_p: u64 = 0
     let compressed_p: u64 = 0
-    let r = run_command("/usr/bin/vm_stat", [], 5.0)
-    if !r.timed_out && r.exit_code == 0 {
-        for line in r.stdout.split("\n") {
-            if line.contains("page size of ") {
-                let at = try { line.find("page size of ")? } catch { std.NotFound {} => u64.MAX }
-                if at != u64.MAX {
-                    let rest = line[at + "page size of ".len()..line.len()].clone()
-                    let num = rest.split(" ")[0].clone()
-                    let ps = parse_u64_loose(num)
-                    if ps > 0u64 { page_size = ps }
-                }
-                continue
+    // Native path first: host_statistics64 + host_page_size (native.blood).
+    // Any FFI failure falls through to the vm_stat subprocess parse below.
+    let native_ok = false
+    match NativeStatus.vm_pages() {
+        .Some(vm) => {
+            let ps = NativeStatus.page_size()
+            if ps > 0u64 {
+                page_size = ps
+                free_p = vm.free_pages
+                active_p = vm.active_pages
+                inactive_p = vm.inactive_pages
+                wired_p = vm.wired_pages
+                compressed_p = vm.compressor_pages
+                native_ok = true
             }
-            let t = line.trim().clone()
-            let key_end = try { t.find(":")? } catch { std.NotFound {} => u64.MAX }
-            if key_end == u64.MAX { continue }
-            let key = t[0u64..key_end].clone()
-            let num_str = t[key_end + 1..t.len()].trim().clone()
-            let num_clean = num_str.replace(".", "")
-            let val = parse_u64_loose(num_clean)
-            if key == "Pages free" { free_p = val }
-            else if key == "Pages active" { active_p = val }
-            else if key == "Pages inactive" { inactive_p = val }
-            else if key == "Pages wired down" { wired_p = val }
-            else if key == "Pages compressor stored" || key == "Pages occupied by compressor" { compressed_p = val }
+        }
+        .None => (),
+    }
+    if !native_ok {
+        let r = run_command("/usr/bin/vm_stat", [], 5.0)
+        if !r.timed_out && r.exit_code == 0 {
+            for line in r.stdout.split("\n") {
+                if line.contains("page size of ") {
+                    let at = try { line.find("page size of ")? } catch { std.NotFound {} => u64.MAX }
+                    if at != u64.MAX {
+                        let rest = line[at + "page size of ".len()..line.len()].clone()
+                        let num = rest.split(" ")[0].clone()
+                        let ps = parse_u64_loose(num)
+                        if ps > 0u64 { page_size = ps }
+                    }
+                    continue
+                }
+                let t = line.trim().clone()
+                let key_end = try { t.find(":")? } catch { std.NotFound {} => u64.MAX }
+                if key_end == u64.MAX { continue }
+                let key = t[0u64..key_end].clone()
+                let num_str = t[key_end + 1..t.len()].trim().clone()
+                let num_clean = num_str.replace(".", "")
+                let val = parse_u64_loose(num_clean)
+                if key == "Pages free" { free_p = val }
+                else if key == "Pages active" { active_p = val }
+                else if key == "Pages inactive" { inactive_p = val }
+                else if key == "Pages wired down" { wired_p = val }
+                else if key == "Pages compressor stored" || key == "Pages occupied by compressor" { compressed_p = val }
+            }
         }
     }
     let free = free_p * page_size
@@ -183,7 +217,8 @@ pub fn collect_memory() -> StatusMemory needs { std.sys.Process } {
     let wired = wired_p * page_size
     let compressed = compressed_p * page_size
     let used = active + wired + compressed
-    let level = sysctl_u64("kern.memorystatus_vm_pressure_level")
+    let level = NativeStatus.pressure_level()
+    if level == 0u64 { level = sysctl_u64("kern.memorystatus_vm_pressure_level") }
     let pressure = match level {
         1u64 => "normal",
         2u64 => "warning",
@@ -202,18 +237,29 @@ pub fn collect_memory() -> StatusMemory needs { std.sys.Process } {
     }
 }
 
-pub fn collect_cpu() -> StatusCpu needs { std.sys.Process, std.os.Libc } {
+pub fn collect_cpu() -> StatusCpu needs { scour.NativeStatus, std.sys.Process, std.os.Libc } {
     let loads: Vec<f64> = [0.0, 0.0, 0.0]
-    let r = run_command("/usr/sbin/sysctl", ["-n", "vm.loadavg"], 5.0)
-    if !r.timed_out && r.exit_code == 0 {
-        let cleaned = r.stdout.replace("{", " ").replace("}", " ")
-        let toks = split_ws(cleaned)
-        let i: u64 = 0
-        for tok in toks {
-            if i >= 3u64 { break }
-            let v = try { std.num.parse_f64(tok)? } catch { std.Malformed { .. } => -1.0 }
-            if v >= 0.0 { loads[i] = v }
-            i = i + 1
+    // Native getloadavg first; sysctl subprocess parse is the fallback.
+    let native_load = false
+    match NativeStatus.loadavg() {
+        .Some((a, b, c)) => {
+            loads = [a, b, c]
+            native_load = true
+        }
+        .None => (),
+    }
+    if !native_load {
+        let r = run_command("/usr/sbin/sysctl", ["-n", "vm.loadavg"], 5.0)
+        if !r.timed_out && r.exit_code == 0 {
+            let cleaned = r.stdout.replace("{", " ").replace("}", " ")
+            let toks = split_ws(cleaned)
+            let i: u64 = 0
+            for tok in toks {
+                if i >= 3u64 { break }
+                let v = try { std.num.parse_f64(tok)? } catch { std.Malformed { .. } => -1.0 }
+                if v >= 0.0 { loads[i] = v }
+                i = i + 1
+            }
         }
     }
     let logical = std.os.cpu_count().to_i64()
@@ -317,14 +363,16 @@ pub fn collect_top_sources(config: ScourConfig, git: Option<str>) -> (StatusTopS
     }, scan_errors)
 }
 
-pub fn collect_status(config: ScourConfig, git: Option<str>) -> StatusReport needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+pub fn collect_status(config: ScourConfig, git: Option<str>) -> StatusReport needs { scour.Seams, scour.NativeStatus, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let volumes = collect_volumes()
     let memory = collect_memory()
     let cpu = collect_cpu()
     let battery = collect_battery()
-    // Thermal: no Blood API exposes ProcessInfo.thermalState in 0.0.19;
-    // SPEC: present only when exposed, omitted otherwise, never faked.
-    let thermal: Option<str> = .None
+    // Thermal: genuinely exposed via NSProcessInfo.thermalState over
+    // ObjC FFI (native.blood). SPEC: present only when exposed,
+    // omitted otherwise, never faked — NativeStatus.thermal_state
+    // returns None for any unrecognised/absent state.
+    let thermal: Option<str> = NativeStatus.thermal_state()
     let (top, scan_errors) = collect_top_sources(config.clone(), git.clone())
     StatusReport {
         volumes,
@@ -454,7 +502,7 @@ pub fn status_plain(report: StatusReport) -> str {
     join_strs(lines, "\n")
 }
 
-pub fn run_status(json: bool, config: ScourConfig, git: Option<str>) -> u8 needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+pub fn run_status(json: bool, config: ScourConfig, git: Option<str>) -> u8 needs { scour.Seams, scour.NativeStatus, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let report = collect_status(config, git)
     if json {
         print_stdout(status_json(report.clone()))

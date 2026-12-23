@@ -2,5 +2,19 @@ Package {
     name: "scour"
     version: "0.1.0"
     entry: "scour.main"
-    ffi: Ffi { symbols: ["getppid"] }
+    ffi: Ffi {
+        symbols: [
+            "getppid",
+            "statfs",
+            "getloadavg",
+            "sysctlbyname",
+            "mach_host_self",
+            "host_statistics64",
+            "host_page_size",
+            "objc_msgSend",
+            "objc_getClass",
+            "sel_registerName",
+        ]
+        macos: Link { frameworks: ["Foundation"] }
+    }
 }

@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     entry: "scourfixture.main"
     deps: [
-        Dep { name: "scour" }
+        Dep { name: "scour", allow_ffi: true }
     ]
     ffi: Ffi {}
 }
