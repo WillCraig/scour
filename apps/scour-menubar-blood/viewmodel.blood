@@ -226,6 +226,10 @@ pub struct AppState {
     // run id (stale-tick guard) live in state.
     pub active_run_id: u64,
     pub cancel_requested: bool,
+    // Issue #49: exactly-once guard for the clean-completion
+    // notification. Reset by `state_confirm_clean` when a clean run
+    // starts; set by `state_notify_clean_once` before the post attempt.
+    pub clean_notified: bool,
     pub progress_phase: str,
     pub progress_percent: Option<f64>,
     pub progress_current_path: Option<str>,
@@ -261,6 +265,7 @@ pub fn AppState.new(paths: AppPaths) -> AppState {
         engine_override: "",
         active_run_id: 0u64,
         cancel_requested: false,
+        clean_notified: false,
         progress_phase: "",
         progress_percent: .None,
         progress_current_path: .None,
@@ -605,6 +610,7 @@ pub fn state_confirm_clean(mut s: AppState) -> Option<ActiveRun> needs { std.os.
             s.completion = .None
             s.error_message = .None
             s.clean_state = CleanRunState.new()
+            s.clean_notified = false
             s.phase = .Cleaning
             s.active_run_id = s.active_run_id + 1u64
             state_reset_progress(mut s)
@@ -621,10 +627,47 @@ pub fn state_confirm_clean(mut s: AppState) -> Option<ActiveRun> needs { std.os.
     }
 }
 
+/// Clean-completion notification decision (issue #49). Presentation
+/// only: the audit JSONL remains the record.
+///
+/// - Completed clean (`partial=false`): Swift's copy — title
+///   "Scour clean complete", body "Freed <bytes>."
+/// - Partial-clean engine failure (`partial=true`, not cancelled):
+///   one failure notification mirroring the Swift panel's partial
+///   phrasing ("Clean stopped early — freed <bytes> so far").
+/// - Cancelled clean: NO notification. This mirrors the retired
+///   SwiftUI app, whose partial path (`finishPartialClean`, shared by
+///   its cancelled and failed arms) never notified at all; the user
+///   who pressed Cancel is present, and the partial audit plus
+///   completion summary already show in-window what was confirmed.
+///
+/// A partial failure with zero engine-confirmed resolutions writes no
+/// audit entry and sets no completion, so its tail does not call this
+/// helper at all (see `state_finish_clean_partial`).
+pub fn clean_notification(freed_bytes: u64, partial: bool, cancelled: bool) -> Option<ui.desktop.Notification> {
+    if cancelled { return .None }
+    if partial {
+        .Some(ui.desktop.Notification { title: "Scour clean incomplete", body: "Clean stopped early — freed ${format_bytes(freed_bytes)} so far." })
+    } else {
+        .Some(ui.desktop.Notification { title: "Scour clean complete", body: "Freed ${format_bytes(freed_bytes)}." })
+    }
+}
+
+/// Post `note` at most once per clean run. The guard is set BEFORE the
+/// post attempt, so a failed post is never retried for this run.
+/// Notify failure (any `ui.desktop.Error`) is swallowed: the clean
+/// result, completion summary, and audit append that already happened
+/// in the finish tail are unchanged.
+pub fn state_notify_clean_once(mut s: AppState, note: ui.desktop.Notification) needs { ui.desktop.Host } {
+    if s.clean_notified { return }
+    s.clean_notified = true
+    let _posted = try { ui.desktop.notify(note)? } catch { ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => () }
+}
+
 /// Partial-clean audit path, shared by engine failure (no usable final
 /// JSON) and user cancel: the audit entry is built solely from the
 /// engine-confirmed events already folded into `s.clean_state`.
-pub fn state_finish_clean_partial(mut s: AppState, cancelled: bool) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+pub fn state_finish_clean_partial(mut s: AppState, cancelled: bool) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.desktop.Host } {
     s.phase = .Idle
     let run_state = s.clean_state.clone()
     let resolved = clean_state_resolved_count(run_state.clone())
@@ -656,6 +699,13 @@ pub fn state_finish_clean_partial(mut s: AppState, cancelled: bool) needs { std.
         s.error_message = .Some(if cancelled { "Clean cancelled. The audit below reflects only engine-confirmed deletions." } else { "Clean failed. The audit below reflects only engine-confirmed deletions." })
         s.scan_result = .None
         s.disk_free = disk_free_bytes()
+        // One notification for a non-cancelled partial failure, after
+        // the audit append above; a cancelled partial posts none
+        // (`clean_notification` returns `.None` when cancelled).
+        match clean_notification(clean_state_confirmed_freed(run_state.clone()), true, cancelled) {
+            .Some(note) => state_notify_clean_once(mut s, note),
+            .None => (),
+        }
     } else if cancelled {
         s.error_message = .Some("Clean cancelled before any deletions were engine-confirmed.")
     } else {
@@ -663,7 +713,7 @@ pub fn state_finish_clean_partial(mut s: AppState, cancelled: bool) needs { std.
     }
 }
 
-pub fn state_finish_clean(mut s: AppState, result: Option<ScanResult>) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+pub fn state_finish_clean(mut s: AppState, result: Option<ScanResult>) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.desktop.Host } {
     let run_state = s.clean_state.clone()
     s.phase = .Idle
     match result {
@@ -695,6 +745,13 @@ pub fn state_finish_clean(mut s: AppState, result: Option<ScanResult>) needs { s
             }
             s.scan_result = .None
             s.disk_free = disk_free_bytes()
+            // Exactly one completion notification per completed clean,
+            // posted only after the audit append + completion above
+            // (mirrors the Swift app's ordering); failure is swallowed.
+            match clean_notification(res.summary.freed_bytes, false, false) {
+                .Some(note) => state_notify_clean_once(mut s, note),
+                .None => (),
+            }
         }
         .None => state_finish_clean_partial(mut s, false),
     }
@@ -705,7 +762,7 @@ pub fn state_finish_clean(mut s: AppState, result: Option<ScanResult>) needs { s
 /// either returns the slot with `want_tick = true` to schedule the next
 /// poll, or consumes the run, parses the final stdout JSON through the same
 /// schema gate as the blocking path, and dispatches the kind's finish fn.
-pub fn state_poll_run(mut s: AppState, mut slot: Vec<ActiveRun>, run_id: u64) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+pub fn state_poll_run(mut s: AppState, mut slot: Vec<ActiveRun>, run_id: u64) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.desktop.Host } {
     let taken: Option<ActiveRun> = try { .Some(slot.pop()?) } catch { std.NotFound { .. } => .None }
     match move taken {
         .Some(active) => {
@@ -747,7 +804,7 @@ pub fn state_poll_run(mut s: AppState, mut slot: Vec<ActiveRun>, run_id: u64) ->
 /// Cancel the live run: abort the engine subprocess (only it — it runs in
 /// its own process group), then run the cancelled finish path. For a clean
 /// this is the partial-clean audit path over engine-confirmed events.
-pub fn state_cancel_run(mut s: AppState, mut slot: Vec<ActiveRun>) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+pub fn state_cancel_run(mut s: AppState, mut slot: Vec<ActiveRun>) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.desktop.Host } {
     let taken: Option<ActiveRun> = try { .Some(slot.pop()?) } catch { std.NotFound { .. } => .None }
     match move taken {
         .Some(active) => {
@@ -792,7 +849,7 @@ test "clean state reducer" {
 }
 
 test "poll streams scan progress into state then finishes" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
         let td = std.r#test.TempDir.with_prefix("scourmb_poll_scan")?
         defer std.r#test.TempDir.close_quiet(move td)
         let script = td.join("stub_engine")?
@@ -851,6 +908,8 @@ sys.stdout.flush()
             .Some(_) => assert false,
             .None => (),
         }
+        // Scans (and previews) never post a clean notification (#49).
+        assert ui.desktop.MemoryDesktopCtrl.notifications().is_empty()
         slot.drain_with { move active =>
             let ActiveRun { run, .. } = move active
             let _ev = StreamingEngineRun.cancel(move run)
@@ -859,7 +918,7 @@ sys.stdout.flush()
 }
 
 test "cancel clean writes partial audit from confirmed events" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
         let td = std.r#test.TempDir.with_prefix("scourmb_cancel_clean")?
         defer std.r#test.TempDir.close_quiet(move td)
         let script = td.join("stub_engine")?
@@ -926,9 +985,119 @@ ev(event="item_deleted", items_scanned=2, bytes_found=30, current_path=None, per
         assert s.audit_entries[0].freed_bytes == 10u64
         assert s.audit_entries[0].deleted.len() == 1u64
         assert s.audit_entries[0].deleted[0].path == "/x"
+        // A cancelled partial clean posts no notification (#49):
+        // the user pressed Cancel and the partial completion above
+        // already shows engine-confirmed deletions in-window.
+        assert ui.desktop.MemoryDesktopCtrl.notifications().is_empty()
         slot.drain_with { move active =>
             let ActiveRun { run, .. } = move active
             let _ev = StreamingEngineRun.cancel(move run)
         }
+    }
+}
+
+test "clean notification decision and copy" {
+    match clean_notification(4096u64, false, false) {
+        .Some(n) => {
+            assert n.title == "Scour clean complete"
+            assert n.body == "Freed 4 KB."
+            assert n.subtitle.is_none()
+            assert n.identifier.is_none()
+        }
+        .None => assert false,
+    }
+    match clean_notification(4096u64, true, false) {
+        .Some(n) => {
+            assert n.title == "Scour clean incomplete"
+            assert n.body == "Clean stopped early — freed 4 KB so far."
+        }
+        .None => assert false,
+    }
+    // Cancelled cleans never notify, partial or otherwise (#49).
+    assert clean_notification(4096u64, true, true).is_none()
+    assert clean_notification(0u64, false, true).is_none()
+}
+
+test "finish clean notifies exactly once per run" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+        let td = std.r#test.TempDir.with_prefix("scourmb_notify_once")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let paths = AppPaths { support_dir: td.path() }
+        let s = AppState.new(paths)
+        let cs = CleanRunState.new()
+        cs.deleted.push(AuditItem { path: "/x", category: .Some("swift-build"), bytes: 4096u64, bytes_freed: 4096u64, verdict: "deleted", reason: .None })
+        s.clean_state = cs
+        let result = parse_scan_result("{\"schema_version\":1,\"tool\":{\"name\":\"scour\",\"version\":\"0.0.0-test\",\"implementation\":\"stub\"},\"command\":\"clean\",\"mode\":\"apply\",\"summary\":{\"item_count\":1,\"total_bytes\":4096,\"reclaimable_bytes\":4096,\"skipped_bytes\":0,\"freed_bytes\":4096,\"by_category\":{}},\"items\":[],\"errors\":[]}")
+        match result.clone() {
+            .Some(_) => (),
+            .None => assert false,
+        }
+        state_finish_clean(mut s, result.clone())
+        let notes = ui.desktop.MemoryDesktopCtrl.notifications()
+        assert notes.len() == 1u64
+        assert notes[0].title == "Scour clean complete"
+        assert notes[0].body == "Freed 4 KB."
+        assert s.clean_notified
+        match s.completion.clone() {
+            .Some(c) => {
+                assert !c.partial
+                assert c.freed_bytes == 4096u64
+            }
+            .None => assert false,
+        }
+        assert s.audit_entries.len() == 1u64
+        // Re-running the same finish tail for the same run posts nothing.
+        state_finish_clean(mut s, result.clone())
+        assert ui.desktop.MemoryDesktopCtrl.notifications().len() == 1u64
+        // A cancelled partial tail posts nothing (guard reset as a new
+        // run would by `state_confirm_clean`).
+        s.clean_notified = false
+        state_finish_clean_partial(mut s, true)
+        assert ui.desktop.MemoryDesktopCtrl.notifications().len() == 1u64
+        assert !s.clean_notified
+        // A non-cancelled partial failure posts exactly one failure note.
+        state_finish_clean_partial(mut s, false)
+        let notes2 = ui.desktop.MemoryDesktopCtrl.notifications()
+        assert notes2.len() == 2u64
+        assert notes2[1].title == "Scour clean incomplete"
+        assert notes2[1].body == "Clean stopped early — freed 4 KB so far."
+        assert s.clean_notified
+        state_finish_clean_partial(mut s, false)
+        assert ui.desktop.MemoryDesktopCtrl.notifications().len() == 2u64
+    }
+}
+
+test "finish clean swallows notify failure" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+        let td = std.r#test.TempDir.with_prefix("scourmb_notify_fail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let paths = AppPaths { support_dir: td.path() }
+        let s = AppState.new(paths)
+        let cs = CleanRunState.new()
+        cs.deleted.push(AuditItem { path: "/x", category: .Some("swift-build"), bytes: 4096u64, bytes_freed: 4096u64, verdict: "deleted", reason: .None })
+        s.clean_state = cs
+        let result = parse_scan_result("{\"schema_version\":1,\"tool\":{\"name\":\"scour\",\"version\":\"0.0.0-test\",\"implementation\":\"stub\"},\"command\":\"clean\",\"mode\":\"apply\",\"summary\":{\"item_count\":1,\"total_bytes\":4096,\"reclaimable_bytes\":4096,\"skipped_bytes\":0,\"freed_bytes\":4096,\"by_category\":{}},\"items\":[],\"errors\":[]}")
+        match result.clone() {
+            .Some(_) => (),
+            .None => assert false,
+        }
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(ui.desktop.Error.Failed { message: "boom" }))
+        state_finish_clean(mut s, result.clone())
+        // The failed post is swallowed: nothing recorded, no retry
+        // guard-wise, and the clean result + audit are unchanged.
+        assert ui.desktop.MemoryDesktopCtrl.notifications().is_empty()
+        assert s.clean_notified
+        assert s.error_message.is_none()
+        match s.completion.clone() {
+            .Some(c) => {
+                assert !c.partial
+                assert c.freed_bytes == 4096u64
+                assert c.deleted.len() == 1u64
+            }
+            .None => assert false,
+        }
+        assert s.audit_entries.len() == 1u64
+        assert s.audit_entries[0].freed_bytes == 4096u64
+        assert !s.audit_entries[0].partial
     }
 }

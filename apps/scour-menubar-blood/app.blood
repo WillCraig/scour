@@ -11,8 +11,11 @@ namespace scourmb
 // Engine runs are non-blocking (issue #47): they spawn via
 // std.sys.spawn_io and are polled from Cmds.after ticks, streaming
 // --progress NDJSON events into state as they arrive; the audit remains
-// built solely from engine-confirmed events. Remaining v1 gaps vs the
-// SwiftUI app: no launch-at-login, no notifications.
+// built solely from engine-confirmed events. Clean-completion
+// notifications (issue #49) are presentation only: posted from the
+// finish tails after the audit append, at most one per run, and a
+// failed post never fails the clean. Remaining v1 gap vs the SwiftUI
+// app: no launch-at-login.
 
 pub enum Msg {
     Scan,
@@ -178,7 +181,7 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
 }
 
 pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
-    provide { std.sys.Host, std.sys.FsSys, ui.WindowHost } {
+    provide { std.sys.Host, std.sys.FsSys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
         let paths = AppPaths { support_dir: AppPaths.default_support_dir() }
         let state = AppState.new(paths)
         state_load_persisted(mut state)
