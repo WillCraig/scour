@@ -10,10 +10,10 @@ General-purpose cleaners like Mole cover a lot of ground (app uninstallers, brow
 
 | Version | Stack | Purpose |
 |---|---|---|
-| **v2 (current)** | Blood 0.0.19 | The only implementation. Pure Blood, no C++ walker (lstat-blocks accounting, sequential walk for now). |
+| **v2 (current)** | Blood 0.0.19 | The only implementation. Pure Blood, no C++ walker (lstat-blocks accounting; parallel directory walk via `std.tasks` scoped forks, parallel git prewarm via `std.sys.run_batch`). |
 | **v1 (retired)** | Swift 6 + C++20 | Optimized macOS baseline; deleted 2026-12-22 after the Blood port passed every contract suite against it. Preserved in git history. |
 
-The Blood engine must satisfy the **exact same CLI contract** the v1 baseline satisfied, pass the **same black-box safety tests** on the **same fixture workspaces**. Head-to-head numbers are recorded in `docs/BENCHMARKS.md` (Blood scan ≈1.4× the C++ walker's time on the medium fixture, ~⅓ the peak RSS, faster cold start).
+The Blood engine must satisfy the **exact same CLI contract** the v1 baseline satisfied, pass the **same black-box safety tests** on the **same fixture workspaces**. Head-to-head numbers are recorded in `docs/BENCHMARKS.md` (the initial sequential Blood port was ≈1.4× the C++ walker's time on the medium fixture with ~⅓ the peak RSS and faster cold start; parallel walker and git-prewarm follow-ups landed after that, with warm-cache re-measurements appended there).
 
 ## Planned repo layout
 
@@ -61,7 +61,7 @@ scour/
 
 Blood 0.0.19 has no macOS status-item (`MenuBarExtra`) API, so this is a regular window instead of a menu bar extra — the one deliberate form-factor change from the retired SwiftUI app. Engine discovery order: panel override → bundled `Contents/Helpers/scour` → PATH search. Before enabling anything the app verifies `--version`, the v1.2 `--progress`/`--selection-file` capabilities, and `doctor --json` schema compatibility; a missing or mismatched engine leaves the app in a do-nothing state that says so plainly.
 
-v1 gaps vs the SwiftUI app: engine runs block the UI thread (progress events are parsed from captured stderr after completion for the audit trail, not streamed live), no launch-at-login toggle, no completion notifications.
+App follow-ups now landed (issues #47–#49): engine runs spawn without blocking the UI thread and stream `--progress` NDJSON into the window as it arrives, with a Cancel button that terminates only the engine subprocess; a launch-at-login toggle uses `SMAppService` (effective from the installed signed bundle, failures reported inline); and a completed clean posts at most one `ui.desktop` completion notification (partial failure gets an "incomplete" notice, cancelled cleans notify nothing, failed posts never fail the clean; the audit JSONL remains the record). The one remaining form-factor gap is the status item itself — Blood 0.0.19 has no menu-bar API (#50); bundled-app on-screen GUI verification is tracked in #41/#47/#48/#49.
 
 Build and run (from the repo root):
 
