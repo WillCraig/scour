@@ -7,9 +7,12 @@ namespace scourfixture
 /// are listed (default Empty/Unsupported layers apply) but their Native
 /// layers are deliberately NOT provided here, so fixture behavior is
 /// the ps-only, rename-into-fixture-Trash path, byte-identical to
-/// before issues #51/#52.
+/// before issues #51/#52. The native status layer IS provided here too:
+/// suites run on the real machine (statfs/vm values are stable system
+/// facts, not fixture state), and its subprocess fallbacks keep
+/// behavior identical if any FFI call ever fails (issue #54).
 pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.FsSys, scour.Seams, scour.ParentPid, scour.RunningBundleIds, scour.NativeTrash } {
-    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, scour.Seams = scour.Seams.Fixture } {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, scour.Seams = scour.Seams.Fixture, scour.NativeStatus.Native } {
         scour.run_all(std.os.args())
     }
 }

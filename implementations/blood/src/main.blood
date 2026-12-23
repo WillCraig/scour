@@ -1053,7 +1053,7 @@ pub fn human_scan(command: str, mode: str, items: Vec<Item>, errors: Vec<ScourEr
     join_strs(lines, "\n")
 }
 
-pub fn run_doctor(json: bool, config_path: str) -> u8 needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+pub fn run_doctor(json: bool, config_path: str) -> u8 needs { scour.Seams, scour.NativeStatus, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let home = ScourPaths.home()
     let config_detail = ""
     let config_status = "ok"
@@ -1114,7 +1114,7 @@ pub fn run_doctor(json: bool, config_path: str) -> u8 needs { scour.Seams, std.s
         checks.push(DoctorCheck { name: "full-disk-access", status: "warn", detail: "some Library paths unreadable: ${join_strs(unreadable, ", ")} (shallow check: top-level listings only)" })
     }
 
-    match df_volume("/") {
+    match native_volume("/") {
         .Some(v) => {
             let free_gib = v.free_bytes.to_f64() / 1073741824.0
             let detail = "${std.text.fmt_f64_fixed(free_gib, 2u64)} GiB free on /"
@@ -1203,7 +1203,7 @@ pub fn run_doctor(json: bool, config_path: str) -> u8 needs { scour.Seams, std.s
     if any_fail { 1u8 } else { 0u8 }
 }
 
-pub fn run_all(args: Vec<str>) -> u8 needs { scour.Seams, scour.ParentPid, scour.RunningBundleIds, scour.NativeTrash, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+pub fn run_all(args: Vec<str>) -> u8 needs { scour.Seams, scour.ParentPid, scour.RunningBundleIds, scour.NativeTrash, scour.NativeStatus, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let opts = parse_args(args)
     let home = ScourPaths.home()
     let config_path = match opts.config_path.clone() {
@@ -1514,7 +1514,7 @@ priv fn containment_root_family(item: Item, by_path: Map<str, Item>) -> str {
 /// are provided here only (never in the fixture entry); main
 /// deliberately does not list those services in its needs.
 pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.FsSys, scour.Seams } {
-    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, scour.ParentPid.Native, scour.ObjCRt, scour.RunningBundleIds.Native, scour.NativeTrash.System } {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, scour.ParentPid.Native, scour.ObjCRt, scour.RunningBundleIds.Native, scour.NativeTrash.System, scour.NativeStatus.Native } {
         run_all(std.os.args())
     }
 }

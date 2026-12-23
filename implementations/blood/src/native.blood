@@ -1,0 +1,261 @@
+namespace scour
+
+/// Native macOS system data for `status`/`doctor`, replacing subprocess
+/// gathering with FFI (`extern service` + a safe wrapping layer).
+///
+/// FFI pattern: the `extern service` talks to C/ObjC directly; the safe
+/// service `NativeStatus` hides it behind a layer whose header declares
+/// the extern need, so entry points provide only `NativeStatus.Native`
+/// (providing the extern service directly would require `.Unsafe`).
+/// Every op is fail-soft: `None`/`0` on failure, and callers in
+/// status.blood fall back to the pre-existing subprocess paths
+/// (df/vm_stat/sysctl) so output is identical either way.
+///
+/// Layouts verified 2026-12 against this machine's SDK headers
+/// (MacOSX.sdk usr/include) and a C probe program:
+/// - `struct statfs` (64-bit ino variant, __DARWIN_STRUCT_STATFS64 in
+///   sys/mount.h): sizeof 2168; f_bsize u32 @0, f_iosize i32 @4,
+///   f_blocks u64 @8, f_bfree u64 @16, f_bavail u64 @24, f_files @32,
+///   f_ffree @40, f_fsid (2×i32) @48, f_owner u32 @56, f_type u32 @60,
+///   f_flags u32 @64, f_fssubtype u32 @68, f_fstypename[16] @72,
+///   f_mntonname[1024] @88, f_mntfromname[1024] @1112,
+///   f_flags_ext u32 @2136, f_reserved[7] @2140. df -k columns are
+///   exactly f_blocks×f_bsize/1024 ("1K-blocks") and
+///   f_bavail×f_bsize/1024 ("Available") — verified byte-equal, so
+///   total = f_blocks × f_bsize and free = min(total, f_bavail × f_bsize)
+///   reproduce the df rule (used = total − free) exactly.
+/// - `vm_statistics64` (mach/vm_statistics.h): sizeof 416 (104 counts);
+///   free/active/inactive/wire u32 @0/@4/@8/@12, then u64 fields,
+///   compressor_page_count u32 @128. HOST_VM_INFO64 = 4. Values match
+///   `vm_stat` contemporaneously ("Pages occupied by compressor" =
+///   compressor_page_count; page size via host_page_size = 16384 here).
+/// - `hw.memsize` (u64) and `kern.memorystatus_vm_pressure_level`
+///   (i32, mask low 32 bits) via sysctlbyname — same values the
+///   sysctl subprocess printed.
+/// - Load averages via libc getloadavg (backs `sysctl vm.loadavg`).
+/// - Thermal state via Foundation: NSProcessInfo.thermalState
+///   (0 nominal, 1 fair, 2 serious, 3 critical per NSProcessInfo.h),
+///   reached with raw objc_msgSend — a genuine API value, never faked;
+///   any other result omits the field (SPEC allows omission).
+///
+/// Battery deliberately stays on `pmset -g batt` in status.blood: the
+/// native equivalent is IOKit/CoreFoundation dictionary FFI, which is
+/// far heavier than this one fast call. Volume names likewise stay on
+/// `diskutil info`: statfs has no APFS volume-name field (f_mntonname
+/// is the mount path, which would change "/" → "/" instead of the
+/// current diskutil name).
+@repr(C)
+pub struct NativeStatfs {
+    pub f_bsize: u32,
+    pub f_iosize: i32,
+    pub f_blocks: u64,
+    pub f_bfree: u64,
+    pub f_bavail: u64,
+    pub f_files: u64,
+    pub f_ffree: u64,
+    pub f_fsid: [i32; 2],
+    pub f_owner: u32,
+    pub f_type: u32,
+    pub f_flags: u32,
+    pub f_fssubtype: u32,
+    pub f_fstypename: [u8; 16],
+    pub f_mntonname: [u8; 1024],
+    pub f_mntfromname: [u8; 1024],
+    pub f_flags_ext: u32,
+    pub f_reserved: [u32; 7],
+}
+
+@repr(C)
+pub struct NativeVmStats64 {
+    pub free_count: u32,
+    pub active_count: u32,
+    pub inactive_count: u32,
+    pub wire_count: u32,
+    pub zero_fill_count: u64,
+    pub reactivations: u64,
+    pub pageins: u64,
+    pub pageouts: u64,
+    pub faults: u64,
+    pub cow_faults: u64,
+    pub lookups: u64,
+    pub hits: u64,
+    pub purges: u64,
+    pub purgeable_count: u32,
+    pub speculative_count: u32,
+    pub decompressions: u64,
+    pub compressions: u64,
+    pub swapins: u64,
+    pub swapouts: u64,
+    pub compressor_page_count: u32,
+    pub throttled_count: u32,
+    pub external_page_count: u32,
+    pub internal_page_count: u32,
+    pub rest: [u64; 34],
+}
+
+/// Page counts status reporting needs (vm_stat fields), as u64 counts.
+@derive(Copy)
+pub struct NativeVmPages {
+    pub free_pages: u64,
+    pub active_pages: u64,
+    pub inactive_pages: u64,
+    pub wired_pages: u64,
+    pub compressor_pages: u64,
+}
+
+// Single-word out-parameter boxes, passed by pointer to C (the same
+// shape std uses for SockLen in getsockopt). @repr(C) is required.
+@repr(C) @derive(Copy)
+pub struct NativeU64Box {
+    pub value: u64,
+}
+
+@repr(C) @derive(Copy)
+pub struct NativeSizeBox {
+    pub value: u64,
+}
+
+@repr(C) @derive(Copy)
+pub struct NativeCountBox {
+    pub n: u32,
+}
+
+pub service NativeStatus {
+    /// (total_bytes, free_bytes) for the volume containing path,
+    /// df-rule: total = blocks×bsize, free = min(total, bavail×bsize).
+    fn disk_stats(path: str) -> Option<(u64, u64)>;
+    /// 1/5/15-minute load averages.
+    fn loadavg() -> Option<(f64, f64, f64)>;
+    /// hw.memsize in bytes; 0 on failure.
+    fn memsize() -> u64;
+    /// kern.memorystatus_vm_pressure_level; 0 on failure/unknown.
+    fn pressure_level() -> u64;
+    /// VM page counts (free/active/inactive/wired/compressor).
+    fn vm_pages() -> Option<NativeVmPages>;
+    /// Host page size in bytes; 0 on failure.
+    fn page_size() -> u64;
+    /// ProcessInfo.thermalState as nominal|fair|serious|critical;
+    /// None when the API does not expose a state.
+    fn thermal_state() -> Option<str>;
+}
+
+extern service NativeStatusExt {
+    fn statfs(path: std.ffi.CStr, mut buf: NativeStatfs) -> i32 = "statfs";
+    fn getloadavg(mut buf: [f64]) -> i32 = "getloadavg";
+    fn sysctlbyname_u64(name: std.ffi.CStr, mut oldp: NativeU64Box, mut oldlenp: NativeSizeBox, mut newp: NativeU64Box, newlen: u64) -> i32 = "sysctlbyname";
+    fn mach_host_self() -> u32 = "mach_host_self";
+    fn host_statistics64(host: u32, flavor: i32, mut info: NativeVmStats64, mut count: NativeCountBox) -> i32 = "host_statistics64";
+    fn host_page_size(host: u32, mut size: NativeSizeBox) -> i32 = "host_page_size";
+    fn objc_get_class(name: std.ffi.CStr) -> u64 = "objc_getClass";
+    fn sel_register_name(name: std.ffi.CStr) -> u64 = "sel_registerName";
+    fn objc_msg_send(recv: u64, sel: u64) -> u64 = "objc_msgSend";
+}
+
+priv fn native_zero_statfs() -> NativeStatfs {
+    NativeStatfs {
+        f_bsize: 0u32, f_iosize: 0i32, f_blocks: 0u64, f_bfree: 0u64, f_bavail: 0u64,
+        f_files: 0u64, f_ffree: 0u64, f_fsid: [0i32; 2], f_owner: 0u32, f_type: 0u32,
+        f_flags: 0u32, f_fssubtype: 0u32, f_fstypename: [0u8; 16], f_mntonname: [0u8; 1024],
+        f_mntfromname: [0u8; 1024], f_flags_ext: 0u32, f_reserved: [0u32; 7],
+    }
+}
+
+priv fn native_zero_vm_stats() -> NativeVmStats64 {
+    NativeVmStats64 {
+        free_count: 0u32, active_count: 0u32, inactive_count: 0u32, wire_count: 0u32,
+        zero_fill_count: 0u64, reactivations: 0u64, pageins: 0u64, pageouts: 0u64,
+        faults: 0u64, cow_faults: 0u64, lookups: 0u64, hits: 0u64, purges: 0u64,
+        purgeable_count: 0u32, speculative_count: 0u32, decompressions: 0u64,
+        compressions: 0u64, swapins: 0u64, swapouts: 0u64, compressor_page_count: 0u32,
+        throttled_count: 0u32, external_page_count: 0u32, internal_page_count: 0u32,
+        rest: [0u64; 34],
+    }
+}
+
+priv fn native_disk_with_arena(path: str) -> Option<(u64, u64)> needs { NativeStatusExt, std.mem.Arena } {
+    let cs = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return .None }
+    let buf = native_zero_statfs()
+    let rc = NativeStatusExt.statfs(cs, mut buf)
+    if rc != 0 { return .None }
+    if buf.f_bsize == 0u32 || buf.f_blocks == 0u64 { return .None }
+    let total = buf.f_blocks * buf.f_bsize.to_u64()
+    let free = std.num.min(total, buf.f_bavail * buf.f_bsize.to_u64())
+    .Some((total, free))
+}
+
+priv fn native_sysctl_u64_with_arena(name: str) -> u64 needs { NativeStatusExt, std.mem.Arena } {
+    let cs = try { std.ffi.CStr.from_str(name)? } catch { std.Malformed { .. } => return 0u64 }
+    let oldp = NativeU64Box { value: 0u64 }
+    let oldlenp = NativeSizeBox { value: 8u64 }
+    // newp is a dummy box with newlen 0: sysctlbyname writes nothing,
+    // and a non-NULL newp avoids needing a NULL pointer crossing.
+    let newp = NativeU64Box { value: 0u64 }
+    let rc = NativeStatusExt.sysctlbyname_u64(cs, mut oldp, mut oldlenp, mut newp, 0u64)
+    if rc != 0 { return 0u64 }
+    oldp.value
+}
+
+pub layer NativeStatus.Native: NativeStatus needs { NativeStatusExt } {
+    fn disk_stats(path: str) -> Option<(u64, u64)> {
+        provide { std.mem.Arena } {
+            native_disk_with_arena(path)
+        }
+    }
+    fn loadavg() -> Option<(f64, f64, f64)> {
+        let buf: Vec<f64> = [0.0, 0.0, 0.0]
+        let rc = NativeStatusExt.getloadavg(mut buf)
+        if rc < 0 { return .None }
+        .Some((buf[0], buf[1], buf[2]))
+    }
+    fn memsize() -> u64 {
+        provide { std.mem.Arena } {
+            native_sysctl_u64_with_arena("hw.memsize")
+        }
+    }
+    fn pressure_level() -> u64 {
+        provide { std.mem.Arena } {
+            // Kernel writes an i32 (4 bytes) into the zeroed 8-byte box;
+            // mask to the low word regardless.
+            let v = native_sysctl_u64_with_arena("kern.memorystatus_vm_pressure_level")
+            v & 4294967295u64
+        }
+    }
+    fn vm_pages() -> Option<NativeVmPages> {
+        let info = native_zero_vm_stats()
+        let count = NativeCountBox { n: 104u32 }
+        let host = NativeStatusExt.mach_host_self()
+        // HOST_VM_INFO64 = 4 (mach/host_info.h)
+        let rc = NativeStatusExt.host_statistics64(host, 4i32, mut info, mut count)
+        if rc != 0 { return .None }
+        .Some(NativeVmPages {
+            free_pages: info.free_count.to_u64(),
+            active_pages: info.active_count.to_u64(),
+            inactive_pages: info.inactive_count.to_u64(),
+            wired_pages: info.wire_count.to_u64(),
+            compressor_pages: info.compressor_page_count.to_u64(),
+        })
+    }
+    fn page_size() -> u64 {
+        let size = NativeSizeBox { value: 0u64 }
+        let host = NativeStatusExt.mach_host_self()
+        let rc = NativeStatusExt.host_page_size(host, mut size)
+        if rc != 0 { return 0u64 }
+        size.value
+    }
+    fn thermal_state() -> Option<str> {
+        let cls = NativeStatusExt.objc_get_class(c"NSProcessInfo")
+        if cls == 0u64 { return .None }
+        let process_info_sel = NativeStatusExt.sel_register_name(c"processInfo")
+        let inst = NativeStatusExt.objc_msg_send(cls, process_info_sel)
+        if inst == 0u64 { return .None }
+        let thermal_sel = NativeStatusExt.sel_register_name(c"thermalState")
+        let state = NativeStatusExt.objc_msg_send(inst, thermal_sel).to_i64()
+        match state {
+            0i64 => .Some("nominal"),
+            1i64 => .Some("fair"),
+            2i64 => .Some("serious"),
+            3i64 => .Some("critical"),
+            _ => .None,
+        }
+    }
+}
