@@ -127,7 +127,7 @@ pub fn SimctlOracle.load(mut o: SimctlOracle) needs { scour.Seams, std.sys.Env, 
     }
 }
 
-priv fn simctl_plist(path: str) -> Option<(Option<i64>, Option<str>, Option<str>)> needs { std.sys.Process, std.os.Libc } {
+priv fn simctl_plist(path: str) -> Option<(Option<i64>, Option<str>, Option<str>)> needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
     if ScourPaths.is_symlink(path) { return .None }
     let plist_path = "${path}/device.plist"
     match plist_dict(plist_path) {
@@ -141,7 +141,7 @@ priv fn simctl_plist(path: str) -> Option<(Option<i64>, Option<str>, Option<str>
     }
 }
 
-pub fn SimctlOracle.evidence(mut o: SimctlOracle, udid: str, path: str) -> SimulatorEvidence needs { scour.Seams, std.sys.Env, std.sys.Process, std.os.Libc } {
+pub fn SimctlOracle.evidence(mut o: SimctlOracle, udid: str, path: str) -> SimulatorEvidence needs { scour.Seams, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
     SimctlOracle.load(mut o)
     let info = o.devices.lookup(udid)
     let plist = simctl_plist(path)
@@ -190,7 +190,7 @@ pub fn SimctlOracle.evidence(mut o: SimctlOracle, udid: str, path: str) -> Simul
 
 /// Returns Some(reason) when the device must be refused; None = passes
 /// the simulator-specific checks (generic guards still apply).
-pub fn SimctlOracle.refusal(mut o: SimctlOracle, udid: str, path: str, threshold_days: i64) -> Option<str> needs { scour.Seams, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Clock } {
+pub fn SimctlOracle.refusal(mut o: SimctlOracle, udid: str, path: str, threshold_days: i64) -> Option<str> needs { scour.Seams, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock } {
     SimctlOracle.load(mut o)
     let info = match o.devices.lookup(udid) {
         .Some(inf) => inf,
