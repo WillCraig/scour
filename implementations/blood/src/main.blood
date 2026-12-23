@@ -775,8 +775,13 @@ pub struct DeleteOutcome {
 
 /// Move an item to Trash (rename into Trash dir with collision suffix).
 /// Returns Some(dest) on success, None on failure (message via caller).
-pub fn trash_item(path: str) -> Option<str> needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
+/// On a cross-device rename failure (`EXDEV`) in production (no
+/// `SCOUR_TRASH_DIR` seam), falls back to `NSFileManager` via
+/// `scour.NativeTrash` (issue #51); any other failure — and any
+/// native failure — returns None (fail closed, never hard-delete).
+pub fn trash_item(path: str) -> Option<str> needs { scour.Seams, scour.NativeTrash, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
     let seam_dir = seam_env("SCOUR_TRASH_DIR") ?? ""
+    let seam_gated = !seam_dir.is_empty()
     let dir = if !seam_dir.is_empty() {
         ScourPaths.absolutize(seam_dir)
     } else {
@@ -793,8 +798,11 @@ pub fn trash_item(path: str) -> Option<str> needs { scour.Seams, std.sys.Env, st
         n = n + 1
         continue(round + 1)
     }
-    let moved = try { std.os.rename(path.clone(), dest.clone())?; true } catch { std.os.Errno { .. } => false }
-    if moved { .Some(dest) } else { .None }
+    let rename_errno: Option<i32> = try { std.os.rename(path.clone(), dest.clone())?; Option.None } catch { std.os.Errno { code } => Option.Some(code) }
+    match rename_errno {
+        .None => .Some(dest),
+        .Some(code) => trash_fallback(path.clone(), code, seam_gated),
+    }
 }
 
 /// Recursive removal without following symlinks (lstat each entry).
@@ -829,7 +837,7 @@ pub fn main_worktree_path(worktree: str, git: str) -> Option<str> needs { std.sy
     .None
 }
 
-pub fn delete_item(item: Item, family: Vec<Item>, config: ScourConfig, roots: Vec<str>, include_global: bool, fresh_build_days: i64, explicit_older: Option<i64>, git: Option<str>, permanent: bool, mut errors: Vec<ScourErrorEntry>) -> DeleteOutcome needs { scour.Seams, scour.ParentPid, scour.RunningBundleIds, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn delete_item(item: Item, family: Vec<Item>, config: ScourConfig, roots: Vec<str>, include_global: bool, fresh_build_days: i64, explicit_older: Option<i64>, git: Option<str>, permanent: bool, mut errors: Vec<ScourErrorEntry>) -> DeleteOutcome needs { scour.Seams, scour.ParentPid, scour.RunningBundleIds, scour.NativeTrash, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if category_is_report_only(item.category) || item.report_only {
         let reason = "report-only category ${category_id(item.category)}: never deleted by scour (no --apply path exists)"
         errors.push(ScourErrorEntry { path: item.path.clone(), message: reason.clone() })
@@ -1195,7 +1203,7 @@ pub fn run_doctor(json: bool, config_path: str) -> u8 needs { scour.Seams, std.s
     if any_fail { 1u8 } else { 0u8 }
 }
 
-pub fn run_all(args: Vec<str>) -> u8 needs { scour.Seams, scour.ParentPid, scour.RunningBundleIds, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+pub fn run_all(args: Vec<str>) -> u8 needs { scour.Seams, scour.ParentPid, scour.RunningBundleIds, scour.NativeTrash, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let opts = parse_args(args)
     let home = ScourPaths.home()
     let config_path = match opts.config_path.clone() {
@@ -1502,11 +1510,11 @@ priv fn containment_root_family(item: Item, by_path: Map<str, Item>) -> str {
 }
 
 /// Production entry: seam layer is Empty (env overrides ignored).
-/// ParentPid.Native and RunningBundleIds.Native are provided here only
-/// (never in the fixture entry); main deliberately does not list those
-/// services in its needs.
+/// ParentPid.Native, RunningBundleIds.Native, and NativeTrash.System
+/// are provided here only (never in the fixture entry); main
+/// deliberately does not list those services in its needs.
 pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.FsSys, scour.Seams } {
-    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, scour.ParentPid.Native, scour.ObjCRt, scour.RunningBundleIds.Native } {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, scour.ParentPid.Native, scour.ObjCRt, scour.RunningBundleIds.Native, scour.NativeTrash.System } {
         run_all(std.os.args())
     }
 }

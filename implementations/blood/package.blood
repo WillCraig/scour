@@ -3,7 +3,10 @@ Package {
     version: "0.1.0"
     entry: "scour.main"
     ffi: Ffi {
-        symbols: ["getppid", "objc_getClass", "sel_registerName", "objc_msgSend"]
-        macos: Link { frameworks: ["AppKit", "Foundation"] }
+        symbols: ["getppid", "objc_getClass", "sel_registerName", "objc_msgSend", "scour_trash_item"]
+        macos: Link {
+            c_sources: ["src/native_trash.m"]
+            frameworks: ["AppKit", "Foundation"]
+        }
     }
 }
