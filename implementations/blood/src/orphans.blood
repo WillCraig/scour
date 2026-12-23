@@ -173,7 +173,7 @@ pub struct OrphanInventory {
     pub saw_app_directory: bool,
 }
 
-pub fn orphan_build_inventory(home: str, mut running: RunningAppsProvider) -> OrphanInventory needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Process } {
+pub fn orphan_build_inventory(home: str, mut running: RunningAppsProvider) -> OrphanInventory needs { scour.Seams, scour.ParentPid, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Process } {
     let inv = OrphanInventory {
         apps: [],
         running_ids: Set.new(),
@@ -307,8 +307,11 @@ pub fn orphan_build_inventory(home: str, mut running: RunningAppsProvider) -> Or
             // Production: derive running names from the ps table
             // (identity names). Bundle ids are not available from ps;
             // a running app is virtually always also installed (and so
-            // refused by the inventory checks). Fixture builds use the
-            // SCOUR_FAKE_RUNNING_APPS seam above with exact semantics.
+            // refused by the inventory checks). NSWorkspace bundle-id
+            // population is blocked on pkg/objc whole-workspace check
+            // semantics — see the detailed note in runningapps.blood.
+            // Fixture builds use the SCOUR_FAKE_RUNNING_APPS seam above
+            // with exact semantics.
             RunningAppsProvider.load(mut running)
             for proc in running.processes {
                 for n in proc.identity_names {

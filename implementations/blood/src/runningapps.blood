@@ -15,6 +15,55 @@ pub struct AppCheck {
     pub running: bool,
 }
 
+/// Native parent-pid fallback for ancestor exclusion (issue #52).
+///
+/// Blood 0.0.19 std has no `getppid`, so the raw C symbol is reached
+/// through this narrow extern service, wrapped in the safe `ParentPid`
+/// service. Only the production entry provides `ParentPid.Native`;
+/// every other root (fixture binary, unit tests) falls back to the
+/// `ParentPid.Empty` default, which yields None and preserves the
+/// ps-table-only path exactly. The fallback fires only when the ps
+/// table lacks scour's own row, matching the Swift engine.
+extern service Proc {
+    fn getppid() -> i32 = "getppid";
+}
+
+pub service ParentPid default ParentPid.Empty {
+    fn pid() -> Option<i64>;
+}
+
+pub layer ParentPid.Empty: ParentPid {
+    fn pid() -> Option<i64> { .None }
+}
+
+pub layer ParentPid.Native: ParentPid needs { scour.Proc } {
+    fn pid() -> Option<i64> { .Some(scour.Proc.getppid().to_i64()) }
+}
+
+// NSWorkspace bundle-id detection (issue #52 part 2) — probed, not landed:
+// The API shape works. `pkg/objc` `@objc`/`@objc_class` extern ops
+// (NSWorkspace sharedWorkspace -> runningApplications -> count ->
+// objectAtIndex: -> bundleIdentifier -> UTF8String, ids discharged via
+// `end_autoreleased` inside one autorelease pool) linked against AppKit
+// (scour manifest `macos: Link { frameworks: ["AppKit", "Foundation"] }`
+// plus selector/class symbols) returned 118 live bundle ids on this Mac,
+// including a synthetic .app launched for the probe; a `RunningBundleIds`
+// safe service mirroring `ParentPid` above (Empty default, Native only in
+// production `main`) passed scoped `blood check`, all unit tests, builds,
+// and suites 06/10. What blocks landing it here: with `objc` as a fetched
+// external Dep (`allow_ffi: true`), bare `blood check`/`blood lint` in
+// implementations/blood refuses 7 definitions inside pkg/objc's own
+// class_builder.blood (`add_class_method`, `add_method`, `add_method_to`,
+// `ivar_get`, `ivar_ptr`, `ivar_set`, `with_receiver`) because they need
+// `std.Unsafe`, which an external dependency may never hold — no
+// consumer-side knob found fixes that (a root `Grant { via }` needs a
+// >=2-name chain and does not apply to a direct dep; package `batches`
+// do not stop the dep's defs being checked). Until the toolchain lets
+// dep-internal Unsafe defs pass whole-workspace check (or upstream splits
+// class_builder out of the checked surface), orphan inventory
+// `running_ids` stays empty in production (running-name checks still
+// apply) and this file intentionally carries no NSWorkspace code.
+
 /// Running-app detection for per-app Library caches. The snapshot loads
 /// once per provider (fresh instances at deletion time). Any failure to
 /// obtain `ps` output marks the check unknown (callers fail closed).
@@ -29,7 +78,33 @@ pub fn RunningAppsProvider.new() -> RunningAppsProvider {
     RunningAppsProvider { loaded: false, known: false, processes: [] }
 }
 
-pub fn RunningAppsProvider.load(mut p: RunningAppsProvider) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.Process } {
+/// Ancestor-chain exclusion set: own pid plus ps ancestors up to
+/// launchd (cap 64). `fallback_ppid` (the `ParentPid` seam value) is
+/// used only when the ps table lacks our own row — exactly where Swift
+/// fell back to `getppid()` — and the walk then continues through the
+/// ps table from that parent. None (fixture/Empty) is the ps-only path.
+pub fn ancestor_excluded(my_pid: i64, parent_by_pid: Map<i64, i64>, fallback_ppid: Option<i64>) -> Set<i64> {
+    let excluded: Set<i64> = Set.new()
+    let cur = my_pid
+    loop (round: u64 = 0) {
+        if round >= 64u64 { break round }
+        if cur <= 0 || !excluded.insert(cur) { break round }
+        let parent: Option<i64> = match parent_by_pid.lookup(cur) {
+            .Some(pp) => .Some(pp),
+            .None => if cur == my_pid { fallback_ppid } else { .None },
+        }
+        let next = match parent {
+            .Some(n) => n,
+            .None => break round,
+        }
+        if next <= 0 || next == cur { break round }
+        cur = next
+        continue(round + 1)
+    }
+    excluded
+}
+
+pub fn RunningAppsProvider.load(mut p: RunningAppsProvider) needs { scour.Seams, scour.ParentPid, std.sys.Env, std.os.Libc, std.sys.Process } {
     if p.loaded { return }
     p.loaded = true
     let seam_ps = seam_env("SCOUR_PS") ?? ""
@@ -52,29 +127,16 @@ pub fn RunningAppsProvider.load(mut p: RunningAppsProvider) needs { scour.Seams,
         }
     }
     // Exclude our own PID and the ancestor chain up to launchd (cap 64).
-    let excluded: Set<i64> = Set.new()
+    // The getppid fallback is consulted only when the ps table lacks our
+    // own row (Swift parity, issue #52); in fixture/tests ParentPid.Empty
+    // yields None and the ps-only path is unchanged.
     let my_pid = std.os.current_pid().to_i64()
-    let cur = my_pid
-    loop (round: u64 = 0) {
-        if round >= 64u64 { break round }
-        if cur <= 0 || !excluded.insert(cur) { break round }
-        let parent: Option<i64> = match parent_by_pid.lookup(cur) {
-            .Some(pp) => .Some(pp),
-            .None => {
-                // No getppid in Blood 0.0.19 std: the ps table itself
-                // carries the ancestor chain in production. (Swift fell
-                // back to getppid() only when our row was missing.)
-                .None
-            }
-        }
-        let next = match parent {
-            .Some(n) => n,
-            .None => break round,
-        }
-        if next <= 0 || next == cur { break round }
-        cur = next
-        continue(round + 1)
+    let fallback_ppid: Option<i64> = if parent_by_pid.lookup(my_pid).is_none() {
+        scour.ParentPid.pid()
+    } else {
+        .None
     }
+    let excluded = ancestor_excluded(my_pid, parent_by_pid, fallback_ppid)
     let kept: Vec<RunningProcess> = []
     for proc in move parsed {
         let keep = match proc.pid {
@@ -90,7 +152,7 @@ pub fn RunningAppsProvider.load(mut p: RunningAppsProvider) needs { scour.Seams,
 /// mapped names use enumerated tokens over the command line; unknown
 /// names match only process identity (executable basename, `.app`
 /// bundle name, interpreter script name).
-pub fn RunningAppsProvider.check(mut p: RunningAppsProvider, app_name: str) -> AppCheck needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.Process } {
+pub fn RunningAppsProvider.check(mut p: RunningAppsProvider, app_name: str) -> AppCheck needs { scour.Seams, scour.ParentPid, std.sys.Env, std.os.Libc, std.sys.Process } {
     RunningAppsProvider.load(mut p)
     if !p.known { return AppCheck { known: false, running: false } }
     let lower = std.text.lower(app_name)
@@ -127,7 +189,7 @@ pub fn RunningAppsProvider.check(mut p: RunningAppsProvider, app_name: str) -> A
 
 /// Mapping-only variant (browser caches): exact bundle id or mapped
 /// tokens, no broad fallback.
-pub fn RunningAppsProvider.check_mapped(mut p: RunningAppsProvider, name: str) -> AppCheck needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.Process } {
+pub fn RunningAppsProvider.check_mapped(mut p: RunningAppsProvider, name: str) -> AppCheck needs { scour.Seams, scour.ParentPid, std.sys.Env, std.os.Libc, std.sys.Process } {
     RunningAppsProvider.load(mut p)
     if !p.known { return AppCheck { known: false, running: false } }
     let lower = std.text.lower(name)
@@ -414,4 +476,46 @@ test "ps line parse" {
         .None => assert false,
     }
     assert parse_ps_line("   ") == .None
+}
+
+test "ancestor exclusion follows ps chain" {
+    let parents: Map<i64, i64> = Map.new()
+    parents.insert(100i64, 99i64)
+    parents.insert(99i64, 1i64)
+    parents.insert(1i64, 0i64)
+    let ex = ancestor_excluded(100i64, parents, .Some(555i64))
+    assert ex.contains(100i64)
+    assert ex.contains(99i64)
+    assert ex.contains(1i64)
+    assert !ex.contains(555i64)
+}
+
+test "ancestor exclusion getppid fallback when own ps row missing" {
+    let parents: Map<i64, i64> = Map.new()
+    parents.insert(99i64, 1i64)
+    parents.insert(1i64, 0i64)
+    let ex = ancestor_excluded(100i64, parents, .Some(99i64))
+    assert ex.contains(100i64)
+    assert ex.contains(99i64)
+    assert ex.contains(1i64)
+}
+
+test "ancestor exclusion no fallback is ps only" {
+    let parents: Map<i64, i64> = Map.new()
+    parents.insert(99i64, 1i64)
+    let ex = ancestor_excluded(100i64, parents, .None)
+    assert ex.contains(100i64)
+    assert !ex.contains(99i64)
+}
+
+test "parent pid seam empty and native" {
+    provide { scour.ParentPid.Empty } {
+        assert scour.ParentPid.pid().is_none()
+    }
+    provide { scour.ParentPid.Native } {
+        match scour.ParentPid.pid() {
+            .Some(p) => assert p > 0i64,
+            .None => assert false,
+        }
+    }
 }

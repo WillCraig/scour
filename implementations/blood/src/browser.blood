@@ -53,7 +53,7 @@ pub fn browser_running_override() -> Option<Vec<str>> needs { scour.Seams, std.s
 /// process-table mapping (`check_mapped`). Swift additionally consulted
 /// NSWorkspace runningApplications; the ps mapping covers the same
 /// processes (bundle id / helper names) without AppKit.
-pub fn browser_is_running(browser: str, bundle_id: str, mut running: RunningAppsProvider) -> bool needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.Process } {
+pub fn browser_is_running(browser: str, bundle_id: str, mut running: RunningAppsProvider) -> bool needs { scour.Seams, scour.ParentPid, std.sys.Env, std.os.Libc, std.sys.Process } {
     match browser_running_override() {
         .Some(list) => {
             let b = std.text.lower(browser)
