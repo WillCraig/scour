@@ -56,38 +56,59 @@ Doctor attention is presentation of existing `doctor --json` results:
 empty-protected-list and Full Disk Access problems drive the attention
 state; `simulator`/`category-locations` warnings are details-only.
 
-Known v1 gaps vs the retired SwiftUI app: engine runs block the UI
-thread (progress events are parsed from captured stderr afterwards for
-the audit trail, not streamed live), no launch-at-login toggle, no
-completion notifications.
+Engine runs are non-blocking and stream live progress (issue #47): the
+engine subprocess is spawned via `std.sys.spawn_io` and polled from the
+app's tick loop, `--progress` NDJSON events update the window as they
+arrive, and Cancel terminates only the engine subprocess. The audit trail
+is still assembled solely from engine-confirmed events and the final JSON
+summary. Launch-at-login (issue #48) goes through `SMAppService` from the
+installed signed bundle; the toggle reports failures inline instead of
+failing silently. Clean completion notifications (issue #49) use
+`ui.desktop` `Host.notify`: at most one per clean, an "incomplete" notice
+on a non-cancelled partial failure, nothing for a cancelled clean, and a
+failed post never fails the clean (the audit JSONL remains the record).
+The remaining form-factor gap is upstream: Blood 0.0.19 has no status-item
+API (#50). Bundled-app on-screen GUI verification is tracked in
+#41/#47/#48/#49.
 
 ## v2: `implementations/blood/` (current, pure Blood)
 
 The engine is a single Blood package (no C++): CLI + orchestration in
 Blood, walker via `std.os.lstat` (`st_blocks` allocated accounting,
 identical totals to the C++ walker's `ATTR_FILE_ALLOCSIZE` on APFS),
-subprocesses via `std.sys.Process` (git/simctl/ps/tmutil/pmset/lsof/plutil),
-JSON via hand-built writers mirroring the v1 output byte-for-byte, plist
-reading via `plutil -convert xml1` + a small XML scanner, and config via
-a hand parser mirroring the Swift parser's errors exactly (the `toml`
-package was deliberately not adopted). Test seams (`SCOUR_*` env
-overrides, device-id overrides) are a Blood service with two layers:
-production mathes `main` provides the empty layer; the fixture
-entrypoint in `fixture/` provides the env-backed layer (the Blood
-equivalent of Swift's `-DSCOUR_TEST_SEAMS` compile gate).
+subprocesses via `std.sys.Process` (git/simctl/ps/tmutil/pmset/lsof/
+diskutil; plutil only as a plist-parser fallback), JSON via hand-built
+writers mirroring the v1 output byte-for-byte, plist reading via native
+XML/binary parsers (`plist.blood`, #53) with `/usr/bin/plutil` kept as
+last-resort fallback, and config via a hand parser mirroring the Swift
+parser's errors exactly (the `toml` package was deliberately not
+adopted). Cross-volume Trash moves go through `NSFileManager.trashItem`
+via native FFI (#51). Test seams (`SCOUR_*` env overrides, device-id
+overrides) are a Blood service with two layers: production `main`
+provides the empty layer; the fixture entrypoint in `fixture/` provides
+the env-backed layer (the Blood equivalent of Swift's
+`-DSCOUR_TEST_SEAMS` compile gate).
 
 Settled Blood questions from the original plan: process spawning and
-timeouts exist (`std.sys.Process.run_status` with `timeout_ns`);
-there is no `getattrlistbulk` binding (lstat walker instead; parallel
-walker via `std.tasks` is future work — see BENCHMARKS); `statfs`/Mach
-APIs are reached via subprocesses (`df`, `vm_stat`, `sysctl`, `pmset`)
-for `status`/`doctor`.
+timeouts exist (`std.sys.Process.run_status` with `timeout_ns`, and
+`spawn_io` for the app's streaming runs); there is no `getattrlistbulk`
+binding, so the walker uses `std.os.lstat` — directory walking is
+parallelized via `std.tasks` scoped forks at candidate roots (#45) and
+git prewarm runs in one `std.sys.run_batch` at CPU-count width (#46);
+`getattrlistbulk` via FFI remains benchmark-driven future work (see
+BENCHMARKS). `status` probes use native FFI (`statfs`, `sysctl`,
+`mach_host_self`/`host_statistics64`, `getloadavg`, Objective-C
+`NSProcessInfo.thermalState`) with the earlier subprocess paths kept as
+fail-soft fallbacks; volume names/battery still come from `diskutil`/
+`pmset`.
 
 ### Recorded head-to-head (vs retired v1)
 
-See `docs/BENCHMARKS.md` (2026-12-22 section): scan ≈1.4× v1 time,
-≈⅓ peak RSS, faster cold start, larger binary. All 12 contract suites
-pass on both engines (suites were cross-validated during the port).
+See `docs/BENCHMARKS.md` (2026-12-22 section): the initial sequential
+Blood port was ≈1.4× v1 time, ≈⅓ peak RSS, faster cold start, larger
+binary; the post-parallelization warm-cache re-measurement is appended
+there. All 12 contract suites pass on the Blood engine (suites were
+cross-validated during the port).
 
 ## Shared benchmark and verification harness: `bench/`
 

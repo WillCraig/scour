@@ -1,8 +1,8 @@
 # Benchmarks
 
 Baseline timings for scour v1 (Swift + C++ walker), recorded on the Phase 0/1
-fixture workspace. The Blood v2 head-to-head comparison will be appended
-here in Phase 2.
+fixture workspace, followed by the Blood v2 head-to-head and follow-up
+measurements.
 
 ## Machine and method
 
@@ -198,6 +198,11 @@ the SPEC must be amended first:
 
 ## Blood v2 head-to-head (2026-12-22, Phase 2)
 
+> **Historical baseline — initial sequential port.** This section records
+> the first Blood port before the parallel-walker (#45) and parallel
+> git-prewarm (#46) follow-ups; see the post-parallelization section at
+> the end of this file for the current implementation's measurements.
+
 Blood 0.0.19 port in `implementations/blood/` (pure Blood, no C++ walker,
 `std.os.lstat` blocks accounting, sequential walk + sequential git
 prewarm). Same fixture, machine, and harness as above (Apple M1 Max,
@@ -225,11 +230,15 @@ dominate. Known next optimizations, in expected-value order:
 
 1. Parallel walker via `std.tasks` scoped forks (directory-stealing),
    preserving deterministic output ordering (items are path-sorted;
-   error/excluded lists must be merged deterministically).
+   error/excluded lists must be merged deterministically). **Landed:
+   #45 — two-level scoped forks over candidate roots' immediate
+   subdirectories (`scope(max_concurrency = 8)`).**
 2. `getattrlistbulk` via Blood FFI `extern service` if (1) is not enough.
+   **Still benchmark-driven future work.**
 3. Parallel git prewarm via `std.sys.run_batch` (small win here;
    matters more on repo-dense roots, and removes the `status`
-   400 ms-budget flake risk under load).
+   400 ms-budget flake risk under load). **Landed: #46 — one batch at
+   CPU-count width with the sequential path as fail-soft fallback.**
 
 Ergonomics: Blood engine is ~5,900 LOC of `.blood` in a single package
 with zero dependencies (`blood build --release`, no SwiftPM/C++ toolchain
@@ -305,3 +314,65 @@ BENCH_FIXTURE=<medium fixture> BENCH_SCALE=medium BENCH_RUNS=5 \
 ```
 
 and append the `(cold)` rows alongside the warm table above.
+
+## Post-parallelization warm numbers (#45/#46, 2026-12-22)
+
+Follow-ups #45 (parallel walker via `std.tasks` scoped forks at candidate
+roots) and #46 (parallel git prewarm via `std.sys.run_batch`) landed on
+`main` after the Phase 2 head-to-head above. Same machine (Apple M1 Max,
+10 CPU, macOS 27.0.1, arm64), fresh medium fixture (136,400 generated
+files, 2.8 MiB fixture home), release binary 1,413,323 bytes (up from
+1,295,960 B before the follow-ups), hyperfine 2.0.0, 5 warm runs:
+
+```
+BENCH_FIXTURE=<medium fixture> BENCH_SCALE=medium BENCH_RUNS=5 \
+  bash bench/bench.sh <release binary>
+```
+
+| Benchmark | Min | Median | Mean | Runs |
+|---|---|---|---|---|
+| `scour scan --json --include-global-caches` (warm) | 699.6 ms | 925.0 ms | 878.4 ms | 5 |
+| `scour --version` (cold start) | 4.2 ms | 9.8 ms | 12.5 ms | 5 |
+| `du -s` fixture home (baseline) | 323.9 ms | 341.4 ms | 343.0 ms | 5 |
+
+Peak RSS for one full scan (`/usr/bin/time -l`): 11,500,568 bytes
+(~11.0 MiB) — higher than the 5.4 MiB one-scan figure recorded before
+the parallel walker, as expected with eight concurrent subtree workers.
+
+**Machine-load caveat:** this run happened while the machine was heavily
+loaded by concurrent agents (1-minute load average ~240–280 during the
+window, versus ~60 in the earlier follow-up run), so absolute numbers
+are directional only and are not directly comparable to the earlier
+tables. Within this run the scan median is ~2.7× the `du` baseline,
+compared with ~3.4× in the 2026-12-22 hyperfine table above; the
+parallel walker and prewarm are the only engine changes between the
+two. A follow-up run after the 1-minute load dropped is below.
+
+### Quiet-window re-run (2026-12-23T04:54:54Z, same binary/fixture)
+
+The background quiet-window harness waited for the 1-minute load average to
+drop to ≤ 15 and ran the same warm benchmark with **10** runs
+(`BENCH_FIXTURE=<medium fixture> BENCH_SCALE=medium BENCH_RUNS=10 bash
+bench/bench.sh <release binary>`). At start `uptime` was **7.05 / 26.42 /
+140.45**; at finish **6.30 / 25.30 / 138.06** — the 1-minute load was quiet,
+while the 5/15-minute trailing averages still reflected the earlier load
+spike, so treat these as cleaner but not a fully cold-start machine.
+
+| Benchmark | Min | Median | Mean | Runs |
+|---|---|---|---|---|
+| `scour scan --json --include-global-caches` (warm) | 627.8 ms | 767.0 ms | 782.0 ms | 10 |
+| `scour --version` (cold start) | 4.8 ms | 5.3 ms | 5.3 ms | 10 |
+| `du -s` fixture home (baseline) | 285.5 ms | 288.0 ms | 290.3 ms | 10 |
+
+Peak RSS for one full scan: 11,239,424 bytes (~10.7 MiB). Same release binary
+(1,413,323 bytes), fixture (136,400 generated files, 2.8 MiB fixture home),
+hyperfine 2.0.0, warm cache. The scan median is ~2.7× the `du` median here as
+well; absolute times improved versus the heavily loaded run above, consistent
+with a quieter 1-minute window.
+
+Remaining known optimization: `getattrlistbulk` via Blood FFI `extern
+service`, only if the parallel lstat walker is not enough on quiet
+numbers. Regression coverage for the follow-ups is the same 12
+black-box contract suites (all green after them; the runner asserts
+deterministic ordering and exact item/error sets) plus the existing
+git-verdict/command unit tests.
