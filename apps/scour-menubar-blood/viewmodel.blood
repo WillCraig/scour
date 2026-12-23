@@ -235,6 +235,12 @@ pub struct AppState {
     pub progress_current_path: Option<str>,
     pub progress_items_scanned: i64,
     pub progress_bytes_found: u64,
+    // Issue #48: launch-at-login status + last toggle failure (shown
+    // in-window, never silent). Status starts at NotFound (toggle
+    // hidden with the unavailable explanation) until
+    // `state_refresh_login_item` reads the real SMAppService status.
+    pub login_status: LoginItemStatus,
+    pub login_error: Option<str>,
 }
 
 pub fn AppState.new(paths: AppPaths) -> AppState {
@@ -271,6 +277,8 @@ pub fn AppState.new(paths: AppPaths) -> AppState {
         progress_current_path: .None,
         progress_items_scanned: 0i64,
         progress_bytes_found: 0u64,
+        login_status: .NotFound,
+        login_error: .None,
     }
 }
 

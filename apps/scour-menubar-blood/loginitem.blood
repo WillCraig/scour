@@ -1,0 +1,277 @@
+namespace scourmb
+
+// Launch-at-login (issue #48): the Blood counterpart of the retired
+// SwiftUI app's LaunchAtLogin.swift. SMAppService.mainAppService is
+// reached through a narrow C shim (loginitem_mac.m, linked from the
+// manifest's Ffi macos Link) behind the safe `LoginItem` service:
+// `LoginItem.Live` in the app, `LoginItem.Memory` in tests. Only the
+// safe layer is provided at the root in app.blood's main.
+//
+// Registration only has a real effect from an installed app bundle
+// (build-app.sh output). From an unbundled binary SMAppService
+// reports notFound or an error; both are surfaced in the window,
+// never swallowed.
+
+/// Raw SMAppServiceStatus, kept 1:1 with the OS so the UI mapping
+/// below is unit-testable without touching the login-item registry.
+@derive(std.Eq, std.Copy)
+pub enum LoginItemStatus {
+    NotRegistered,
+    Enabled,
+    RequiresApproval,
+    NotFound,
+}
+
+/// Failure returned by a `LoginItem` operation. `message` mirrors the
+/// Swift app's LaunchAtLoginError copy: "Could not enable
+/// launch-at-login: <NSError localizedDescription>".
+@derive(std.Eq, std.Show)
+pub enum LoginItemError {
+    /// SMAppService refused the register/unregister call.
+    Failed { message: str },
+}
+
+/// Pure mapping from the shim's status code (SMAppServiceStatus:
+/// 0 notRegistered, 1 enabled, 2 requiresApproval, 3 notFound; the
+/// shim returns -1 off macOS 13+). Unknown codes collapse to
+/// NotFound, matching Swift's "anything else is unavailable" arm.
+pub fn login_item_status_from_code(code: i64) -> LoginItemStatus {
+    match code {
+        1i64 => .Enabled,
+        2i64 => .RequiresApproval,
+        0i64 => .NotRegistered,
+        _ => .NotFound,
+    }
+}
+
+/// What the window renders for a login-item status.
+pub struct LoginItemProps {
+    pub checked: bool,
+    pub shows_toggle: bool,
+    pub detail: str,
+}
+
+/// UI mapping mirroring the Swift panel: enabled and
+/// requiresApproval both render checked (Swift collapses
+/// requiresApproval into enabled); notRegistered renders unchecked;
+/// notFound hides the toggle behind the unavailable explanation.
+pub fn login_item_props(status: LoginItemStatus) -> LoginItemProps {
+    match status {
+        .Enabled => LoginItemProps { checked: true, shows_toggle: true, detail: "" },
+        .RequiresApproval => LoginItemProps { checked: true, shows_toggle: true, detail: "Registered, but requires approval in System Settings before it can run." },
+        .NotRegistered => LoginItemProps { checked: false, shows_toggle: true, detail: "" },
+        .NotFound => LoginItemProps { checked: false, shows_toggle: false, detail: "App bundle not found by SMAppService; install the built .app to use launch-at-login." },
+    }
+}
+
+/// Low-level SMAppService C shim bindings (loginitem_mac.m).
+pub extern service LoginItemSys {
+    priv fn login_status() -> i64 = "scourmb_login_status"
+    priv fn login_set(mut err: [u8], mut err_len: u64, enable: i32) -> i32 = "scourmb_login_set"
+}
+
+/// Capability-gated launch-at-login service.
+pub service LoginItem {
+    fn status() -> LoginItemStatus
+    /// Registers (on=true) or unregisters (on=false), returning the
+    /// re-read status. Failures fail with the OS's own wording.
+    fn set_enabled(on: bool) -> LoginItemStatus fails { LoginItemError }
+}
+
+/// Live SMAppService provider for `LoginItem`. Requires `LoginItemSys`.
+pub layer LoginItem.Live: LoginItem needs { LoginItemSys } {
+    fn status() -> LoginItemStatus {
+        login_item_status_from_code(LoginItemSys.login_status())
+    }
+
+    fn set_enabled(on: bool) -> LoginItemStatus fails { LoginItemError } {
+        provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new<u8>(1024u64, 0u8)
+            let err_len: u64 = 0u64
+            let rc: i32 = LoginItemSys.login_set(mut buf, mut err_len, if on { 1i32 } else { 0i32 })
+            if rc != 0i32 {
+                let msg: str = if err_len > 0u64 {
+                    let bytes: Vec<u8> = Vec.with_capacity_u8(err_len)
+                    bytes.push_bytes(buf[0u64..err_len])
+                    try { bytes.to_str()? } catch { std.Malformed { .. } => "unknown error" }
+                } else {
+                    "unknown error"
+                }
+                fail .Failed { message: "Could not ${if on { "enable" } else { "disable" }} launch-at-login: ${msg}" }
+            }
+            login_item_status_from_code(LoginItemSys.login_status())
+        }
+    }
+}
+
+priv struct MemoryLoginState {
+    priv status: LoginItemStatus,
+    priv next_error: Option<LoginItemError>,
+    priv set_calls: Vec<bool>,
+}
+
+priv fn empty_memory_login_state() -> MemoryLoginState {
+    MemoryLoginState { status: .NotRegistered, next_error: .None, set_calls: [] }
+}
+
+/// Control and inspection handle paired with `LoginItem.Memory`.
+pub service MemoryLoginItemCtrl {
+    /// Sets the status reported by `LoginItem.status`.
+    fn set_status(status: LoginItemStatus)
+    /// Configures a one-shot error returned by the next `set_enabled` call.
+    fn set_next_error(err: Option<LoginItemError>)
+    /// Returns every valid `set_enabled` argument recorded in this scope.
+    fn set_calls() -> Vec<bool>
+    /// Clears the injected error, recorded calls, and status (back to notRegistered).
+    fn reset()
+}
+
+/// Pure, deterministic `LoginItem` layer for headless tests. Enabling
+/// reports `.Enabled`; disabling reports `.NotRegistered`.
+pub layer LoginItem.Memory: LoginItem, MemoryLoginItemCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryLoginState>> =
+        std.sync.Shared.new_mutex<MemoryLoginState>(empty_memory_login_state())
+
+    fn set_status(status: LoginItemStatus) {
+        std.sync.Shared.with_mutex<MemoryLoginState, ()>(state, |mut st: MemoryLoginState| {
+            st.status = status
+        })
+    }
+
+    fn set_next_error(err: Option<LoginItemError>) {
+        std.sync.Shared.with_mutex<MemoryLoginState, ()>(state, |mut st: MemoryLoginState| {
+            st.next_error = err.clone()
+        })
+    }
+
+    fn set_calls() -> Vec<bool> {
+        std.sync.Shared.with_mutex<MemoryLoginState, Vec<bool>>(state, |mut st: MemoryLoginState| -> Vec<bool> {
+            st.set_calls.clone()
+        })
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<MemoryLoginState, ()>(state, |mut st: MemoryLoginState| {
+            st = empty_memory_login_state()
+        })
+    }
+
+    fn status() -> LoginItemStatus {
+        let current: LoginItemStatus = .NotFound
+        std.sync.Shared.with_mutex<MemoryLoginState, ()>(state, |mut st: MemoryLoginState| {
+            current = st.status
+        })
+        current
+    }
+
+    fn set_enabled(on: bool) -> LoginItemStatus fails { LoginItemError } {
+        let injected: Option<LoginItemError> = .None
+        let result: LoginItemStatus = .NotFound
+        std.sync.Shared.with_mutex<MemoryLoginState, ()>(state, |mut st: MemoryLoginState| {
+            if st.next_error is .Some(_) {
+                injected = std.mem.take(mut st.next_error)
+                return
+            }
+            st.set_calls.push(on)
+            st.status = if on { .Enabled } else { .NotRegistered }
+            result = st.status
+        })
+        if injected is .Some(err) { fail err }
+        result
+    }
+}
+
+/// Re-read the login-item status into state (app startup).
+pub fn state_refresh_login_item(mut s: AppState) needs { LoginItem } {
+    s.login_status = LoginItem.status()
+    s.login_error = .None
+}
+
+/// The Swift view model's `setLaunchAtLogin`: clear the old error,
+/// apply the toggle, and on failure show the message and re-read the
+/// status the OS actually has (never leave the toggle lying).
+pub fn state_set_login_item(mut s: AppState, on: bool) needs { LoginItem } {
+    s.login_error = .None
+    let outcome: Result<LoginItemStatus, str> = try { .Ok(LoginItem.set_enabled(on)?) } catch { LoginItemError.Failed { message } => .Err(message.clone()) }
+    match outcome {
+        .Ok(st) => s.login_status = st,
+        .Err(m) => {
+            s.login_error = .Some(m)
+            s.login_status = LoginItem.status()
+        }
+    }
+}
+
+test "login item status codes map 1:1 (unknown collapses to notFound)" {
+    assert login_item_status_from_code(0i64) == .NotRegistered
+    assert login_item_status_from_code(1i64) == .Enabled
+    assert login_item_status_from_code(2i64) == .RequiresApproval
+    assert login_item_status_from_code(3i64) == .NotFound
+    assert login_item_status_from_code(-1i64) == .NotFound
+    assert login_item_status_from_code(99i64) == .NotFound
+}
+
+test "login item UI props mirror the Swift panel" {
+    let enabled = login_item_props(.Enabled)
+    assert enabled.checked
+    assert enabled.shows_toggle
+    assert enabled.detail.is_empty()
+    // Swift collapses requiresApproval into the checked/enabled arm.
+    let approval = login_item_props(.RequiresApproval)
+    assert approval.checked
+    assert approval.shows_toggle
+    assert approval.detail.contains("System Settings")
+    let off = login_item_props(.NotRegistered)
+    assert !off.checked
+    assert off.shows_toggle
+    assert off.detail.is_empty()
+    // notFound: no toggle, the unavailable explanation instead.
+    let missing = login_item_props(.NotFound)
+    assert !missing.checked
+    assert !missing.shows_toggle
+    assert missing.detail == "App bundle not found by SMAppService; install the built .app to use launch-at-login."
+}
+
+test "login item memory layer toggles and reports failures" {
+    provide { LoginItem.Memory } {
+        assert LoginItem.status() == .NotRegistered
+        assert LoginItem.set_enabled(true)? == .Enabled
+        assert LoginItem.status() == .Enabled
+        assert LoginItem.set_enabled(false)? == .NotRegistered
+        assert MemoryLoginItemCtrl.set_calls() == [true, false]
+        // Injected failure: reported, status unchanged, call not recorded.
+        MemoryLoginItemCtrl.set_next_error(.Some(LoginItemError.Failed { message: "Could not enable launch-at-login: boom" }))
+        let outcome: Result<LoginItemStatus, str> = try { .Ok(LoginItem.set_enabled(true)?) } catch { LoginItemError.Failed { message } => .Err(message.clone()) }
+        match outcome {
+            .Ok(_) => assert false,
+            .Err(m) => assert m == "Could not enable launch-at-login: boom",
+        }
+        assert LoginItem.status() == .NotRegistered
+        assert MemoryLoginItemCtrl.set_calls() == [true, false]
+        MemoryLoginItemCtrl.reset()
+        assert MemoryLoginItemCtrl.set_calls().is_empty()
+        assert LoginItem.status() == .NotRegistered
+    }
+}
+
+test "state login toggle updates state and surfaces failure" {
+    provide { LoginItem.Memory } {
+        let s = AppState.new(AppPaths { support_dir: "/tmp/scourmb-loginitem-test" })
+        state_refresh_login_item(mut s)
+        assert s.login_status == .NotRegistered
+        assert s.login_error.is_none()
+        state_set_login_item(mut s, true)
+        assert s.login_status == .Enabled
+        assert s.login_error.is_none()
+        assert login_item_props(s.login_status).checked
+        // Failure is shown in-window and the toggle re-reads the OS
+        // status instead of pretending the change took effect.
+        MemoryLoginItemCtrl.set_next_error(.Some(LoginItemError.Failed { message: "Could not disable launch-at-login: boom" }))
+        state_set_login_item(mut s, false)
+        assert s.login_status == .Enabled
+        match s.login_error.clone() {
+            .Some(e) => assert e == "Could not disable launch-at-login: boom",
+            .None => assert false,
+        }
+    }
+}
