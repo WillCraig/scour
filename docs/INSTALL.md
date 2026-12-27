@@ -5,7 +5,7 @@ This page covers building scour from source on a Mac and putting the `scour` CLI
 ## Requirements
 
 - macOS 15 or later on Apple Silicon (the Blood engine is macOS-only).
-- The Blood 0.0.19 toolchain: `curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh`, then `blood toolchain install 0.0.19 && blood toolchain default 0.0.19`. Add `$HOME/.blood/bin` to `PATH`.
+- The Blood 0.0.24 toolchain: `curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh`, then `blood toolchain install 0.0.24 && blood toolchain default 0.0.24`. Add `$HOME/.blood/bin` to `PATH`.
 - `git` on `PATH` for git-aware guards (`git-worktree`, `scratch-clone`). `scour doctor` checks this.
 - No sudo is needed to build or install the CLI into your home directory. scour never invokes sudo at runtime either.
 
@@ -77,11 +77,11 @@ apps/scour-menubar-blood/build-app.sh   # release build, bundles the engine help
 open apps/scour-menubar-blood/.build/ScourMenuBar.app
 ```
 
-The default bundle is ad-hoc signed for local use only. There is no Developer ID signing, notarization, or public release pipeline in this slice. For unbundled development, build the app (`blood build` in `apps/scour-menubar-blood/`), point it at a built engine in its Engine path field, or have `scour` on `PATH`. Note: Blood 0.0.19 has no macOS status-item (menu bar) API, so the app is a regular window rather than a menu-bar-extra; the scan → preview → confirm → clean flow and audit history are unchanged.
+The default bundle is ad-hoc signed for local use only. There is no Developer ID signing, notarization, or public release pipeline in this slice. For unbundled development, build the app (`blood build` in `apps/scour-menubar-blood/`), point it at a built engine in its Engine path field, or have `scour` on `PATH`. Note: Blood 0.0.24 has no macOS status-item (menu bar) API, so the app is a regular window rather than a menu-bar-extra; the scan → preview → confirm → clean flow and audit history are unchanged.
 
 ## Local verification and CI
 
-CI runs on GitHub-hosted macOS runners via `.github/workflows/ci.yml` (Blood job). It installs Blood 0.0.19, runs `blood check/test/lint` for the engine, fixture entrypoint, bench tools, contract runner, and menu bar app, builds the production engine plus the fixture-seams entrypoint (`implementations/blood/fixture/`, the Blood equivalent of Swift's `-DSCOUR_TEST_SEAMS` compile gate — production ignores `SCOUR_*` fixture env vars), and runs all black-box contract suites through the Blood `scourtest` runner with `SCOUR_BIN` pointed at the fixture-seams binary. It uses no signing certificates, secrets, releases, or Homebrew publishing.
+CI runs on GitHub-hosted macOS runners via `.github/workflows/ci.yml` (Blood job). It installs Blood 0.0.24, runs `blood check/test/lint` for the engine, fixture entrypoint, bench tools, contract runner, and menu bar app, builds the production engine plus the fixture-seams entrypoint (`implementations/blood/fixture/`, the Blood equivalent of Swift's `-DSCOUR_TEST_SEAMS` compile gate — production ignores `SCOUR_*` fixture env vars), and runs all black-box contract suites through the Blood `scourtest` runner with `SCOUR_BIN` pointed at the fixture-seams binary. It uses no signing certificates, secrets, releases, or Homebrew publishing.
 
 Run the same core checks locally from the repo root:
 

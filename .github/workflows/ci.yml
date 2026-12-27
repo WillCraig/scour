@@ -31,14 +31,14 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Install Blood 0.0.19
+      - name: Install Blood 0.0.24
         run: |
           set -euo pipefail
           curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
           sh install.sh
           export PATH="$HOME/.blood/bin:$PATH"
-          blood toolchain install 0.0.19
-          blood toolchain default 0.0.19
+          blood toolchain install 0.0.24
+          blood toolchain default 0.0.24
           blood --version
 
       - name: Blood check/test/lint (engine + fixture entry + benchtools)
