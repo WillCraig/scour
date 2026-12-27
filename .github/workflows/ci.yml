@@ -71,7 +71,7 @@ jobs:
           SCOUR_BIN: ${{ runner.temp }}/scour-blood-fixture
         run: |
           set -euo pipefail
-          for suite in main 05 06 07 08 09 10; do
+          for suite in main 05 06 07 08 09 10 13; do
             "$RUNNER_TEMP/scourtest" "$suite"
           done
           "$RUNNER_TEMP/scourtest" 11 --production-binary "$RUNNER_TEMP/scour-blood"

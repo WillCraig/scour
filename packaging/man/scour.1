@@ -331,8 +331,39 @@ caches of running apps are refused).
 Per\-app logs in ~/Library/Logs (global scope, opt\-in only).
 .TP
 .B browser\-cache
-Explicit per\-browser cache directories only (global scope); never
-history, cookies, sessions, logins, or bookmarks.
+Explicit per\-browser cache directories only (global scope), plus
+GoogleUpdater CRX/old files, Chrome Crashpad completed reports, and
+non\-current Chrome framework versions; never history, cookies,
+sessions, logins, or bookmarks.
+.TP
+.B app\-support\-caches
+Explicit enumerated Electron cache/log subdirectories under
+~/Library/Application Support (global scope, opt\-in only).
+.TP
+.B dev\-app\-caches
+Enumerated Cursor, Playwright MCP, Zed, and OpenCode caches (global
+scope, opt\-in only).
+.TP
+.B dev\-app\-logs
+Enumerated JetBrains, Cursor agent worker, and Zed logs (global scope,
+opt\-in only).
+.TP
+.B apple\-caches
+Enumerated Help, GeoServices, and CrashReporter cache buckets (global
+scope, opt\-in only; system locations are listed but refused).
+.TP
+.B package\-manager\-purge
+Enumerated Bundler/gem/npm log caches plus report\-only tool\-native
+would\-reclaim entries for pnpm/Corepack/bun/pip/Go/gh/npm (global scope,
+opt\-in only; purge commands are never executed).
+.TP
+.B docker\-desktop
+~/Library/Containers/com.docker.docker/Data (global scope, report\-only;
+never deleted, no privilege escalation).
+.TP
+.B colima
+~/.colima/_lima (global scope, report\-only; never deleted, no
+privilege escalation).
 .TP
 .B trash
 Direct children of ~/.Trash (global scope, opt\-in only). Requires an
@@ -353,7 +384,9 @@ never touched.
 Opt\-in categories are excluded from the default set: they are
 discovered only when named explicitly with
 .B \-\-category
-and global scope is enabled. See
+and global scope is enabled. Docker Desktop and Colima are report\-only
+default categories (listed under global scope, never deleted).
+See
 .I SPEC.md
 for per\-category age defaults and safety rules.
 .SH OPTIMIZE TASKS

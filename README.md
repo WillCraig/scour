@@ -44,6 +44,7 @@ scour/
 - [**Architecture**](docs/ARCHITECTURE.md): how v1 (Swift + C++) and v2 (Blood) are built, plus the shared benchmark and verification harness.
 - [**Roadmap**](docs/ROADMAP.md): phased plan from test harness to v1 baseline to the Blood port and polish.
 - [**Soak note**](docs/SOAK.md): overnight read-only real-tree soak results (#56).
+- [**Mole parity**](docs/MOLE-PARITY.md): epic #70 coverage reconciliation, fresh timings, and skipped/protected/report-only explanations.
 - [**Packaging**](packaging/README.md): Homebrew formula (placeholder until first release), shell completions, man page, and a report-only scheduled-scan example.
 
 ## Safety at a glance

@@ -19,7 +19,7 @@ pub fn browser_locations() -> Vec<BrowserCacheLocation> {
     ]
 }
 
-pub fn browser_find(path: str, home: str) -> Option<BrowserCacheLocation> {
+pub fn browser_find(path: str, home: str) -> Option<BrowserCacheLocation> needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys } {
     let p = ScourPaths.normalize(path)
     for loc in browser_locations() {
         let base = "${home}/${loc.relative_dir}"
@@ -27,7 +27,105 @@ pub fn browser_find(path: str, home: str) -> Option<BrowserCacheLocation> {
             return .Some(loc.clone())
         }
     }
+    // Browser cleanup extension (#67): GoogleUpdater cache/old files and
+    // Chrome crash reports / old framework versions.
+    let updater = "${home}/Library/Application Support/Google/GoogleUpdater"
+    let crx = ScourPaths.normalize("${updater}/crx_cache")
+    if p == crx {
+        return .Some(BrowserCacheLocation { browser: "googleupdater", bundle_id: "com.google.GoogleUpdater", relative_dir: "Library/Application Support/Google/GoogleUpdater/crx_cache" })
+    }
+    if p == ScourPaths.normalize("${updater}/updater.log.old") || p == ScourPaths.normalize("${updater}/updater_history.jsonl.old") {
+        return .Some(BrowserCacheLocation { browser: "googleupdater", bundle_id: "com.google.GoogleUpdater", relative_dir: "Library/Application Support/Google/GoogleUpdater" })
+    }
+    if is_chrome_crash_report_path(p.clone(), home.clone()) {
+        return .Some(BrowserCacheLocation { browser: "chrome", bundle_id: "com.google.Chrome", relative_dir: "Library/Application Support/Google/Chrome/Crashpad/completed" })
+    }
+    if is_chrome_old_version_path(p.clone(), home.clone()) {
+        return .Some(BrowserCacheLocation { browser: "chrome", bundle_id: "com.google.Chrome", relative_dir: "Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions" })
+    }
     .None
+}
+
+/// Installed Google Chrome app path. Fixture builds honor SCOUR_CHROME_APP;
+/// a per-user ~/Applications copy is honored before /Applications so
+/// fixture HOME directories never depend on the real machine's install.
+pub fn chrome_app_path(home: str) -> str needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys } {
+    match seam_env("SCOUR_CHROME_APP") {
+        .Some(v) => if !v.is_empty() { return ScourPaths.normalize(ScourPaths.absolutize(v)) },
+        .None => (),
+    }
+    let home_app = ScourPaths.normalize("${home}/Applications/Google Chrome.app")
+    if ScourPaths.exists(home_app.clone()) { return home_app }
+    // Fixture/test HOME directories are isolated from the host's real
+    // /Applications install; production scans use the real app path.
+    let passwd_home = ScourPaths.normalize(std.sys.home_dir() ?? "")
+    if ScourPaths.normalize(home) != passwd_home {
+        return home_app
+    }
+    "/Applications/Google Chrome.app"
+}
+
+pub fn chrome_versions_dir(app: str) -> str {
+    "${app}/Contents/Frameworks/Google Chrome Framework.framework/Versions"
+}
+
+/// Active Chrome framework version from the Versions/Current symlink.
+/// None = cannot be determined -> callers fail closed.
+pub fn chrome_current_framework_version(app: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let versions = chrome_versions_dir(app.clone())
+    let cur = "${versions}/Current"
+    let target = try { std.sys.Fs.read_link(cur)? } catch { std.sys.IoError { .. } => return .None }
+    let base = ScourPaths.basename(target)
+    if base.is_empty() || base == "/" || base == "Current" { return .None }
+    let dir = ScourPaths.normalize("${versions}/${base}")
+    if ScourPaths.is_directory(dir.clone()) && !ScourPaths.is_symlink(dir) {
+        .Some(base)
+    } else {
+        .None
+    }
+}
+
+/// Chrome old-version safety checks: current version protection, app
+/// bundle not a symlink, and Versions directory writable (no sudo).
+/// Returns Some(reason) when refused.
+pub fn chrome_old_version_refusal(path: str, home: str) -> Option<str> needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
+    let app = chrome_app_path(home)
+    if ScourPaths.is_symlink(app.clone()) {
+        return .Some("Chrome app bundle is a symlink; failing closed")
+    }
+    let current = match chrome_current_framework_version(app.clone()) {
+        .Some(c) => c,
+        .None => return .Some("cannot determine current Chrome framework version from the installed app; failing closed"),
+    }
+    let name = ScourPaths.basename(path.clone())
+    if name == current {
+        return .Some("current Chrome framework version (${name}) is never deleted")
+    }
+    let versions = chrome_versions_dir(app.clone())
+    if ScourPaths.is_symlink(versions.clone()) {
+        return .Some("Chrome framework Versions directory is a symlink; failing closed")
+    }
+    let vs = match ScourPaths.lstat(versions.clone()) {
+        .Some(s) => s,
+        .None => return .Some("Chrome framework Versions directory is missing; failing closed"),
+    }
+    let vmode = std.sys.stat_mode(vs)
+    if (vmode & S_IFMT) != S_IFDIR {
+        return .Some("Chrome framework Versions path is not a directory; failing closed")
+    }
+    if (vmode & 0o222u16) == 0u16 {
+        return .Some("Chrome app bundle is not writable by this user; failing closed (never uses sudo)")
+    }
+    if ScourPaths.is_directory(path.clone()) && !ScourPaths.is_symlink(path.clone()) {
+        // The path must still be a direct non-current version child.
+        let parent = ScourPaths.parent(ScourPaths.normalize(path.clone()))
+        if parent != ScourPaths.normalize(versions) {
+            return .Some("path is not a direct child of Chrome framework Versions; failing closed")
+        }
+        .None
+    } else {
+        .Some("Chrome old version is not a real version directory; failing closed")
+    }
 }
 
 pub fn normalize_browser_name(s: str) -> str {

@@ -29,6 +29,13 @@ pub enum Category {
     Trash,
     Installer,
     OrphanLeftover,
+    AppSupportCaches,
+    DevAppCaches,
+    DevAppLogs,
+    AppleCaches,
+    PackageManagerPurge,
+    DockerDesktop,
+    Colima,
 }
 
 pub fn category_id(c: Category) -> str {
@@ -60,6 +67,13 @@ pub fn category_id(c: Category) -> str {
         .Trash => "trash",
         .Installer => "installer",
         .OrphanLeftover => "orphan-leftover",
+        .AppSupportCaches => "app-support-caches",
+        .DevAppCaches => "dev-app-caches",
+        .DevAppLogs => "dev-app-logs",
+        .AppleCaches => "apple-caches",
+        .PackageManagerPurge => "package-manager-purge",
+        .DockerDesktop => "docker-desktop",
+        .Colima => "colima",
     }
 }
 
@@ -92,6 +106,16 @@ pub fn category_from_id(id: str) -> Option<Category> {
         "trash" => .Some(.Trash),
         "installer" => .Some(.Installer),
         "orphan-leftover" => .Some(.OrphanLeftover),
+        "app-support-caches" => .Some(.AppSupportCaches),
+        "dev-app-caches" => .Some(.DevAppCaches),
+        "dev-app-logs" => .Some(.DevAppLogs),
+        "apple-caches" => .Some(.AppleCaches),
+        "package-manager-purge" => .Some(.PackageManagerPurge),
+        "docker-desktop" => .Some(.DockerDesktop),
+        "colima" => .Some(.Colima),
+        // Accepted aliases for the browser cleanup extension (#67): the
+        // extended checks live on the canonical browser-cache category.
+        "browser-data" | "browser-depth" => .Some(.BrowserCache),
         _ => .None,
     }
 }
@@ -104,6 +128,8 @@ pub fn all_categories() -> Vec<Category> {
         .PythonCache, .Simulator, .IosBackup, .TimeMachineSnapshot, .XctestDevice,
         .DeviceSupport, .GradleCache, .MavenCache, .BunCache, .LibraryCaches,
         .LibraryLogs, .BrowserCache, .Trash, .Installer, .OrphanLeftover,
+        .AppSupportCaches, .DevAppCaches, .DevAppLogs, .AppleCaches,
+        .PackageManagerPurge, .DockerDesktop, .Colima,
     ]
 }
 
@@ -114,6 +140,7 @@ pub fn default_categories() -> Vec<Category> {
         .DerivedData, .Xcresult, .SwiftBuild, .RustTarget, .NodeModules, .NextBuild,
         .GitWorktree, .ScratchClone, .HomebrewCache, .CargoCache, .NpmCache, .PnpmStore,
         .PythonCache, .IosBackup, .TimeMachineSnapshot, .BrowserCache, .Installer,
+        .DockerDesktop, .Colima,
     ]
 }
 
@@ -122,7 +149,9 @@ pub fn category_is_global(c: Category) -> bool {
         .DerivedData | .HomebrewCache | .CargoCache | .NpmCache | .PnpmStore | .PythonCache
         | .IosBackup | .TimeMachineSnapshot | .Simulator | .XctestDevice | .DeviceSupport
         | .GradleCache | .MavenCache | .BunCache | .LibraryCaches | .LibraryLogs
-        | .BrowserCache | .Trash | .Installer | .OrphanLeftover => true,
+        | .BrowserCache | .Trash | .Installer | .OrphanLeftover
+        | .AppSupportCaches | .DevAppCaches | .DevAppLogs | .AppleCaches
+        | .PackageManagerPurge | .DockerDesktop | .Colima => true,
         .Xcresult | .SwiftBuild | .RustTarget | .NodeModules | .NextBuild
         | .GitWorktree | .ScratchClone => false,
     }
@@ -138,7 +167,7 @@ pub fn category_is_repo_deleting(c: Category) -> bool {
 
 pub fn category_is_report_only(c: Category) -> bool {
     match c {
-        .IosBackup | .TimeMachineSnapshot => true,
+        .IosBackup | .TimeMachineSnapshot | .DockerDesktop | .Colima => true,
         _ => false,
     }
 }
@@ -172,6 +201,13 @@ pub fn category_display_reason(c: Category) -> str {
         .Trash => "Trash item older than the explicit --older-than rule threshold",
         .Installer => "installer file (.dmg/.pkg/.iso) older than the age threshold",
         .OrphanLeftover => "orphan leftover of an app absent from /Applications and ~/Applications (never an uninstaller; bundle-id correspondence only)",
+        .AppSupportCaches => "per-app Electron cache/log under Application Support (app not running; cache/log paths only)",
+        .DevAppCaches => "developer-app cache (Cursor/JetBrains/Playwright MCP/Zed/OpenCode; app not running)",
+        .DevAppLogs => "developer-app logs past age threshold (Cursor agent/JetBrains/Zed; app not running)",
+        .AppleCaches => "small Apple cache bucket (Help/GeoServices/CrashReporter)",
+        .PackageManagerPurge => "tool package-manager cache (Bundler/gem/npm logs; tool not running)",
+        .DockerDesktop => "Docker Desktop VM/data footprint (report-only; never auto-deleted; no sudo)",
+        .Colima => "Colima VM data footprint (report-only; never auto-deleted; no sudo)",
     }
 }
 
@@ -187,6 +223,6 @@ test "category ids roundtrip" {
         assert back == .Some(c)
     }
     assert category_from_id("nope") == .None
-    assert all_categories().len() == 27u64
-    assert default_categories().len() == 17u64
+    assert all_categories().len() == 34u64
+    assert default_categories().len() == 19u64
 }

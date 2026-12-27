@@ -17,6 +17,14 @@ pub struct ScourConfig {
     pub device_support_days: i64,
     pub library_caches_days: i64,
     pub library_logs_days: i64,
+    pub app_support_caches_days: i64,
+    pub dev_app_caches_days: i64,
+    pub dev_app_logs_days: i64,
+    pub apple_caches_days: i64,
+    pub package_manager_purge_days: i64,
+    pub docker_desktop_days: i64,
+    pub colima_days: i64,
+    pub browser_cache_days: i64,
     pub disabled_categories: Vec<str>,
 }
 
@@ -34,6 +42,14 @@ pub fn ScourConfig.defaults(home: str) -> ScourConfig {
         device_support_days: 30,
         library_caches_days: 14,
         library_logs_days: 30,
+        app_support_caches_days: 14,
+        dev_app_caches_days: 14,
+        dev_app_logs_days: 30,
+        apple_caches_days: 14,
+        package_manager_purge_days: 14,
+        docker_desktop_days: 14,
+        colima_days: 14,
+        browser_cache_days: 0,
         disabled_categories: [],
     }
 }
@@ -126,6 +142,22 @@ pub fn ScourConfig.apply(move cfg: ScourConfig, text: str, path: str) -> ScourCo
             cfg.library_caches_days = ScourConfig.parse_int(value2, path, key)?
         } else if section == "age" && key == "library_logs_days" {
             cfg.library_logs_days = ScourConfig.parse_int(value2, path, key)?
+        } else if section == "age" && key == "app_support_caches_days" {
+            cfg.app_support_caches_days = ScourConfig.parse_int(value2, path, key)?
+        } else if section == "age" && key == "dev_app_caches_days" {
+            cfg.dev_app_caches_days = ScourConfig.parse_int(value2, path, key)?
+        } else if section == "age" && key == "dev_app_logs_days" {
+            cfg.dev_app_logs_days = ScourConfig.parse_int(value2, path, key)?
+        } else if section == "age" && key == "apple_caches_days" {
+            cfg.apple_caches_days = ScourConfig.parse_int(value2, path, key)?
+        } else if section == "age" && key == "package_manager_purge_days" {
+            cfg.package_manager_purge_days = ScourConfig.parse_int(value2, path, key)?
+        } else if section == "age" && key == "docker_desktop_days" {
+            cfg.docker_desktop_days = ScourConfig.parse_int(value2, path, key)?
+        } else if section == "age" && key == "colima_days" {
+            cfg.colima_days = ScourConfig.parse_int(value2, path, key)?
+        } else if section == "age" && key == "browser_cache_days" {
+            cfg.browser_cache_days = ScourConfig.parse_int(value2, path, key)?
         } else if section == "categories" && key == "disabled" {
             cfg.disabled_categories = ScourConfig.parse_string_array(value2, path)?
         } else {
@@ -243,6 +275,8 @@ test "config defaults" {
     let cfg = ScourConfig.defaults("/home/x")
     assert cfg.roots[0] == "/home/x/Developer"
     assert cfg.fresh_build_days == 1
+    assert cfg.app_support_caches_days == 14
+    assert cfg.browser_cache_days == 0
 }
 
 test "strip comment respects strings" {
