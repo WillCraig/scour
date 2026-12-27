@@ -1,0 +1,522 @@
+namespace scourtest
+
+// Contract tests for epic #70 (Mole parity): issues #64-#69 on fixtures only.
+
+pub struct Fixture13 {
+    pub binary: str,
+    pub dir: str,
+    pub home: str,
+    pub config: str,
+    pub ps_script: str,
+    pub ps_state: str,
+    pub sim_script: str,
+    pub sim_out: str,
+    pub tool_bin: str,
+    pub tool_marker: str,
+}
+
+pub fn fx13_p(fx: Fixture13, rel: str) -> str {
+    "${fx.home}/${rel}"
+}
+
+pub fn fx13_old_file(path: str, content: str, when: i64) -> str needs { std.os.Libc, std.sys.Fs } {
+    write_bytes_h(path.clone(), content, .Some(when))
+}
+
+pub fn fx13_join_lines(lines: Vec<str>) -> str {
+    let out = ""
+    for l in lines {
+        out.push(l.clone())
+        out.push("\n")
+    }
+    out
+}
+
+pub fn fx13_run(fx: Fixture13, args: Vec<str>, ps_lines: Vec<str>, extra_env: Vec<(str, str)>, mut state: CheckState) -> (RunResult, Option<std.json.Value>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    write_text_h(fx.ps_state.clone(), fx13_join_lines(ps_lines.clone()))
+    let tool_path = "${fx.tool_bin}:${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}"
+    let env: Vec<(str, str)> = [
+        ("HOME", fx.home.clone()),
+        ("PATH", tool_path.clone()),
+        ("SCOUR_PS", fx.ps_script.clone()),
+        ("SCOUR_FAKE_PS_STATE", fx.ps_state.clone()),
+        ("SCOUR_SIMCTL", fx.sim_script.clone()),
+        ("SCOUR_FAKE_SIMCTL_OUT", fx.sim_out.clone()),
+        ("SCOUR_TOOL_MARKER", fx.tool_marker.clone()),
+        ("SCOUR_TMUTIL", "/usr/bin/true"),
+        ("SCOUR_FAKE_TMUTIL_OUTPUT", ""),
+    ]
+    let env_all = env.clone()
+    for (k, v) in extra_env { env_all.push((k.clone(), v.clone())) }
+    let cmd_args: Vec<str> = []
+    for a in args.clone() { cmd_args.push(a.clone()) }
+    if !args.is_empty() && (args[0] == "scan" || args[0] == "clean" || args[0] == "doctor") {
+        let has_config = false
+        for a in args.clone() {
+            if a == "--config" || a.starts_with("--config=") { has_config = true }
+        }
+        if !has_config {
+            cmd_args.push("--config")
+            cmd_args.push(fx.config.clone())
+        }
+    }
+    let r = run_binary(fx.binary.clone(), cmd_args.clone(), env_all, "", 120.0)
+    let data: Option<std.json.Value> = .None
+    if (r.exit_code == 0 || r.exit_code == 1) && r.stdout.trim().starts_with("{") {
+        data = parse_dom(r.stdout.clone())
+    }
+    (r, data)
+}
+
+pub fn fx13_build(binary: str) -> Fixture13 needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let dir = temp_dir_h("scour-13-mole-parity-")
+    let home = "${dir}/home"
+    let config = "${dir}/config.toml"
+    let ps_script = "${dir}/fake-ps"
+    let ps_state = "${dir}/ps-state.txt"
+    let sim_script = "${dir}/fake-simctl"
+    let sim_out = "${dir}/sim-out.json"
+    let tool_bin = "${dir}/tool-bin"
+    let tool_marker = "${dir}/tool-invoked.marker"
+    mkdir_all_h("${home}/Developer")
+    mkdir_all_h(tool_bin.clone())
+    write_text_h(config.clone(), "roots = [\"~/Developer\"]\ninclude_global_caches = false\nprotected = [\n  \"~/Library/Application Support/Discord/Code Cache\",\n  \"~/Library/Application Support/CrashReporter/Protected.plist\",\n  \"~/Library/Application Support/Google/GoogleUpdater/updater.log.old\",\n  \"~/.gem/ruby/3.3.0/specs\",\n]\n\n[age]\nbrowser_cache_days = 14\n")
+    write_text_h(ps_script.clone(), "#!/bin/sh\ncat \"$$SCOUR_FAKE_PS_STATE\"\n")
+    chmod755_h(ps_script.clone())
+    write_text_h(sim_script.clone(), "#!/bin/sh\ncat \"$$SCOUR_FAKE_SIMCTL_OUT\"\n")
+    chmod755_h(sim_script.clone())
+    for name in ["pnpm", "corepack", "bun", "pip", "go", "gh", "npm", "gem", "bundle"] {
+        let p = "${tool_bin}/${name}"
+        write_text_h(p.clone(), "#!/bin/sh\necho \"$$0 $$*\" >> \"$$SCOUR_TOOL_MARKER\"\nexit 0\n")
+        chmod755_h(p.clone())
+    }
+    let now = std.time.wall_ns() / 1000000000i64
+    let old = now - 40i64 * 86400i64
+    let recent = now - 2i64 * 86400i64
+
+    // #64 Application Support Electron caches/logs
+    fx13_old_file("${home}/Library/Application Support/Slack/Cache/data.bin", "slack-cache", old)
+    fx13_old_file("${home}/Library/Application Support/Slack/Code Cache/data.bin", "slack-code", old)
+    fx13_old_file("${home}/Library/Application Support/Slack/IndexedDB/data.bin", "slack-state-decoy", old)
+    fx13_old_file("${home}/Library/Application Support/Discord/Cache/data.bin", "discord-cache", old)
+    fx13_old_file("${home}/Library/Application Support/Discord/Code Cache/data.bin", "discord-protected", old)
+    fx13_old_file("${home}/Library/Application Support/Discord/GPUCache/data.bin", "discord-recent", recent)
+    touch_tree_h("${home}/Library/Application Support/Slack/Cache", old)
+    touch_tree_h("${home}/Library/Application Support/Slack/Code Cache", old)
+    touch_tree_h("${home}/Library/Application Support/Slack/IndexedDB", old)
+    touch_tree_h("${home}/Library/Application Support/Discord/Cache", old)
+    touch_tree_h("${home}/Library/Application Support/Discord/Code Cache", old)
+    touch_tree_h("${home}/Library/Application Support/Discord/GPUCache", recent)
+    let notion_target = "${dir}/outside-notion-cache"
+    fx13_old_file("${notion_target}/data.bin", "outside", old)
+    mkdir_all_h("${home}/Library/Application Support/Notion")
+    let _sl_notion = try { std.os.symlink(notion_target.clone(), "${home}/Library/Application Support/Notion/Cache")?; true } catch { std.os.Errno { .. } => false }
+
+    // #65 dev app caches/logs
+    fx13_old_file("${home}/Library/Application Support/Cursor/Cache/data.bin", "cursor-cache", old)
+    fx13_old_file("${home}/Library/Application Support/Cursor/CachedData/data.bin", "cursor-recent", recent)
+    fx13_old_file("${home}/Library/Caches/Cursor/data.bin", "cursor-caches-root", old)
+    fx13_old_file("${home}/Library/Application Support/Cursor/User/globalStorage/anysphere.cursor-agent-worker/worker.log", "cursor-log", old)
+    fx13_old_file("${home}/Library/Application Support/Cursor/User/globalStorage/anysphere.cursor-agent-worker/notes.txt", "cursor-decoy", old)
+    fx13_old_file("${home}/Library/Logs/JetBrains/IntelliJIdea2026.2/idea.log", "jb-log", old)
+    fx13_old_file("${home}/Library/Logs/JetBrains/Toolbox/toolbox.log", "toolbox-log", old)
+    fx13_old_file("${home}/Library/Caches/ms-playwright-mcp/mcp-chrome-abc/Default/Cache/data.bin", "pw-cache", old)
+    fx13_old_file("${home}/Library/Caches/ms-playwright-mcp/mcp-chrome-abc/Default/Code Cache/data.bin", "pw-code", old)
+    fx13_old_file("${home}/Library/Caches/ms-playwright-mcp/mcp-chrome-abc/Default/IndexedDB/data.bin", "pw-decoy", old)
+    fx13_old_file("${home}/Library/Application Support/Zed/node/cache/_cacache/data.bin", "zed-cache", old)
+    fx13_old_file("${home}/Library/Application Support/Zed/config/data.bin", "zed-config-decoy", old)
+    fx13_old_file("${home}/Library/Logs/Zed/zed.log", "zed-log", old)
+    fx13_old_file("${home}/.cache/opencode/bin/opencode", "opencode-bin", old)
+    fx13_old_file("${home}/.cache/opencode/models.json", "opencode-models", old)
+    fx13_old_file("${home}/.cache/opencode/secret.txt", "opencode-decoy", old)
+    touch_tree_h("${home}/Library/Application Support/Cursor/Cache", old)
+    touch_tree_h("${home}/Library/Application Support/Cursor/CachedData", recent)
+    touch_tree_h("${home}/Library/Caches/Cursor", old)
+    touch_tree_h("${home}/Library/Application Support/Cursor/User/globalStorage/anysphere.cursor-agent-worker", old)
+    touch_tree_h("${home}/Library/Logs/JetBrains", old)
+    touch_tree_h("${home}/Library/Caches/ms-playwright-mcp", old)
+    touch_tree_h("${home}/Library/Application Support/Zed", old)
+    touch_tree_h("${home}/Library/Logs/Zed", old)
+    touch_tree_h("${home}/.cache/opencode", old)
+
+    // #66 Apple cache buckets
+    fx13_old_file("${home}/Library/Caches/com.apple.helpd/Generated/help.dat", "help", old)
+    fx13_old_file("${home}/Library/Caches/GeoServices/tiles/tile.dat", "geo", old)
+    fx13_old_file("${home}/Library/Application Support/CrashReporter/App_1.plist", "crash1", old)
+    fx13_old_file("${home}/Library/Application Support/CrashReporter/App_2.plist", "crash2", recent)
+    fx13_old_file("${home}/Library/Application Support/CrashReporter/Protected.plist", "crash-protected", old)
+    fx13_old_file("${home}/Library/Application Support/CrashReporter/notes.txt", "crash-decoy", old)
+    mkdir_all_h("${home}/Library/Application Support/CrashReporter")
+    let _sl_crash = try { std.os.symlink("${home}/Library/Application Support/CrashReporter/App_1.plist", "${home}/Library/Application Support/CrashReporter/Link.plist")?; true } catch { std.os.Errno { .. } => false }
+    fx13_old_file("${home}/Library/Logs/CrashReporter/crash.ips", "crashlog", old)
+    touch_tree_h("${home}/Library/Caches/com.apple.helpd", old)
+    touch_tree_h("${home}/Library/Caches/GeoServices", old)
+    touch_tree_h("${home}/Library/Application Support/CrashReporter", old)
+    touch_tree_h("${home}/Library/Application Support/CrashReporter/App_2.plist", recent)
+    touch_tree_h("${home}/Library/Logs/CrashReporter", old)
+
+    // #67 browser extension
+    let gu = "${home}/Library/Application Support/Google/GoogleUpdater"
+    fx13_old_file("${gu}/crx_cache/blob.crx", "crx", old)
+    fx13_old_file("${gu}/updater_history.jsonl.old", "history", old)
+    fx13_old_file("${gu}/updater.log.old", "protected-updater-log", old)
+    touch_tree_h("${gu}/crx_cache", old)
+    let cp = "${home}/Library/Application Support/Google/Chrome/Crashpad/completed"
+    fx13_old_file("${cp}/old.dmp", "dmp-old", old)
+    fx13_old_file("${cp}/new.dmp", "dmp-new", recent)
+    fx13_old_file("${cp}/notes.txt", "dmp-decoy", old)
+    mkdir_all_h(cp.clone())
+    let _sl_dmp = try { std.os.symlink("${cp}/old.dmp", "${cp}/Link.dmp")?; true } catch { std.os.Errno { .. } => false }
+    touch_tree_h("${gu}", old)
+    touch_tree_h("${home}/Library/Application Support/Google/Chrome/Crashpad", old)
+    touch_tree_h("${cp}/new.dmp", recent)
+    let versions = "${home}/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions"
+    fx13_old_file("${versions}/159.0.8154.113/Google Chrome Framework", "current-version", old)
+    fx13_old_file("${versions}/159.0.8154.108/Google Chrome Framework", "old-version", old)
+    touch_tree_h("${versions}/159.0.8154.113", old)
+    touch_tree_h("${versions}/159.0.8154.108", old)
+    let _sl_cur = try { std.os.symlink("159.0.8154.113", "${versions}/Current")?; true } catch { std.os.Errno { .. } => false }
+    touch_tree_h("${home}/Applications/Google Chrome.app", old)
+
+    // #68 package manager purge reporting
+    fx13_old_file("${home}/.bundle/cache/compact_index/index.dat", "bundler-cache", old)
+    fx13_old_file("${home}/.gem/specs/spec.dat", "gem-spec", old)
+    fx13_old_file("${home}/.gem/ruby/3.3.0/cache/pkg.gem", "gem-pkg", old)
+    fx13_old_file("${home}/.gem/ruby/3.3.0/specs/spec.dat", "gem-protected", old)
+    fx13_old_file("${home}/.npm/_logs/2026-12-01.log", "npm-log", old)
+    fx13_old_file("${home}/.npm/_logs/notes.txt", "npm-decoy", old)
+    touch_tree_h("${home}/.bundle/cache", old)
+    touch_tree_h("${home}/.gem", old)
+    touch_tree_h("${home}/.npm/_logs", old)
+
+    // #69 report-only Docker / Colima + simulator review
+    fx13_old_file("${home}/Library/Containers/com.docker.docker/Data/data.bin", "docker-data", old)
+    touch_tree_h("${home}/Library/Containers/com.docker.docker/Data", old)
+    fx13_old_file("${home}/.colima/_lima/vm.img", "colima-data", old)
+    touch_tree_h("${home}/.colima/_lima", old)
+    for udid in ["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"] {
+        fx13_old_file("${home}/Library/Developer/CoreSimulator/Devices/${udid}/data.bin", "sim-device", old)
+        touch_tree_h("${home}/Library/Developer/CoreSimulator/Devices/${udid}", old)
+    }
+    write_text_h(sim_out.clone(), "{\"devices\": {\"com.apple.CoreSimulator.SimRuntime.iOS-17-0\": [{\"udid\": \"11111111-1111-1111-1111-111111111111\", \"state\": \"Shutdown\", \"name\": \"OldShutdown\", \"runtime\": \"com.apple.CoreSimulator.SimRuntime.iOS-17-0\", \"lastUsedAt\": \"2026-01-01T00:00:00Z\"}, {\"udid\": \"22222222-2222-2222-2222-222222222222\", \"state\": \"Booted\", \"name\": \"RunningPhone\", \"runtime\": \"com.apple.CoreSimulator.SimRuntime.iOS-17-0\", \"lastUsedAt\": \"2026-01-01T00:00:00Z\"}]}}")
+    Fixture13 { binary: binary.clone(), dir: dir.clone(), home: home.clone(), config: config.clone(), ps_script: ps_script.clone(), ps_state: ps_state.clone(), sim_script: sim_script.clone(), sim_out: sim_out.clone(), tool_bin: tool_bin.clone(), tool_marker: tool_marker.clone() }
+}
+
+pub fn fx13_by_suffix(items: Vec<std.json.Value>, suffix: str) -> Option<std.json.Value> {
+    let suf = if suffix.starts_with("/private/tmp/") { "/${suffix["/private/".len()..suffix.len()]}" } else { suffix.clone() }
+    for it in items {
+        let raw = item_str(it.clone(), "path")
+        let p = if raw.starts_with("/private/tmp/") { "/${raw["/private/".len()..raw.len()]}" } else { raw.clone() }
+        if p == suf || p.ends_with(suf) { return .Some(it.clone()) }
+    }
+    .None
+}
+
+pub fn fx13_expect(mut state: CheckState, items: Vec<std.json.Value>, suffix: str, safe: bool, label: str) needs { std.sys.Stdio } {
+    match fx13_by_suffix(items.clone(), suffix.clone()) {
+        .Some(it) => {
+            check(mut state, true, "${label}: item present (${suffix})", "")
+            check(mut state, item_safe(it.clone()) == safe, "${label}: safe is ${if safe { "true" } else { "false" }} (${suffix})", "got safe=${item_safe(it.clone())} reason=${item_reason(it.clone())}")
+        }
+        .None => check(mut state, false, "${label}: item present (${suffix})", ""),
+    }
+}
+
+pub fn fx13_absent(mut state: CheckState, items: Vec<std.json.Value>, suffix: str, label: str) needs { std.sys.Stdio } {
+    check(mut state, fx13_by_suffix(items.clone(), suffix.clone()).is_none(), "${label}: absent (${suffix})", "")
+}
+
+pub fn fx13_schema(mut state: CheckState, data: Option<std.json.Value>, label: str) needs { std.sys.Stdio } {
+    let d = match data { .Some(v) => v, .None => { check(mut state, false, "${label}: JSON present", ""); return } }
+    let items = items_list_of(d.clone())
+    let total: u64 = 0
+    let rec: u64 = 0
+    let skip: u64 = 0
+    let cats: Map<str, (i64, u64)> = Map.new()
+    for it in items.clone() {
+        if dom_get(it.clone(), "contained_by").is_none() {
+            let b = dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64
+            total = total + b
+            if item_safe(it.clone()) { rec = rec + b } else { skip = skip + b }
+            let c = item_str(it.clone(), "category")
+            match cats.lookup(c.clone()) {
+                .Some(e) => cats.insert(c.clone(), (e.0 + 1, e.1 + b)),
+                .None => cats.insert(c.clone(), (1i64, b)),
+            }
+        }
+    }
+    let summ = dom_get_or_null(d.clone(), "summary")
+    check(mut state, dom_u64(dom_get_or_null(summ.clone(), "total_bytes")) == .Some(total), "${label}: total_bytes reconciles", "")
+    check(mut state, dom_u64(dom_get_or_null(summ.clone(), "reclaimable_bytes")) == .Some(rec), "${label}: reclaimable_bytes reconciles", "")
+    check(mut state, dom_u64(dom_get_or_null(summ.clone(), "skipped_bytes")) == .Some(skip), "${label}: skipped_bytes reconciles", "")
+    check(mut state, rec + skip == total, "${label}: reclaimable + skipped == total", "")
+    let by_cat = dom_get_or_null(summ.clone(), "by_category")
+    for c in cats.keys_view() {
+        let e = cats.lookup(c.clone()) ?? (0i64, 0u64)
+        let got = dom_get_or_null(by_cat.clone(), c.clone())
+        check(mut state, dom_i64(dom_get_or_null(got.clone(), "item_count")) == .Some(e.0) && dom_u64(dom_get_or_null(got.clone(), "bytes")) == .Some(e.1), "${label}: by_category[${c}] reconciles", "")
+    }
+}
+
+pub fn run_suite13(binary: str, keep_fixtures: bool) -> u8 needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock } {
+    let state = CheckState.new()
+    print_line("binary: ${binary}")
+    let fx = fx13_build(binary.clone())
+    let idle: Vec<str> = ["/usr/bin/unrelatedd --serve"]
+    let all_new = "app-support-caches,dev-app-caches,dev-app-logs,apple-caches,package-manager-purge"
+    let all_ro = "docker-desktop,colima"
+
+    print_line("== #70 double opt-in gating: new categories absent from confined scans ==")
+    let (r, confined) = fx13_run(fx.clone(), ["scan", "--json", "--category", "${all_new},browser-cache,${all_ro}"], idle.clone(), [], mut state)
+    check(mut state, r.exit_code == 0 && confined.is_some(), "confined category scan exits 0", "rc=${r.exit_code} err=${r.stderr}")
+    match confined.clone() {
+        .Some(d) => {
+            let its = items_list_of(d.clone())
+            for suf in ["Library/Application Support/Slack/Cache", "Library/Application Support/Cursor/Cache", "Library/Application Support/Cursor/User/globalStorage/anysphere.cursor-agent-worker/worker.log", "Library/Caches/com.apple.helpd", "Library/Application Support/Google/GoogleUpdater/crx_cache", "Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/159.0.8154.108", ".bundle/cache/compact_index", "Library/Containers/com.docker.docker/Data", ".colima/_lima", "Library/Developer/CoreSimulator/Devices/11111111-1111-1111-1111-111111111111"] {
+                fx13_absent(mut state, its.clone(), suf.clone(), "confined")
+            }
+        }
+        .None => (),
+    }
+
+    print_line("== #70 config disabled categories honored even under explicit --category ==")
+    let disabled_cfg = "${fx.dir}/disabled.toml"
+    write_text_h(disabled_cfg.clone(), "roots = [\"~/Developer\"]\ninclude_global_caches = false\nprotected = []\n[categories]\ndisabled = [\"app-support-caches\", \"docker-desktop\"]\n")
+    let (r, disd) = fx13_run(fx.clone(), ["scan", "--json", "--include-global-caches", "--category", "app-support-caches,docker-desktop", "--config", disabled_cfg.clone()], idle.clone(), [], mut state)
+    check(mut state, r.exit_code == 0 && disd.is_some(), "disabled category scan exits 0", "rc=${r.exit_code}")
+    match disd.clone() {
+        .Some(d) => {
+            let its = items_list_of(d.clone())
+            check(mut state, its.is_empty(), "disabled categories discover no items", "got ${its.len()}")
+        }
+        .None => (),
+    }
+
+    print_line("== #64-#69 global opt-in scan verdicts ==")
+    let (r, data) = fx13_run(fx.clone(), ["scan", "--json", "--include-global-caches", "--category", "${all_new},browser-cache,${all_ro},simulator"], idle.clone(), [], mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "global parity scan exits 0", "rc=${r.exit_code} err=${r.stderr}")
+    match data.clone() {
+        .Some(d) => {
+            fx13_schema(mut state, .Some(d.clone()), "global parity scan")
+            let items = items_list_of(d.clone())
+
+            // #64
+            fx13_expect(mut state, items.clone(), "Library/Application Support/Slack/Cache", true, "#64 Slack Cache")
+            fx13_expect(mut state, items.clone(), "Library/Application Support/Slack/Code Cache", true, "#64 Slack Code Cache")
+            fx13_absent(mut state, items.clone(), "Library/Application Support/Slack/IndexedDB", "#64 state decoy")
+            fx13_expect(mut state, items.clone(), "Library/Application Support/Discord/Cache", true, "#64 Discord Cache")
+            fx13_expect(mut state, items.clone(), "Library/Application Support/Discord/Code Cache", false, "#64 Discord protected")
+            fx13_expect(mut state, items.clone(), "Library/Application Support/Discord/GPUCache", false, "#64 Discord recent")
+            fx13_expect(mut state, items.clone(), "Library/Application Support/Notion/Cache", false, "#64 Notion symlink")
+            match fx13_by_suffix(items.clone(), "Library/Application Support/Discord/GPUCache") {
+                .Some(it) => check(mut state, item_str(it.clone(), "category") == "app-support-caches" && std.text.lower(item_reason(it.clone())).contains("too recent"), "#64 recent reason/category", item_reason(it.clone())),
+                .None => (),
+            }
+
+            // #65
+            fx13_expect(mut state, items.clone(), "Library/Application Support/Cursor/Cache", true, "#65 Cursor Cache")
+            fx13_expect(mut state, items.clone(), "Library/Application Support/Cursor/CachedData", false, "#65 Cursor recent")
+            fx13_expect(mut state, items.clone(), "Library/Caches/Cursor", true, "#65 Cursor caches root")
+            fx13_expect(mut state, items.clone(), "anysphere.cursor-agent-worker/worker.log", true, "#65 Cursor agent log")
+            fx13_absent(mut state, items.clone(), "anysphere.cursor-agent-worker/notes.txt", "#65 cursor log decoy")
+            fx13_expect(mut state, items.clone(), "Library/Logs/JetBrains/IntelliJIdea2026.2", true, "#65 JetBrains IDE logs")
+            fx13_expect(mut state, items.clone(), "Library/Logs/JetBrains/Toolbox", true, "#65 JetBrains Toolbox logs")
+            fx13_expect(mut state, items.clone(), "ms-playwright-mcp/mcp-chrome-abc/Default/Cache", true, "#65 Playwright MCP Cache")
+            fx13_expect(mut state, items.clone(), "ms-playwright-mcp/mcp-chrome-abc/Default/Code Cache", true, "#65 Playwright MCP Code Cache")
+            fx13_absent(mut state, items.clone(), "ms-playwright-mcp/mcp-chrome-abc/Default/IndexedDB", "#65 playwright profile decoy")
+            fx13_expect(mut state, items.clone(), "Library/Application Support/Zed/node/cache/_cacache", true, "#65 Zed npm cache")
+            fx13_absent(mut state, items.clone(), "Library/Application Support/Zed/config", "#65 Zed config decoy")
+            fx13_expect(mut state, items.clone(), "Library/Logs/Zed", true, "#65 Zed logs")
+            fx13_expect(mut state, items.clone(), ".cache/opencode/bin", true, "#65 OpenCode bin")
+            fx13_expect(mut state, items.clone(), ".cache/opencode/models.json", true, "#65 OpenCode models.json")
+            fx13_absent(mut state, items.clone(), ".cache/opencode/secret.txt", "#65 OpenCode decoy")
+            match fx13_by_suffix(items.clone(), "anysphere.cursor-agent-worker/worker.log") {
+                .Some(it) => check(mut state, item_str(it.clone(), "category") == "dev-app-logs", "#65 cursor agent log category dev-app-logs", item_str(it.clone(), "category")),
+                .None => (),
+            }
+
+            // #66
+            fx13_expect(mut state, items.clone(), "Library/Caches/com.apple.helpd", true, "#66 Help cache")
+            fx13_expect(mut state, items.clone(), "Library/Caches/GeoServices", true, "#66 GeoServices")
+            fx13_expect(mut state, items.clone(), "Library/Application Support/CrashReporter/App_1.plist", true, "#66 CrashReporter plist")
+            fx13_expect(mut state, items.clone(), "Library/Application Support/CrashReporter/App_2.plist", false, "#66 CrashReporter recent")
+            fx13_expect(mut state, items.clone(), "Library/Application Support/CrashReporter/Protected.plist", false, "#66 CrashReporter protected")
+            fx13_expect(mut state, items.clone(), "Library/Application Support/CrashReporter/Link.plist", false, "#66 CrashReporter symlink")
+            fx13_absent(mut state, items.clone(), "Library/Application Support/CrashReporter/notes.txt", "#66 CrashReporter decoy")
+            fx13_expect(mut state, items.clone(), "Library/Logs/CrashReporter/crash.ips", true, "#66 CrashReporter logs")
+
+            // #67
+            fx13_expect(mut state, items.clone(), "GoogleUpdater/crx_cache", true, "#67 GoogleUpdater crx_cache")
+            fx13_expect(mut state, items.clone(), "GoogleUpdater/updater_history.jsonl.old", true, "#67 GoogleUpdater old history")
+            fx13_expect(mut state, items.clone(), "GoogleUpdater/updater.log.old", false, "#67 GoogleUpdater protected old log")
+            fx13_expect(mut state, items.clone(), "Google/Chrome/Crashpad/completed/old.dmp", true, "#67 Chrome crash report")
+            fx13_expect(mut state, items.clone(), "Google/Chrome/Crashpad/completed/new.dmp", false, "#67 Chrome recent crash report")
+            fx13_expect(mut state, items.clone(), "Google/Chrome/Crashpad/completed/Link.dmp", false, "#67 Chrome symlink crash report")
+            fx13_absent(mut state, items.clone(), "Google/Chrome/Crashpad/completed/notes.txt", "#67 crash decoy")
+            fx13_expect(mut state, items.clone(), "Versions/159.0.8154.108", true, "#67 Chrome old version")
+            fx13_absent(mut state, items.clone(), "Versions/159.0.8154.113", "#67 Chrome current version never listed")
+            match fx13_by_suffix(items.clone(), "GoogleUpdater/crx_cache") {
+                .Some(it) => check(mut state, item_str(it.clone(), "category") == "browser-cache" && item_str(it.clone(), "browser") == "googleupdater", "#67 updater item browser field", ""),
+                .None => (),
+            }
+
+            // #68
+            fx13_expect(mut state, items.clone(), ".bundle/cache/compact_index", true, "#68 Bundler cache")
+            fx13_expect(mut state, items.clone(), ".gem/specs", true, "#68 gem spec cache")
+            fx13_expect(mut state, items.clone(), ".gem/ruby/3.3.0/cache", true, "#68 gem package cache")
+            fx13_expect(mut state, items.clone(), ".gem/ruby/3.3.0/specs", false, "#68 gem protected")
+            fx13_expect(mut state, items.clone(), ".npm/_logs/2026-12-01.log", true, "#68 npm log")
+            fx13_absent(mut state, items.clone(), ".npm/_logs/notes.txt", "#68 npm log decoy")
+            let ros = dom_get_or_null(d.clone(), "report_only_summary")
+            let pmp = dom_get_or_null(ros.clone(), "package_manager_purge")
+            let tools = dom_get_or_null(pmp.clone(), "tools")
+            let found_tools: Set<str> = Set.new()
+            for t in dom_list(tools.clone()) ?? [] {
+                found_tools.insert(item_str(t.clone(), "tool"))
+                check(mut state, item_str(t.clone(), "would_reclaim") == "unknown", "#68 tool would_reclaim unknown", item_str(t.clone(), "tool"))
+            }
+            for tool in ["pnpm", "corepack", "bun", "pip", "go", "gh", "npm"] {
+                check(mut state, found_tools.contains(tool), "#68 tool-native entry present: ${tool}", "")
+            }
+            for tool in dom_list(tools.clone()) ?? [] {
+                check(mut state, dom_bool(dom_get_or_null(tool.clone(), "would_reclaim_known")) == .Some(false), "#68 would_reclaim_known false", "")
+                check(mut state, dom_bool(dom_get_or_null(tool.clone(), "executed")) == .Some(false), "#68 executed false", "")
+            }
+
+            // #69
+            fx13_expect(mut state, items.clone(), "Library/Containers/com.docker.docker/Data", false, "#69 Docker Desktop report-only")
+            fx13_expect(mut state, items.clone(), ".colima/_lima", false, "#69 Colima report-only")
+            match fx13_by_suffix(items.clone(), "Library/Containers/com.docker.docker/Data") {
+                .Some(it) => {
+                    check(mut state, item_str(it.clone(), "category") == "docker-desktop" && dom_bool(dom_get_or_null(it.clone(), "report_only")) == .Some(true), "#69 Docker report_only true/category", "")
+                    check(mut state, std.text.lower(item_reason(it.clone())).contains("report-only"), "#69 Docker reason report-only", item_reason(it.clone()))
+                }
+                .None => (),
+            }
+            let ros2 = dom_get_or_null(d.clone(), "report_only_summary")
+            let docker_ro = dom_get_or_null(ros2.clone(), "docker_desktop")
+            let colima_ro = dom_get_or_null(ros2.clone(), "colima")
+            check(mut state, (dom_u64(dom_get_or_null(docker_ro.clone(), "total_bytes")) ?? 0u64) > 0u64 && dom_i64(dom_get_or_null(docker_ro.clone(), "item_count")) == .Some(1i64), "#69 docker_desktop report_only_summary", "")
+            check(mut state, (dom_u64(dom_get_or_null(colima_ro.clone(), "total_bytes")) ?? 0u64) > 0u64 && dom_i64(dom_get_or_null(colima_ro.clone(), "item_count")) == .Some(1i64), "#69 colima report_only_summary", "")
+            let sim_sum = dom_get_or_null(ros2.clone(), "simulator")
+            let sim_items = items_in_category(items.clone(), "simulator")
+            let sim_expected: u64 = 0
+            for it in sim_items.clone() { sim_expected = sim_expected + (dom_u64(dom_get_or_null(it.clone(), "bytes")) ?? 0u64) }
+            check(mut state, dom_i64(dom_get_or_null(sim_sum.clone(), "device_count")) == .Some(sim_items.len().to_i64()), "#69 simulator device_count matches items", "")
+            check(mut state, dom_u64(dom_get_or_null(sim_sum.clone(), "total_bytes")) == .Some(sim_expected), "#69 simulator total_bytes matches items", "")
+            check(mut state, sim_items.len() == 2u64, "#69 simulator fixture devices listed", "got ${sim_items.len()}")
+        }
+        .None => (),
+    }
+
+    print_line("== #70 running-app refusals (Slack/Cursor/JetBrains/Zed/OpenCode/Chrome/npm) ==")
+    let running_cases: Vec<(str, Vec<str>, str)> = [
+        ("Slack running", ["/Applications/Slack.app/Contents/MacOS/Slack"], "Library/Application Support/Slack/Cache"),
+        ("Cursor running", ["/Applications/Cursor.app/Contents/MacOS/Cursor"], "Library/Application Support/Cursor/Cache"),
+        ("Cursor running agent log", ["/Applications/Cursor.app/Contents/MacOS/Cursor"], "anysphere.cursor-agent-worker/worker.log"),
+        ("JetBrains running", ["/Applications/IntelliJ IDEA.app/Contents/MacOS/idea"], "Library/Logs/JetBrains/IntelliJIdea2026.2"),
+        ("Zed running cache", ["/Applications/Zed.app/Contents/MacOS/zed"], "Library/Application Support/Zed/node/cache/_cacache"),
+        ("Zed running logs", ["/Applications/Zed.app/Contents/MacOS/zed"], "Library/Logs/Zed"),
+        ("OpenCode running", ["/Applications/OpenCode.app/Contents/MacOS/opencode"], ".cache/opencode/bin"),
+        ("Chrome running Playwright", ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"], "ms-playwright-mcp/mcp-chrome-abc/Default/Cache"),
+        ("Chrome running crash", ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"], "Google/Chrome/Crashpad/completed/old.dmp"),
+        ("Chrome running old version", ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"], "Versions/159.0.8154.108"),
+        ("npm running log", ["/opt/homebrew/bin/npm install"], ".npm/_logs/2026-12-01.log"),
+    ]
+    for (label, ps, suffix) in running_cases {
+        let (r, data) = fx13_run(fx.clone(), ["scan", "--json", "--include-global-caches", "--category", "${all_new},browser-cache"], ps.clone(), [], mut state)
+        check(mut state, r.exit_code == 0 && data.is_some(), "${label}: scan exits 0", "rc=${r.exit_code} err=${r.stderr}")
+        match data {
+            .Some(d) => match fx13_by_suffix(items_list_of(d.clone()), suffix.clone()) {
+                .Some(it) => {
+                    check(mut state, !item_safe(it.clone()), "${label}: ${suffix} refused", "")
+                    check(mut state, std.text.lower(item_reason(it.clone())).contains("running"), "${label}: reason says running", item_reason(it.clone()))
+                }
+                .None => check(mut state, false, "${label}: ${suffix} present and refused", ""),
+            },
+            .None => (),
+        }
+    }
+
+    print_line("== #67 current-version and unwritable app fail closed ==")
+    let versions = fx13_p(fx.clone(), "Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions")
+    let _un = try { std.os.unlink("${versions}/Current")?; true } catch { std.os.Errno { .. } => false }
+    let (r, data) = fx13_run(fx.clone(), ["scan", "--json", "--include-global-caches", "--category", "browser-cache"], idle.clone(), [], mut state)
+    match data {
+        .Some(d) => match fx13_by_suffix(items_list_of(d.clone()), "Versions/159.0.8154.108") {
+            .Some(it) => check(mut state, !item_safe(it.clone()) && std.text.lower(item_reason(it.clone())).contains("current"), "#67 unknown current version fails closed", item_reason(it.clone())),
+            .None => check(mut state, false, "#67 old version listed when current unknown", ""),
+        },
+        .None => check(mut state, false, "#67 unknown-current scan JSON", ""),
+    }
+    let _sl_cur2 = try { std.os.symlink("159.0.8154.113", "${versions}/Current")?; true } catch { std.os.Errno { .. } => false }
+    let _chmod_ro = chmod_mode_h(versions.clone(), 365u32)
+    let (r, data) = fx13_run(fx.clone(), ["scan", "--json", "--include-global-caches", "--category", "browser-cache"], idle.clone(), [], mut state)
+    match data {
+        .Some(d) => match fx13_by_suffix(items_list_of(d.clone()), "Versions/159.0.8154.108") {
+            .Some(it) => check(mut state, !item_safe(it.clone()) && std.text.lower(item_reason(it.clone())).contains("not writable"), "#67 unwritable app bundle fails closed", item_reason(it.clone())),
+            .None => check(mut state, false, "#67 old version listed when unwritable", ""),
+        },
+        .None => check(mut state, false, "#67 unwritable scan JSON", ""),
+    }
+    let _chmod_rw = chmod_mode_h(versions.clone(), 493u32)
+
+    print_line("== #68 dry-run zero mutation: no tool-native purge command invoked ==")
+    let (r, dry) = fx13_run(fx.clone(), ["clean", "--json", "--include-global-caches", "--category", "package-manager-purge"], idle.clone(), [], mut state)
+    check(mut state, r.exit_code == 0 && dry.is_some(), "#68 dry-run clean exits 0", "rc=${r.exit_code} err=${r.stderr}")
+    check(mut state, !exists_lp(fx.tool_marker.clone()), "#68 dry-run invoked no tool commands", "")
+    check(mut state, exists_lp(fx13_p(fx.clone(), ".bundle/cache/compact_index/index.dat")), "#68 dry-run kept Bundler cache", "")
+    match dry.clone() {
+        .Some(d) => check(mut state, dom_str(dom_get_or_null(d.clone(), "mode")) == .Some("dry-run") && dom_i64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(0i64), "#68 dry-run mode/freed 0", ""),
+        .None => (),
+    }
+
+    print_line("== #69 report-only apply refusal + targeted deletion of safe new-category item ==")
+    let docker_path = fx13_p(fx.clone(), "Library/Containers/com.docker.docker/Data")
+    let (r, dapply) = fx13_run(fx.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "docker-desktop,colima", "--path", docker_path.clone()], idle.clone(), [], mut state)
+    check(mut state, r.exit_code == 1, "#69 report-only path selection apply exits 1", "rc=${r.exit_code}")
+    check(mut state, exists_lp("${docker_path}/data.bin"), "#69 Docker Desktop data survives apply", "")
+    let (r, dapply2) = fx13_run(fx.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "docker-desktop,colima"], idle.clone(), [], mut state)
+    check(mut state, r.exit_code == 0, "#69 report-only category apply exits 0", "rc=${r.exit_code}")
+    check(mut state, exists_lp("${docker_path}/data.bin") && exists_lp(fx13_p(fx.clone(), ".colima/_lima/vm.img")), "#69 Docker and Colima survive category apply", "")
+    match dapply2.clone() {
+        .Some(d) => {
+            for it in items_list_of(d.clone()) {
+                if item_str(it.clone(), "category") == "docker-desktop" || item_str(it.clone(), "category") == "colima" {
+                    check(mut state, item_deleted(it.clone()) == .Some(false) && !item_safe(it.clone()), "#69 report-only item deleted=false safe=false: ${item_str(it.clone(), "category")}", "")
+                }
+            }
+        }
+        .None => (),
+    }
+    let slack_cache = fx13_p(fx.clone(), "Library/Application Support/Slack/Cache")
+    let (r, dslack) = fx13_run(fx.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "app-support-caches", "--path", slack_cache.clone()], idle.clone(), [], mut state)
+    check(mut state, r.exit_code == 0, "#64 safe Slack Cache targeted apply exits 0", "rc=${r.exit_code} err=${r.stderr}")
+    check(mut state, !exists_lp(slack_cache.clone()), "#64 Slack Cache deleted on explicit safe path", "")
+    check(mut state, exists_lp(fx13_p(fx.clone(), "Library/Application Support/Slack/IndexedDB/data.bin")), "#64 Slack IndexedDB state untouched", "")
+    match dslack.clone() {
+        .Some(d) => {
+            match fx13_by_suffix(items_list_of(d.clone()), "Library/Application Support/Slack/Cache") {
+                .Some(it) => check(mut state, item_deleted(it.clone()) == .Some(true), "#64 Slack Cache deleted flag true", ""),
+                .None => check(mut state, false, "#64 Slack Cache item present", ""),
+            }
+            check(mut state, dom_u64(dom_get_or_null(dom_get_or_null(d.clone(), "summary"), "freed_bytes")) == .Some(counted_deleted_sum_main(items_list_of(d.clone()))), "#64 freed credits deleted item", "")
+        }
+        .None => (),
+    }
+    let pmp_path = fx13_p(fx.clone(), ".bundle/cache/compact_index")
+    let (r, dpmp) = fx13_run(fx.clone(), ["clean", "--json", "--apply", "--permanent", "--include-global-caches", "--category", "package-manager-purge", "--path", pmp_path.clone()], idle.clone(), [], mut state)
+    check(mut state, r.exit_code == 0 && !exists_lp(pmp_path.clone()), "#68 sized Bundler item deletes without invoking tool", "")
+    check(mut state, !exists_lp(fx.tool_marker.clone()), "#68 apply invoked no tool-native purge command", "")
+
+    print_line("== human dry-run output mentions report-only/review and would-reclaim ==")
+    let (r, _) = fx13_run(fx.clone(), ["clean", "--include-global-caches", "--category", "docker-desktop,colima,package-manager-purge"], idle.clone(), [], mut state)
+    check(mut state, r.exit_code == 0 && r.stdout.contains("report-only") && r.stdout.contains("would-reclaim"), "human output documents report-only and would-reclaim", r.stdout)
+
+    if keep_fixtures {
+        print_line("fixtures kept: ${fx.dir}")
+    } else {
+        remove_entry_h(fx.dir.clone())
+    }
+    finish(mut state, "MOLE PARITY CONTRACT TESTS FAILED:", "MOLE PARITY CONTRACT TESTS PASSED")
+}

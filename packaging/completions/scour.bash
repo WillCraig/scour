@@ -30,7 +30,7 @@ _scour() {
         esac
     done
 
-    local categories="derived-data xcresult swift-build rust-target node-modules next-build git-worktree scratch-clone homebrew-cache cargo-cache npm-cache pnpm-store python-cache simulator ios-backup time-machine-snapshot xctest-device device-support gradle-cache maven-cache bun-cache library-caches library-logs browser-cache trash installer orphan-leftover"
+    local categories="derived-data xcresult swift-build rust-target node-modules next-build git-worktree scratch-clone homebrew-cache cargo-cache npm-cache pnpm-store python-cache simulator ios-backup time-machine-snapshot xctest-device device-support gradle-cache maven-cache bun-cache library-caches library-logs browser-cache trash installer orphan-leftover app-support-caches dev-app-caches dev-app-logs apple-caches package-manager-purge docker-desktop colima"
     local tasks="flush-dns rebuild-launch-services clear-font-caches reset-quicklook-cache clear-icon-cache"
 
     # --category=<partial-id> form.

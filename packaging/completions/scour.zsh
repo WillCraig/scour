@@ -35,7 +35,7 @@ _scour() {
           _arguments \
             '--json[Emit schema_version 1 JSON on stdout]' \
             '--progress[Emit NDJSON progress events on stderr]' \
-            '--category=[Comma-separated category ids]:category:_values "category" derived-data xcresult swift-build rust-target node-modules next-build git-worktree scratch-clone homebrew-cache cargo-cache npm-cache pnpm-store python-cache simulator ios-backup time-machine-snapshot xctest-device device-support gradle-cache maven-cache bun-cache library-caches library-logs browser-cache trash installer orphan-leftover' \
+            '--category=[Comma-separated category ids]:category:_values "category" derived-data xcresult swift-build rust-target node-modules next-build git-worktree scratch-clone homebrew-cache cargo-cache npm-cache pnpm-store python-cache simulator ios-backup time-machine-snapshot xctest-device device-support gradle-cache maven-cache bun-cache library-caches library-logs browser-cache trash installer orphan-leftover app-support-caches dev-app-caches dev-app-logs apple-caches package-manager-purge docker-desktop colima' \
             '--older-than=[Only consider items at least N days old (0 = no filter)]:days:' \
             '--root=[Root to scan for project-local artifacts (repeatable)]:directory:_files -/' \
             '--include-global-caches[Also scan known cache/DerivedData locations outside the named roots]' \
@@ -52,7 +52,7 @@ _scour() {
             '--progress[Emit NDJSON progress events on stderr]' \
             '--selection-file=[JSON selection file (schema_version 1, paths/categories)]:file:_files' \
             '--path=[One explicitly selected path (repeatable)]:path:_files' \
-            '--category=[Comma-separated category ids]:category:_values "category" derived-data xcresult swift-build rust-target node-modules next-build git-worktree scratch-clone homebrew-cache cargo-cache npm-cache pnpm-store python-cache simulator ios-backup time-machine-snapshot xctest-device device-support gradle-cache maven-cache bun-cache library-caches library-logs browser-cache trash installer orphan-leftover' \
+            '--category=[Comma-separated category ids]:category:_values "category" derived-data xcresult swift-build rust-target node-modules next-build git-worktree scratch-clone homebrew-cache cargo-cache npm-cache pnpm-store python-cache simulator ios-backup time-machine-snapshot xctest-device device-support gradle-cache maven-cache bun-cache library-caches library-logs browser-cache trash installer orphan-leftover app-support-caches dev-app-caches dev-app-logs apple-caches package-manager-purge docker-desktop colima' \
             '--older-than=[Only consider items at least N days old (0 = no filter)]:days:' \
             '--root=[Root to scan for project-local artifacts (repeatable)]:directory:_files -/' \
             '--include-global-caches[Also scan known cache/DerivedData locations outside the named roots]' \

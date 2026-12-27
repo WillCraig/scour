@@ -27,7 +27,7 @@ complete -c scour -n '__fish_seen_subcommand_from scan clean analyze doctor opti
 
 # scan/clean flags (--apply/--permanent/selection are clean-only, below).
 complete -c scour -n '__fish_seen_subcommand_from scan clean' -l progress -d 'Emit NDJSON progress events on stderr'
-complete -c scour -n '__fish_seen_subcommand_from scan clean' -l category -r -f -a 'derived-data xcresult swift-build rust-target node-modules next-build git-worktree scratch-clone homebrew-cache cargo-cache npm-cache pnpm-store python-cache simulator ios-backup time-machine-snapshot xctest-device device-support gradle-cache maven-cache bun-cache library-caches library-logs browser-cache trash installer orphan-leftover' -d 'Comma-separated category ids'
+complete -c scour -n '__fish_seen_subcommand_from scan clean' -l category -r -f -a 'derived-data xcresult swift-build rust-target node-modules next-build git-worktree scratch-clone homebrew-cache cargo-cache npm-cache pnpm-store python-cache simulator ios-backup time-machine-snapshot xctest-device device-support gradle-cache maven-cache bun-cache library-caches library-logs browser-cache trash installer orphan-leftover app-support-caches dev-app-caches dev-app-logs apple-caches package-manager-purge docker-desktop colima' -d 'Comma-separated category ids'
 complete -c scour -n '__fish_seen_subcommand_from scan clean' -l older-than -r -f -d 'Only consider items at least N days old (0 = no filter)'
 complete -c scour -n '__fish_seen_subcommand_from scan clean' -l root -r -d 'Root to scan for project-local artifacts (repeatable)'
 complete -c scour -n '__fish_seen_subcommand_from scan clean' -l include-global-caches -d 'Also scan known cache/DerivedData locations outside the named roots'

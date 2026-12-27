@@ -121,6 +121,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys,
             "10" | "running-app-mapping" | "contract-tests-10-running-app-mapping" => run_suite10(binary.clone(), keep),
             "11" | "mount-guard" | "contract-tests-11-mount-guard" => run_suite11(binary.clone(), production_binary(cli_production.clone()), keep),
             "12" | "git-tracked" | "contract-tests-12-git-tracked" => run_suite12(binary.clone(), production_binary(cli_production.clone()), keep),
+            "13" | "mole-parity" | "contract-tests-13-mole-parity" => run_suite13(binary.clone(), keep),
             "main" | "contract-tests" => run_suitemain(binary.clone(), keep),
             _ => {
                 print_err_line("error: unknown suite '${suite}'")

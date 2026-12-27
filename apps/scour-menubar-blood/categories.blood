@@ -8,12 +8,15 @@ pub const TRASH_ID: str = "trash"
 pub fn catalog_default_ids() -> Vec<str> {
     ["derived-data", "xcresult", "swift-build", "rust-target", "node-modules", "next-build",
      "git-worktree", "scratch-clone", "homebrew-cache", "cargo-cache", "npm-cache", "pnpm-store",
-     "python-cache", "ios-backup", "time-machine-snapshot", "browser-cache", "installer"]
+     "python-cache", "ios-backup", "time-machine-snapshot", "browser-cache", "installer",
+     "docker-desktop", "colima"]
 }
 
 pub fn catalog_v11_ids() -> Vec<str> {
     ["simulator", "xctest-device", "device-support", "gradle-cache",
-     "maven-cache", "bun-cache", "library-caches", "library-logs"]
+     "maven-cache", "bun-cache", "library-caches", "library-logs",
+     "app-support-caches", "dev-app-caches", "dev-app-logs", "apple-caches",
+     "package-manager-purge"]
 }
 
 pub fn catalog_explicit_opt_in_ids() -> Vec<str> {
@@ -23,7 +26,7 @@ pub fn catalog_explicit_opt_in_ids() -> Vec<str> {
 }
 
 pub fn catalog_report_only_ids() -> Vec<str> {
-    ["ios-backup", "time-machine-snapshot"]
+    ["ios-backup", "time-machine-snapshot", "docker-desktop", "colima"]
 }
 
 pub fn catalog_all_ids() -> Vec<str> {
@@ -33,6 +36,8 @@ pub fn catalog_all_ids() -> Vec<str> {
         "python-cache", "simulator", "xctest-device", "device-support", "gradle-cache",
         "maven-cache", "bun-cache", "library-caches", "library-logs", "orphan-leftover",
         "browser-cache", "trash", "installer", "ios-backup", "time-machine-snapshot",
+        "app-support-caches", "dev-app-caches", "dev-app-logs", "apple-caches",
+        "package-manager-purge", "docker-desktop", "colima",
     ]
 }
 
@@ -65,12 +70,20 @@ pub fn catalog_label(id: str) -> str {
         "installer" => "Installer leftovers (.dmg/.pkg/.iso)",
         "ios-backup" => "iOS device backups (report-only)",
         "time-machine-snapshot" => "Time Machine local snapshots (report-only)",
+        "app-support-caches" => "Application Support Electron caches/logs",
+        "dev-app-caches" => "Developer app caches",
+        "dev-app-logs" => "Developer app logs",
+        "apple-caches" => "Small Apple caches (Help/Maps/CrashReporter)",
+        "package-manager-purge" => "Package-manager cache purge report",
+        "docker-desktop" => "Docker Desktop data (report-only)",
+        "colima" => "Colima VM data (report-only)",
         _ => id.clone(),
     }
 }
 
 pub fn catalog_is_report_only(id: str) -> bool {
     id == "ios-backup" || id == "time-machine-snapshot"
+        || id == "docker-desktop" || id == "colima"
 }
 
 pub fn catalog_is_global(id: str) -> bool {
@@ -78,7 +91,9 @@ pub fn catalog_is_global(id: str) -> bool {
         "derived-data" | "homebrew-cache" | "cargo-cache" | "npm-cache" | "pnpm-store" | "python-cache"
         | "ios-backup" | "time-machine-snapshot" | "simulator" | "xctest-device" | "device-support"
         | "gradle-cache" | "maven-cache" | "bun-cache" | "library-caches" | "library-logs"
-        | "browser-cache" | "trash" | "installer" | "orphan-leftover" => true,
+        | "browser-cache" | "trash" | "installer" | "orphan-leftover"
+        | "app-support-caches" | "dev-app-caches" | "dev-app-logs" | "apple-caches"
+        | "package-manager-purge" | "docker-desktop" | "colima" => true,
         _ => false,
     }
 }

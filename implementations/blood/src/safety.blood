@@ -28,6 +28,10 @@ pub fn SafetyEvaluator.new(home: str, move roots: Vec<str>, move protected_paths
         "${home}/Library/Caches",
         "${home}/Library/Application Support/MobileSync",
         "${home}/Library/Logs",
+        "${home}/Library/Application Support",
+        "${home}/Library/Application Support/Google",
+        "${home}/Library/Application Support/CrashReporter",
+        "${home}/Library/Logs/CrashReporter",
         "${home}/.cargo",
         "${home}/.npm",
         "${home}/Library/pnpm",
@@ -35,6 +39,13 @@ pub fn SafetyEvaluator.new(home: str, move roots: Vec<str>, move protected_paths
         "${home}/.gradle",
         "${home}/.m2",
         "${home}/.bun",
+        "${home}/.bundle",
+        "${home}/.gem",
+        "${home}/Library/Containers/com.docker.docker",
+        "${home}/.colima",
+        "/Library/Logs/CrashReporter",
+        "/Applications/Google Chrome.app",
+        "${home}/Applications/Google Chrome.app",
     ]
     for d in scratch_dirs { bases.push(d.clone()) }
     SafetyEvaluator {
@@ -316,6 +327,8 @@ pub fn SafetyEvaluator.evaluate(mut ev: SafetyEvaluator, path: str, category: Ca
         match category {
             .IosBackup => return (false, "report-only (${base_reason}): iOS backups are never auto-deleted; to remove, delete in Finder or run `rm -rf \"${p}\"` (not executed by scour)"),
             .TimeMachineSnapshot => return (false, "report-only (${base_reason}): Time Machine snapshots are never thinned by scour; to thin, run `sudo tmutil thinlocalsnapshots / 1000000000 4` or `sudo tmutil deletelocalsnapshots <snapshot_date>` (not executed by scour; requires privilege, so scour only reports)"),
+            .DockerDesktop => return (false, "report-only (${base_reason}): Docker Desktop data is never auto-cleaned; deletion is a separate future decision (no sudo; nothing executed by scour)"),
+            .Colima => return (false, "report-only (${base_reason}): Colima VM data is never auto-cleaned; deletion is a separate future decision (no sudo; nothing executed by scour)"),
             _ => return (false, "report-only (${base_reason}): never auto-deleted"),
         }
     }
@@ -330,6 +343,12 @@ pub fn SafetyEvaluator.evaluate(mut ev: SafetyEvaluator, path: str, category: Ca
         }
         if browser_is_running(loc.browser.clone(), loc.bundle_id.clone(), mut ev.running_apps) {
             return (false, "browser ${loc.browser} is running; cache not touched")
+        }
+        if is_chrome_old_version_path(p.clone(), ev.home.clone()) {
+            match chrome_old_version_refusal(p.clone(), ev.home.clone()) {
+                .Some(reason) => return (false, reason),
+                .None => (),
+            }
         }
     }
     if category == .Trash {
@@ -445,6 +464,26 @@ pub fn SafetyEvaluator.evaluate(mut ev: SafetyEvaluator, path: str, category: Ca
             }
             if check.running {
                 return (false, "app appears to be running (${base_name}); its cache is refused")
+            }
+        }
+        .AppSupportCaches | .DevAppCaches | .DevAppLogs | .AppleCaches | .PackageManagerPurge => {
+            let owner = match parity_owner_for(p.clone(), ev.home.clone(), category) {
+                .Some(o) => o,
+                .None => return (false, "path is not on the explicit enumerated ${category_id(category)} list; failing closed"),
+            }
+            let check = RunningAppsProvider.check(mut ev.running_apps, owner.clone())
+            if !check.known {
+                return (false, "running-app check failed for ${owner}; failing closed")
+            }
+            if check.running {
+                return (false, "app appears to be running (${owner}); its cache/log is refused")
+            }
+            if category == .AppleCaches {
+                // /Library/Logs/CrashReporter is system-owned; scour never
+                // uses sudo, so anything outside $HOME is listed but refused.
+                if !p.starts_with("${ev.home}/") {
+                    return (false, "system CrashReporter location requires privilege and scour never uses sudo; left untouched")
+                }
             }
         }
         _ => (),

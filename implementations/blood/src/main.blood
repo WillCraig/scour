@@ -57,10 +57,15 @@ freed) unless --permanent is given; discovery is confined to the named roots unl
 --include-global-caches is given; protected paths, dirty/unpushed git state,
 git-tracked paths, symlinks, and unknown-age items are never deleted. Analyze is read-only and
 confined to its target path: it never follows symlinks or crosses mounts.
-v1.1 categories (simulator, xctest-device, device-support, gradle-cache,
-maven-cache, bun-cache, library-caches, library-logs) are opt-in only:
-explicit --category plus --include-global-caches, Shutdown/recency checks
-for simulators, running-app refusal for Library caches.
+v1.1/Mole-parity opt-in categories (simulator, xctest-device, device-support,
+gradle-cache, maven-cache, bun-cache, library-caches, library-logs,
+app-support-caches, dev-app-caches, dev-app-logs, apple-caches,
+package-manager-purge) are opt-in only: explicit --category plus
+--include-global-caches, Shutdown/recency checks for simulators,
+running-app refusal for app caches/logs. docker-desktop and colima are
+report-only (never deleted; never elevates privileges). browser-cache also covers
+GoogleUpdater old files/CRX cache, Chrome old framework versions, and
+Chrome Crashpad reports under the existing guards.
 See docs/SPEC.md.
 "#
 
@@ -352,6 +357,14 @@ pub fn age_threshold(category: Category, explicit: Option<i64>, config: ScourCon
         .DeviceSupport => config.device_support_days,
         .LibraryCaches => config.library_caches_days,
         .LibraryLogs => config.library_logs_days,
+        .AppSupportCaches => config.app_support_caches_days,
+        .DevAppCaches => config.dev_app_caches_days,
+        .DevAppLogs => config.dev_app_logs_days,
+        .AppleCaches => config.apple_caches_days,
+        .PackageManagerPurge => config.package_manager_purge_days,
+        .DockerDesktop => config.docker_desktop_days,
+        .Colima => config.colima_days,
+        .BrowserCache => config.browser_cache_days,
         .Installer => INSTALLER_DEFAULT_DAYS,
         _ => 0,
     }
@@ -446,11 +459,44 @@ pub fn collect_items(roots: Vec<str>, enabled: Vec<Category>, config: ScourConfi
         Discovery.scan_known_item(mut discovery, "${home}/.gradle/caches", .GradleCache, enabled.clone())
         Discovery.scan_known_item(mut discovery, "${home}/.m2/repository", .MavenCache, enabled.clone())
         Discovery.scan_known_item(mut discovery, "${home}/.bun/install/cache", .BunCache, enabled.clone())
-        Discovery.scan_library_children(mut discovery, "${home}/Library/Caches", .LibraryCaches, enabled.clone(), ["Homebrew", "pip"], false)
-        Discovery.scan_library_children(mut discovery, "${home}/Library/Logs", .LibraryLogs, enabled.clone(), [], true)
+        // Direct-child Library categories exclude names owned by a
+        // dedicated category when that category is enabled in the same
+        // scan, so ownership never depends on discovery order.
+        let lib_cache_exclude: Vec<str> = ["Homebrew", "pip"]
+        if enabled.contains(.BrowserCache) {
+            for n in ["com.apple.Safari", "com.apple.Safari.SafeBrowsing", "Google", "Firefox", "Arc", "company.thebrowser.Browser"] {
+                lib_cache_exclude.push(n.clone())
+            }
+        }
+        if enabled.contains(.AppleCaches) {
+            for n in ["com.apple.helpd", "GeoServices"] {
+                lib_cache_exclude.push(n.clone())
+            }
+        }
+        if enabled.contains(.DevAppCaches) {
+            for n in ["Cursor", "cursor-compile-cache", "ms-playwright-mcp"] {
+                lib_cache_exclude.push(n.clone())
+            }
+        }
+        let lib_log_exclude: Vec<str> = []
+        if enabled.contains(.DevAppLogs) {
+            for n in ["JetBrains", "Zed"] {
+                lib_log_exclude.push(n.clone())
+            }
+        }
+        Discovery.scan_library_children(mut discovery, "${home}/Library/Caches", .LibraryCaches, enabled.clone(), lib_cache_exclude, false)
+        Discovery.scan_library_children(mut discovery, "${home}/Library/Logs", .LibraryLogs, enabled.clone(), lib_log_exclude, true)
         Discovery.scan_browser_caches(mut discovery, home.clone(), enabled.clone())
+        scan_browser_extras(mut discovery, home.clone(), enabled.clone())
         Discovery.scan_trash(mut discovery, home.clone(), enabled.clone())
         Discovery.scan_installers(mut discovery, home.clone(), enabled.clone())
+        scan_app_support_caches(mut discovery, home.clone(), enabled.clone())
+        scan_dev_app_caches(mut discovery, home.clone(), enabled.clone())
+        scan_dev_app_logs(mut discovery, home.clone(), enabled.clone())
+        scan_apple_caches(mut discovery, home.clone(), enabled.clone())
+        scan_package_manager_purge(mut discovery, home.clone(), enabled.clone())
+        scan_docker_desktop(mut discovery, home.clone(), enabled.clone())
+        scan_colima(mut discovery, home.clone(), enabled.clone())
     } else {
         Discovery.scan_ios_backups(mut discovery, home.clone(), enabled.clone(), roots.clone(), global_discovery)
         Discovery.scan_tm_snapshots(mut discovery, enabled.clone(), roots.clone(), global_discovery)
@@ -916,7 +962,7 @@ pub fn delete_item(item: Item, family: Vec<Item>, config: ScourConfig, roots: Ve
     }
 }
 
-pub fn human_scan(command: str, mode: str, items: Vec<Item>, errors: Vec<ScourErrorEntry>, excluded: Vec<ExcludedPath>) -> str {
+pub fn human_scan(command: str, mode: str, items: Vec<Item>, errors: Vec<ScourErrorEntry>, excluded: Vec<ExcludedPath>, enabled: Vec<Category>) -> str needs { std.sys.Env } {
     let lines: Vec<str> = []
     lines.push("scour ${command} (${mode})")
     for scope in ["root", "global"] {
@@ -1036,8 +1082,40 @@ pub fn human_scan(command: str, mode: str, items: Vec<Item>, errors: Vec<ScourEr
         lines.push("  total footprint where determinable: ${human_bytes(known_b)} known, ${unknown_count} snapshots size unknown")
         lines.push("  To thin (requires privilege, not executed by scour): `sudo tmutil thinlocalsnapshots / 1000000000 4` or `sudo tmutil deletelocalsnapshots <date>`")
     }
+    let sim_items: Vec<Item> = []
+    for it in counted.clone() {
+        if it.category == .Simulator { sim_items.push(it.clone()) }
+    }
+    if !sim_items.is_empty() {
+        let sim_bytes: u64 = 0
+        for it in sim_items.clone() { sim_bytes = sim_bytes + it.bytes }
+        lines.push("Simulator review footprint (report-only total): ${sim_items.len()} devices, ${human_bytes(sim_bytes)} total — never auto-cleaned by the report; individual device cleanup remains guarded opt-in (--category simulator --apply)")
+    }
+    let ro_cats: Vec<Category> = [.DockerDesktop, .Colima]
+    for cat in ro_cats {
+        let ro_items: Vec<Item> = []
+        let ro_bytes: u64 = 0
+        for it in counted.clone() {
+            if it.category == cat {
+                ro_items.push(it.clone())
+                ro_bytes = ro_bytes + it.bytes
+            }
+        }
+        if !ro_items.is_empty() {
+            lines.push("report-only ${category_id(cat)}: ${ro_items.len()} item(s), ${human_bytes(ro_bytes)} total — never auto-deleted; deletion is a separate future decision (no sudo)")
+        }
+    }
+    let has_pmp = enabled.contains(.PackageManagerPurge)
     for item in items.clone() {
-        if item.report_only && item.category != .IosBackup && item.category != .TimeMachineSnapshot {
+        if item.category == .PackageManagerPurge { has_pmp = true }
+    }
+    if has_pmp {
+        for tool in package_manager_purge_tools(ScourPaths.home()) {
+            lines.push("would-reclaim ${tool.tool}: unknown — `${tool.command}` at ${tool.path} (${tool.note})")
+        }
+    }
+    for item in items.clone() {
+        if item.report_only && item.category != .IosBackup && item.category != .TimeMachineSnapshot && item.category != .DockerDesktop && item.category != .Colima {
             lines.push("report-only ${category_id(item.category)}: ${item.path} — ${item.reason}")
         }
     }
@@ -1139,6 +1217,19 @@ pub fn run_doctor(json: bool, config_path: str) -> u8 needs { scour.Seams, scour
         "${home}/.bun/install/cache",
         "${home}/Library/Caches",
         "${home}/Library/Logs",
+        "${home}/Library/Application Support",
+        "${home}/Library/Application Support/Slack",
+        "${home}/Library/Logs/JetBrains",
+        "${home}/Library/Caches/ms-playwright-mcp",
+        "${home}/Library/Caches/com.apple.helpd",
+        "${home}/Library/Caches/GeoServices",
+        "${home}/Library/Application Support/CrashReporter",
+        "${home}/Library/Application Support/Google/GoogleUpdater/crx_cache",
+        "${home}/.bundle/cache",
+        "${home}/.gem/specs",
+        "${home}/.npm/_logs",
+        "${home}/Library/Containers/com.docker.docker/Data",
+        "${home}/.colima/_lima",
     ]
     let present: u64 = 0
     for k in known {
@@ -1151,6 +1242,7 @@ pub fn run_doctor(json: bool, config_path: str) -> u8 needs { scour.Seams, scour
     } else {
         checks.push(DoctorCheck { name: "simulator", status: "warn", detail: "simctl unavailable; simulator devices are reported with unknown state and are never safe (fail-closed)" })
     }
+    checks.push(DoctorCheck { name: "mole-parity-categories", status: "ok", detail: "enumerated discovery active for app-support-caches, dev-app-caches, dev-app-logs, apple-caches, package-manager-purge, browser-cache extras; docker-desktop and colima are report-only (never auto-deleted); no sudo" })
 
     let backup_root = ios_backup_root(home.clone())
     if ScourPaths.exists(backup_root.clone()) {
@@ -1257,11 +1349,20 @@ pub fn run_all(args: Vec<str>) -> u8 needs { scour.Seams, scour.ParentPid, scour
         rs
     }
     let enabled: Vec<Category> = if opts.has_category_arg {
-        let wanted: Set<str> = Set.new()
-        for c in opts.categories_arg.clone() { wanted.insert(c.clone()) }
+        let wanted: Vec<Category> = []
+        for raw in opts.categories_arg.clone() {
+            match category_from_id(raw) {
+                .Some(c) => if !wanted.contains(c) { wanted.push(c) },
+                .None => (),
+            }
+        }
         let out: Vec<Category> = []
         for c in all_categories() {
-            if wanted.contains(category_id(c)) { out.push(c) }
+            // config [categories] disabled is honored even under explicit
+            // --category: a disabled category never discovers items.
+            if wanted.contains(c) && !config.disabled_categories.contains(category_id(c)) {
+                out.push(c)
+            }
         }
         out
     } else {
@@ -1480,7 +1581,7 @@ pub fn run_all(args: Vec<str>) -> u8 needs { scour.Seams, scour.ParentPid, scour
         let text = scan_json(opts.command.clone(), mode.clone(), roots.clone(), enabled.clone(), older_days, effective_include_global, items.clone(), errors.clone(), selection.clone(), excluded_paths.clone(), opts.permanent)
         print_stdout(text)
     } else {
-        print_stdout(human_scan(opts.command.clone(), mode.clone(), items.clone(), errors.clone(), excluded_paths.clone()))
+        print_stdout(human_scan(opts.command.clone(), mode.clone(), items.clone(), errors.clone(), excluded_paths.clone(), enabled.clone()))
     }
     if errors.is_empty() { 0u8 } else { 1u8 }
 }

@@ -1,0 +1,491 @@
+namespace scour
+
+// MARK: Mole-parity enumerated locations (epic #70, issues #64-#69)
+//
+// All locations here are explicit, bounded enumerations. Nothing in this
+// module searches the disk for a pattern; every candidate path is either
+// an exact enumerated path, a direct child of an explicit base directory,
+// or a direct child matching one of the named cache/log subdirectories.
+
+pub struct AppSupportApp {
+    pub dir_name: str,
+    pub owner: str,
+}
+
+/// Explicit Electron app directories under ~/Library/Application Support.
+/// Cursor is deliberately owned by dev-app-caches (#65) so the two
+/// categories never race for the same path.
+pub fn app_support_apps() -> Vec<AppSupportApp> {
+    [
+        AppSupportApp { dir_name: "Slack", owner: "com.tinyspeck.slackmacgap" },
+        AppSupportApp { dir_name: "Discord", owner: "com.hnc.Discord" },
+        AppSupportApp { dir_name: "Discord Canary", owner: "com.hnc.DiscordCanary" },
+        AppSupportApp { dir_name: "Discord PTB", owner: "com.hnc.DiscordPTB" },
+        AppSupportApp { dir_name: "Code", owner: "com.microsoft.VSCode" },
+        AppSupportApp { dir_name: "Code - Insiders", owner: "com.microsoft.VSCodeInsiders" },
+        AppSupportApp { dir_name: "VSCodium", owner: "com.vscodium" },
+        AppSupportApp { dir_name: "Claude", owner: "com.anthropic.claudefordesktop" },
+        AppSupportApp { dir_name: "Notion", owner: "notion.id" },
+        AppSupportApp { dir_name: "Obsidian", owner: "md.obsidian" },
+        AppSupportApp { dir_name: "Figma", owner: "com.figma.Desktop" },
+        AppSupportApp { dir_name: "Linear", owner: "com.linear" },
+        AppSupportApp { dir_name: "Postman", owner: "com.postmanlabs.mac" },
+        AppSupportApp { dir_name: "Spotify", owner: "com.spotify.client" },
+        AppSupportApp { dir_name: "WhatsApp", owner: "net.whatsapp.WhatsApp" },
+        AppSupportApp { dir_name: "Telegram", owner: "ru.keepcoder.Telegram" },
+        AppSupportApp { dir_name: "Signal", owner: "org.whispersystems.signal-desktop" },
+        AppSupportApp { dir_name: "Hyper", owner: "co.zeit.hyper" },
+        AppSupportApp { dir_name: "GitHub Desktop", owner: "com.github.GitHubClient" },
+        AppSupportApp { dir_name: "GitKraken", owner: "com.axosoft.GitKraken" },
+        AppSupportApp { dir_name: "Mattermost", owner: "com.mattermost.desktop" },
+        AppSupportApp { dir_name: "Insomnia", owner: "com.insomnia.app" },
+        AppSupportApp { dir_name: "T3 Code", owner: "com.t3tools.t3code" },
+    ]
+}
+
+/// Cache/log subdirectory names explicitly permitted under Electron app
+/// directories. State/user data (databases, IndexedDB, Local Storage,
+/// Sessions, Preferences, Cookies, Network) is never in this list.
+pub fn electron_cache_subdir(name: str) -> bool {
+    match name {
+        "Cache" | "CachedData" | "Code Cache" | "GPUCache" | "GraphiteDawnCache"
+        | "DawnCache" | "DawnGraphiteCache" | "DawnWebGPUCache"
+        | "ShaderCache" | "GrShaderCache"
+        | "component_crx_cache" | "extensions_crx_cache" => true,
+        _ => name.starts_with("Dawn") && name.ends_with("Cache"),
+    }
+}
+
+pub fn electron_log_subdir(name: str) -> bool {
+    name == "logs" || name == "Logs"
+}
+
+// MARK: Package-manager tool-native purge report (#68)
+
+pub struct PackageManagerPurgeTool {
+    pub tool: str,
+    pub path: str,
+    pub command: str,
+    pub note: str,
+}
+
+/// Tool-native purge entries where only the tool knows the reclaimable
+/// size without running the prune. Values are reported as unknown rather
+/// than guessed; nothing here ever executes the command.
+pub fn package_manager_purge_tools(home: str) -> Vec<PackageManagerPurgeTool> {
+    [
+        PackageManagerPurgeTool {
+            tool: "pnpm",
+            path: "${home}/Library/pnpm/store",
+            command: "pnpm store prune",
+            note: "prune-bounded; reclaimable size is unknown until the prune runs (never executed by scour)",
+        },
+        PackageManagerPurgeTool {
+            tool: "corepack",
+            path: "${home}/Library/Caches/node/corepack",
+            command: "corepack cache clean",
+            note: "tool-managed cache; reclaimable size unknown without running the tool (never executed by scour)",
+        },
+        PackageManagerPurgeTool {
+            tool: "bun",
+            path: "${home}/.bun/install/cache",
+            command: "bun pm cache rm",
+            note: "tool-managed cache; reclaimable size unknown without running the tool (never executed by scour)",
+        },
+        PackageManagerPurgeTool {
+            tool: "pip",
+            path: "${home}/Library/Caches/pip",
+            command: "pip cache purge",
+            note: "tool-managed cache; reclaimable size unknown without running the tool (never executed by scour)",
+        },
+        PackageManagerPurgeTool {
+            tool: "go",
+            path: "${home}/go/pkg/mod",
+            command: "go clean -modcache",
+            note: "tool-managed module cache; reclaimable size unknown without running the tool (never executed by scour)",
+        },
+        PackageManagerPurgeTool {
+            tool: "gh",
+            path: "${home}/.cache/gh",
+            command: "gh cache delete --all",
+            note: "tool-managed GitHub CLI cache; reclaimable size unknown without running the tool (never executed by scour)",
+        },
+        PackageManagerPurgeTool {
+            tool: "npm",
+            path: "${home}/.npm/_cacache",
+            command: "npm cache clean --force",
+            note: "tool-managed npm cache; reclaimable size unknown without running the tool (never executed by scour)",
+        },
+    ]
+}
+
+// MARK: Enumerated discovery
+
+priv fn add_directory_candidate(mut d: Discovery, path: str, category: Category) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys } {
+    let info = match Discovery.check_base(mut d, path.clone()) {
+        .Some(i) => i,
+        .None => return,
+    }
+    if info.mode == S_IFDIR || info.mode == S_IFLNK {
+        Discovery.add(mut d, path, category)
+    }
+}
+
+priv fn add_file_candidate(mut d: Discovery, path: str, category: Category) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys } {
+    let info = match Discovery.check_base(mut d, path.clone()) {
+        .Some(i) => i,
+        .None => return,
+    }
+    if info.mode == S_IFREG || info.mode == S_IFLNK {
+        Discovery.add(mut d, path, category)
+    }
+}
+
+/// Filter kinds for direct children of an explicit enumerated base.
+/// 0 = any dir/file/symlink; 1 = Electron cache/log subdir names (dirs/symlinks);
+/// 2 = regular files/symlinks whose lowercased name ends with `suffix`;
+/// 3 = dirs/symlinks only; 4 = regular files/symlinks only.
+priv fn scan_children_filtered(mut d: Discovery, base: str, category: Category, filter: u64, suffix: str) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
+    if !ScourPaths.is_directory(base) || ScourPaths.is_symlink(base) { return }
+    let info = match Discovery.check_base(mut d, base.clone()) {
+        .Some(i) => i,
+        .None => return,
+    }
+    match list_names(base) {
+        .Some(names) => {
+            for name in names {
+                if name == "." || name == ".." { continue }
+                let child = "${base}/${name}"
+                match Discovery.check_entry(mut d, child.clone(), info.dev) {
+                    .Some(mode) => {
+                        let is_dir = mode == S_IFDIR
+                        let is_file = mode == S_IFREG
+                        let is_link = mode == S_IFLNK
+                        if filter == 1u64 {
+                            if (is_dir || is_link) && electron_cache_subdir(name.clone()) {
+                                Discovery.add(mut d, child.clone(), category)
+                            }
+                        } else if filter == 5u64 {
+                            if (is_dir || is_link) && (electron_cache_subdir(name.clone()) || electron_log_subdir(name.clone())) {
+                                Discovery.add(mut d, child.clone(), category)
+                            }
+                        } else if filter == 2u64 {
+                            if (is_file || is_link) && std.text.lower(name.clone()).ends_with(std.text.lower(suffix.clone())) {
+                                Discovery.add(mut d, child.clone(), category)
+                            }
+                        } else if filter == 3u64 {
+                            if is_dir || is_link { Discovery.add(mut d, child.clone(), category) }
+                        } else if filter == 4u64 {
+                            if is_file || is_link { Discovery.add(mut d, child.clone(), category) }
+                        } else {
+                            if is_dir || is_file || is_link { Discovery.add(mut d, child.clone(), category) }
+                        }
+                    }
+                    .None => (),
+                }
+            }
+        }
+        .None => (),
+    }
+}
+
+pub fn scan_app_support_caches(mut d: Discovery, home: str, enabled: Vec<Category>) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
+    if !enabled.contains(.AppSupportCaches) { return }
+    for app in app_support_apps() {
+        let base = "${home}/Library/Application Support/${app.dir_name}"
+        scan_children_filtered(mut d, base, .AppSupportCaches, 5u64, "")
+    }
+}
+
+pub fn scan_dev_app_caches(mut d: Discovery, home: str, enabled: Vec<Category>) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
+    if !enabled.contains(.DevAppCaches) { return }
+    // Cursor (Electron caches + cache roots)
+    scan_children_filtered(mut d, "${home}/Library/Application Support/Cursor", .DevAppCaches, 1u64, "")
+    add_directory_candidate(mut d, "${home}/Library/Caches/Cursor", .DevAppCaches)
+    add_directory_candidate(mut d, "${home}/Library/Caches/cursor-compile-cache", .DevAppCaches)
+    // Playwright MCP: only mcp-chrome-*/Default/{Cache,Code Cache,...Dawn*Cache}
+    let pw_base = "${home}/Library/Caches/ms-playwright-mcp"
+    if ScourPaths.is_directory(pw_base.clone()) && !ScourPaths.is_symlink(pw_base.clone()) {
+        match Discovery.check_base(mut d, pw_base.clone()) {
+            .Some(pw_info) => {
+                match list_names(pw_base.clone()) {
+                    .Some(names) => {
+                        for name in names {
+                            if !name.starts_with("mcp-chrome-") { continue }
+                            let chrome_dir = "${pw_base}/${name}"
+                            match Discovery.check_entry(mut d, chrome_dir.clone(), pw_info.dev) {
+                                .Some(mode) => {
+                                    if mode != S_IFDIR { continue }
+                                }
+                                .None => continue,
+                            }
+                            let default_dir = "${chrome_dir}/Default"
+                            if !ScourPaths.is_directory(default_dir.clone()) || ScourPaths.is_symlink(default_dir.clone()) { continue }
+                            let default_info = match Discovery.check_base(mut d, default_dir.clone()) {
+                                .Some(i) => i,
+                                .None => continue,
+                            }
+                            match list_names(default_dir.clone()) {
+                                .Some(dnames) => {
+                                    for dname in dnames {
+                                        if !electron_cache_subdir(dname.clone()) { continue }
+                                        let cache_dir = "${default_dir}/${dname}"
+                                        match Discovery.check_entry(mut d, cache_dir.clone(), default_info.dev) {
+                                            .Some(cmode) => {
+                                                if cmode == S_IFDIR || cmode == S_IFLNK {
+                                                    Discovery.add(mut d, cache_dir.clone(), .DevAppCaches)
+                                                }
+                                            }
+                                            .None => (),
+                                        }
+                                    }
+                                }
+                                .None => (),
+                            }
+                        }
+                    }
+                    .None => (),
+                }
+            }
+            .None => (),
+        }
+    }
+    // Zed npm cache under its app support data directory
+    scan_children_filtered(mut d, "${home}/Library/Application Support/Zed/node/cache", .DevAppCaches, 0u64, "")
+    // OpenCode cache: only bin/ and models.json
+    add_directory_candidate(mut d, "${home}/.cache/opencode/bin", .DevAppCaches)
+    add_file_candidate(mut d, "${home}/.cache/opencode/models.json", .DevAppCaches)
+}
+
+pub fn scan_dev_app_logs(mut d: Discovery, home: str, enabled: Vec<Category>) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
+    if !enabled.contains(.DevAppLogs) { return }
+    // JetBrains IDE logs/Toolbox/Daemon: direct children of the logs base
+    scan_children_filtered(mut d, "${home}/Library/Logs/JetBrains", .DevAppLogs, 3u64, "")
+    // Cursor agent worker *.log files
+    scan_children_filtered(mut d, "${home}/Library/Application Support/Cursor/User/globalStorage/anysphere.cursor-agent-worker", .DevAppLogs, 2u64, ".log")
+    // Zed logs
+    add_directory_candidate(mut d, "${home}/Library/Logs/Zed", .DevAppLogs)
+}
+
+pub fn scan_apple_caches(mut d: Discovery, home: str, enabled: Vec<Category>) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
+    if !enabled.contains(.AppleCaches) { return }
+    add_directory_candidate(mut d, "${home}/Library/Caches/com.apple.helpd", .AppleCaches)
+    add_directory_candidate(mut d, "${home}/Library/Caches/GeoServices", .AppleCaches)
+    scan_children_filtered(mut d, "${home}/Library/Application Support/CrashReporter", .AppleCaches, 2u64, ".plist")
+    scan_children_filtered(mut d, "${home}/Library/Logs/CrashReporter", .AppleCaches, 4u64, "")
+    scan_children_filtered(mut d, "/Library/Logs/CrashReporter", .AppleCaches, 4u64, "")
+}
+
+pub fn scan_browser_extras(mut d: Discovery, home: str, enabled: Vec<Category>) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
+    if !enabled.contains(.BrowserCache) { return }
+    let gu = "${home}/Library/Application Support/Google/GoogleUpdater"
+    add_directory_candidate(mut d, "${gu}/crx_cache", .BrowserCache)
+    add_file_candidate(mut d, "${gu}/updater.log.old", .BrowserCache)
+    add_file_candidate(mut d, "${gu}/updater_history.jsonl.old", .BrowserCache)
+    scan_children_filtered(mut d, "${home}/Library/Application Support/Google/Chrome/Crashpad/completed", .BrowserCache, 2u64, ".dmp")
+    // Chrome old framework versions: only non-current version directories.
+    let app = chrome_app_path(home)
+    let versions_dir = "${app}/Contents/Frameworks/Google Chrome Framework.framework/Versions"
+    let current = chrome_current_framework_version(app.clone())
+    if ScourPaths.is_directory(versions_dir.clone()) && !ScourPaths.is_symlink(versions_dir.clone()) {
+        match Discovery.check_base(mut d, versions_dir.clone()) {
+            .Some(info) => {
+                match list_names(versions_dir.clone()) {
+                    .Some(names) => {
+                        for name in names {
+                            if name == "Current" || name.starts_with(".") { continue }
+                            let child = "${versions_dir}/${name}"
+                            match Discovery.check_entry(mut d, child.clone(), info.dev) {
+                                .Some(mode) => {
+                                    // Only real directories; Current symlink and other
+                                    // symlinks are never candidates or traversed.
+                                    if mode != S_IFDIR { continue }
+                                    match current.clone() {
+                                        .Some(cv) => if name == cv { continue },
+                                        .None => (),
+                                    }
+                                    Discovery.add(mut d, child.clone(), .BrowserCache)
+                                }
+                                .None => (),
+                            }
+                        }
+                    }
+                    .None => (),
+                }
+            }
+            .None => (),
+        }
+    }
+}
+
+pub fn scan_package_manager_purge(mut d: Discovery, home: str, enabled: Vec<Category>) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs } {
+    if !enabled.contains(.PackageManagerPurge) { return }
+    // Bundler cache entries (compact_index etc.)
+    scan_children_filtered(mut d, "${home}/.bundle/cache", .PackageManagerPurge, 0u64, "")
+    // gem spec cache and per-Ruby package/spec caches
+    add_directory_candidate(mut d, "${home}/.gem/specs", .PackageManagerPurge)
+    let ruby_base = "${home}/.gem/ruby"
+    if ScourPaths.is_directory(ruby_base.clone()) && !ScourPaths.is_symlink(ruby_base.clone()) {
+        match Discovery.check_base(mut d, ruby_base.clone()) {
+            .Some(info) => {
+                match list_names(ruby_base.clone()) {
+                    .Some(names) => {
+                        for name in names {
+                            let ver_dir = "${ruby_base}/${name}"
+                            match Discovery.check_entry(mut d, ver_dir.clone(), info.dev) {
+                                .Some(mode) => if mode != S_IFDIR { continue },
+                                .None => continue,
+                            }
+                            add_directory_candidate(mut d, "${ver_dir}/cache", .PackageManagerPurge)
+                            add_directory_candidate(mut d, "${ver_dir}/specs", .PackageManagerPurge)
+                        }
+                    }
+                    .None => (),
+                }
+            }
+            .None => (),
+        }
+    }
+    // npm logs
+    scan_children_filtered(mut d, "${home}/.npm/_logs", .PackageManagerPurge, 2u64, ".log")
+}
+
+pub fn scan_docker_desktop(mut d: Discovery, home: str, enabled: Vec<Category>) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys } {
+    if !enabled.contains(.DockerDesktop) { return }
+    add_directory_candidate(mut d, "${home}/Library/Containers/com.docker.docker/Data", .DockerDesktop)
+}
+
+pub fn scan_colima(mut d: Discovery, home: str, enabled: Vec<Category>) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys } {
+    if !enabled.contains(.Colima) { return }
+    add_directory_candidate(mut d, "${home}/.colima/_lima", .Colima)
+}
+
+// MARK: Owner lookup for running-app guards
+
+priv fn rel_under_home(path: str, home: str) -> Option<str> {
+    let p = ScourPaths.normalize(path)
+    let h = ScourPaths.normalize(home)
+    let prefix = "${h}/"
+    if p.starts_with(prefix.clone()) {
+        return .Some(p[prefix.len()..p.len()].clone())
+    }
+    .None
+}
+
+/// Owning app/process name or bundle id for an enumerated candidate path.
+/// None means the path is not on the explicit permission list; callers
+/// fail closed.
+pub fn parity_owner_for(path: str, home: str, category: Category) -> Option<str> {
+    let p = ScourPaths.normalize(path)
+    let rel = rel_under_home(p.clone(), home.clone())
+    match category {
+        .AppSupportCaches => {
+            let r = match rel { .Some(v) => v, .None => return .None }
+            for app in app_support_apps() {
+                let prefix = "Library/Application Support/${app.dir_name}/"
+                if r.starts_with(prefix.clone()) {
+                    let rest = r[prefix.len()..r.len()].clone()
+                    if electron_cache_subdir(rest.clone()) || electron_log_subdir(rest) {
+                        return .Some(app.owner.clone())
+                    }
+                }
+            }
+            .None
+        }
+        .DevAppCaches => {
+            let r = match rel { .Some(v) => v, .None => return .None }
+            if r.starts_with("Library/Application Support/Cursor/") {
+                let prefix = "Library/Application Support/Cursor/"
+                let rest = r[prefix.len()..r.len()].clone()
+                if !rest.contains("/") && electron_cache_subdir(rest) {
+                    return .Some("Cursor")
+                }
+            }
+            if r == "Library/Caches/Cursor" || r == "Library/Caches/cursor-compile-cache" {
+                return .Some("Cursor")
+            }
+            if r.starts_with("Library/Caches/ms-playwright-mcp/") {
+                return .Some("com.google.Chrome")
+            }
+            if r.starts_with("Library/Application Support/Zed/node/cache/") {
+                return .Some("dev.zed.Zed")
+            }
+            if r == ".cache/opencode/bin" || r == ".cache/opencode/models.json" {
+                return .Some("ai.opencode.desktop")
+            }
+            .None
+        }
+        .DevAppLogs => {
+            let r = match rel { .Some(v) => v, .None => return .None }
+            if r == "Library/Logs/Zed" {
+                return .Some("dev.zed.Zed")
+            }
+            if r.starts_with("Library/Logs/JetBrains/") {
+                let prefix = "Library/Logs/JetBrains/"
+                let rest = r[prefix.len()..r.len()].clone()
+                if !rest.contains("/") {
+                    if rest == "Toolbox" {
+                        return .Some("com.jetbrains.toolbox")
+                    }
+                    return .Some("JetBrains")
+                }
+            }
+            if r.starts_with("Library/Application Support/Cursor/User/globalStorage/anysphere.cursor-agent-worker/") {
+                let prefix = "Library/Application Support/Cursor/User/globalStorage/anysphere.cursor-agent-worker/"
+                let rest = r[prefix.len()..r.len()].clone()
+                if !rest.contains("/") && std.text.lower(rest.clone()).ends_with(".log") {
+                    return .Some("Cursor")
+                }
+            }
+            .None
+        }
+        .AppleCaches => {
+            if p == ScourPaths.normalize("${home}/Library/Caches/com.apple.helpd") {
+                return .Some("com.apple.helpd")
+            }
+            if p == ScourPaths.normalize("${home}/Library/Caches/GeoServices") {
+                return .Some("GeoServices")
+            }
+            if p == ScourPaths.normalize("${home}/Library/Application Support/CrashReporter") || p.starts_with("${home}/Library/Application Support/CrashReporter/") {
+                return .Some("CrashReporter")
+            }
+            if p.starts_with("${home}/Library/Logs/CrashReporter/") || p.starts_with("/Library/Logs/CrashReporter/") {
+                return .Some("CrashReporter")
+            }
+            .None
+        }
+        .PackageManagerPurge => {
+            let r = match rel { .Some(v) => v, .None => return .None }
+            if r.starts_with(".bundle/cache/") {
+                return .Some("bundler")
+            }
+            if r == ".gem/specs" || r.starts_with(".gem/ruby/") {
+                return .Some("gem")
+            }
+            if r.starts_with(".npm/_logs/") {
+                return .Some("npm")
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// True when the path is a Chrome old-version directory under the
+/// installed Google Chrome app's framework Versions directory.
+pub fn is_chrome_old_version_path(path: str, home: str) -> bool needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys } {
+    let p = ScourPaths.normalize(path)
+    let app = chrome_app_path(home)
+    let versions = ScourPaths.normalize("${app}/Contents/Frameworks/Google Chrome Framework.framework/Versions")
+    if !p.starts_with("${versions}/") { return false }
+    let rest = p[versions.len() + 1..p.len()].clone()
+    !rest.is_empty() && !rest.contains("/")
+}
+
+pub fn is_chrome_crash_report_path(path: str, home: str) -> bool {
+    let p = ScourPaths.normalize(path)
+    let base = ScourPaths.normalize("${home}/Library/Application Support/Google/Chrome/Crashpad/completed")
+    if !p.starts_with("${base}/") { return false }
+    let rest = p[base.len() + 1..p.len()].clone()
+    !rest.is_empty() && !rest.contains("/") && std.text.lower(rest).ends_with(".dmp")
+}

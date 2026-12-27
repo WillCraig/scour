@@ -106,7 +106,9 @@ pub fn known_category08(id: str) -> bool {
         | "git-worktree" | "scratch-clone" | "homebrew-cache" | "cargo-cache" | "npm-cache"
         | "pnpm-store" | "python-cache" | "simulator" | "ios-backup" | "time-machine-snapshot"
         | "xctest-device" | "device-support" | "gradle-cache" | "maven-cache" | "bun-cache"
-        | "library-caches" | "library-logs" | "browser-cache" | "trash" | "installer" => true,
+        | "library-caches" | "library-logs" | "browser-cache" | "trash" | "installer"
+        | "orphan-leftover" | "app-support-caches" | "dev-app-caches" | "dev-app-logs"
+        | "apple-caches" | "package-manager-purge" | "docker-desktop" | "colima" => true,
         _ => false,
     }
 }
@@ -153,7 +155,8 @@ pub fn schema_checks08(mut state: CheckState, data: Option<std.json.Value>, comm
             check(mut state, scope == "root" || scope == "global", "valid scope ${scope}", "")
             check(mut state, dom_is_int(dom_get_or_null(it.clone(), "age_days")), "age_days int", "")
             if dom_bool(dom_get_or_null(it.clone(), "report_only")) == .Some(true) {
-                check(mut state, cat == "ios-backup" || cat == "time-machine-snapshot", "report_only category ${cat}", "")
+                let ro_ok = cat == "ios-backup" || cat == "time-machine-snapshot" || cat == "docker-desktop" || cat == "colima"
+                check(mut state, ro_ok, "report_only category ${cat}", "")
                 check(mut state, !item_safe(it.clone()), "report_only safe false: ${item_str(it.clone(), "path")}", "")
             }
             if dom_bool(dom_get_or_null(it.clone(), "prune_only")) == .Some(true) {

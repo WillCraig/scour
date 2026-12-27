@@ -74,13 +74,45 @@ pub fn owner_tokens(name: str) -> Vec<str> {
         | "coresimulator" | "simulator" => return simulator_tokens(),
         "com.microsoft.vscode" | "com.microsoft.vscodeinsiders" => return vscode_tokens(),
         "com.todesktop.230313mzl4w4u92" | "cursor-compile-cache" => return ["cursor", "cursor helper"],
-        "com.tinyspeck.slackmacgap" => return ["slack", "slack helper"],
+        "cursor" => return ["cursor.app/contents/macos/cursor", "cursor helper"],
+        "com.tinyspeck.slackmacgap" | "slack" => return ["slack", "slack helper"],
         "com.anthropic.claudefordesktop" => return ["claude", "claude helper"],
         "com.t3tools.t3code" => return ["t3 code", "t3 code (nightly)", "t3code"],
         "com.electron.ollama" => return ["ollama", "ollama helper"],
-        "ai.opencode.desktop" => return ["opencode"],
+        "ai.opencode.desktop" | "opencode" => return ["opencode", "opencode helper"],
         "com.openai.codex" => return ["chatgpt"],
         "com.anysphere.sand" => return ["grok bot", "grok bot helper"],
+        "dev.zed.zed" | "zed" => return ["zed", "zed-editor", "zed-cli", "zed helper"],
+        "googleupdater" => return ["googleupdater", "google software update"],
+        "jetbrains toolbox" | "toolbox" => return toolbox_tokens(),
+        "com.hnc.discord" | "discord" => return ["discord", "discord helper"],
+        "com.hnc.discordcanary" | "discord canary" => return ["discord canary", "discord helper"],
+        "com.hnc.discordptb" | "discord ptb" => return ["discord ptb", "discord helper"],
+        "notion.id" | "notion" => return ["notion", "notion helper"],
+        "md.obsidian" | "obsidian" => return ["obsidian", "obsidian helper"],
+        "com.figma.desktop" | "figma" => return ["figma", "figma helper"],
+        "com.linear" | "linear" => return ["linear", "linear helper"],
+        "com.postmanlabs.mac" | "postman" => return ["postman"],
+        "com.spotify.client" | "spotify" => return ["spotify"],
+        "net.whatsapp.whatsapp" | "whatsapp" => return ["whatsapp", "whatsapp helper"],
+        "ru.keepcoder.telegram" | "telegram" => return ["telegram", "telegram helper"],
+        "org.whispersystems.signal-desktop" | "signal" => return ["signal", "signal helper"],
+        "co.zeit.hyper" | "hyper" => return ["hyper"],
+        "com.github.githubclient" | "github desktop" => return ["github desktop"],
+        "com.axosoft.gitkraken" | "gitkraken" => return ["gitkraken"],
+        "com.mattermost.desktop" | "mattermost" => return ["mattermost"],
+        "com.insomnia.app" | "insomnia" => return ["insomnia"],
+        "com.apple.helpd" => return ["helpd"],
+        "geoservices" => return ["geoservices"],
+        "bundler" => return ["bundler", "/bundle"],
+        "gem" => return ["gem", "gem.cache"],
+        "npm" => return ["npm", "npm-cli"],
+        "pnpm" => return ["pnpm"],
+        "bun" => return ["bun"],
+        "corepack" => return ["corepack"],
+        "pip" => return ["pip", "pip3"],
+        "go" => return ["go"],
+        "gh" => return ["gh"],
         _ => (),
     }
     // Family prefixes (exact keys above take precedence).
@@ -127,6 +159,10 @@ test "owner tokens" {
     assert owner_tokens("com.docker.docker").contains("docker")
     assert owner_tokens("com.unknown.thing").is_empty()
     assert owner_tokens("com.apple.dt.Something").contains("swiftc")
+    assert owner_tokens("Slack").contains("slack")
+    assert owner_tokens("dev.zed.Zed").contains("zed")
+    assert owner_tokens("ai.opencode.desktop").contains("opencode")
+    assert owner_tokens("npm").contains("npm")
 }
 
 test "line contains token boundaries" {

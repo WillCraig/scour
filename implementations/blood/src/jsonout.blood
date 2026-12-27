@@ -64,7 +64,18 @@ priv fn bool_str(b: bool) -> str {
     if b { "true" } else { "false" }
 }
 
-pub fn scan_json(command: str, mode: str, roots: Vec<str>, categories: Vec<Category>, older_than_days: i64, include_global_caches: bool, items: Vec<Item>, errors: Vec<ScourErrorEntry>, selection: Option<Selection>, excluded_paths: Vec<ExcludedPath>, permanent: bool) -> str needs { std.sys.Clock } {
+priv fn pmp_tools_json(home: str) -> str {
+    let out = ""
+    let first = true
+    for tool in package_manager_purge_tools(home) {
+        if !first { out.push(", ") }
+        first = false
+        out.push("{ \"tool\": ${json_escape(tool.tool)}, \"path\": ${json_escape(tool.path)}, \"command\": ${json_escape(tool.command)}, \"would_reclaim\": \"unknown\", \"would_reclaim_bytes\": null, \"would_reclaim_known\": false, \"executed\": false, \"note\": ${json_escape(tool.note)} }")
+    }
+    out
+}
+
+pub fn scan_json(command: str, mode: str, roots: Vec<str>, categories: Vec<Category>, older_than_days: i64, include_global_caches: bool, items: Vec<Item>, errors: Vec<ScourErrorEntry>, selection: Option<Selection>, excluded_paths: Vec<ExcludedPath>, permanent: bool) -> str needs { std.sys.Clock, std.sys.Env } {
     let s = summary_counts(items)
     let by_cat: Map<str, (i64, u64)> = Map.new()
     let by_scope: Map<str, (i64, u64)> = Map.new()
@@ -181,12 +192,57 @@ pub fn scan_json(command: str, mode: str, roots: Vec<str>, categories: Vec<Categ
     }
     let has_ios = categories.contains(.IosBackup)
     let has_tm = categories.contains(.TimeMachineSnapshot)
+    let has_docker = categories.contains(.DockerDesktop)
+    let has_colima = categories.contains(.Colima)
+    let has_sim = categories.contains(.Simulator)
+    let has_pmp = categories.contains(.PackageManagerPurge)
+    let docker_count: i64 = 0
+    let docker_bytes: u64 = 0
+    let colima_count: i64 = 0
+    let colima_bytes: u64 = 0
+    let sim_count: i64 = 0
+    let sim_bytes: u64 = 0
     for item in items {
         if item.category == .IosBackup { has_ios = true }
         if item.category == .TimeMachineSnapshot { has_tm = true }
+        if item.category == .DockerDesktop { has_docker = true }
+        if item.category == .Colima { has_colima = true }
+        if item.category == .Simulator { has_sim = true }
+        if item.category == .PackageManagerPurge { has_pmp = true }
+        // Report-only footprint summaries count every item in the category,
+        // even when another candidate (e.g. orphan-leftover) is its parent:
+        // the review-only footprint must stay visible in mixed scans.
+        if item.category == .DockerDesktop {
+            docker_count = docker_count + 1
+            docker_bytes = docker_bytes + item.bytes
+        }
+        if item.category == .Colima {
+            colima_count = colima_count + 1
+            colima_bytes = colima_bytes + item.bytes
+        }
+        if item.category == .Simulator {
+            sim_count = sim_count + 1
+            sim_bytes = sim_bytes + item.bytes
+        }
     }
-    if has_ios || has_tm {
+    if has_ios || has_tm || has_docker || has_colima || has_sim || has_pmp {
         let ro_parts: Vec<str> = []
+        let home = ScourPaths.home()
+        if has_docker {
+            let path = "${home}/Library/Containers/com.docker.docker/Data"
+            ro_parts.push("    \"docker_desktop\": { \"item_count\": ${docker_count}, \"total_bytes\": ${docker_bytes}, \"path\": ${json_escape(path)}, \"report_only\": true }")
+        }
+        if has_colima {
+            let path = "${home}/.colima/_lima"
+            ro_parts.push("    \"colima\": { \"item_count\": ${colima_count}, \"total_bytes\": ${colima_bytes}, \"path\": ${json_escape(path)}, \"report_only\": true }")
+        }
+        if has_sim {
+            let path = "${home}/Library/Developer/CoreSimulator/Devices"
+            ro_parts.push("    \"simulator\": { \"item_count\": ${sim_count}, \"device_count\": ${sim_count}, \"total_bytes\": ${sim_bytes}, \"path\": ${json_escape(path)}, \"report_only_footprint\": true }")
+        }
+        if has_pmp {
+            ro_parts.push("    \"package_manager_purge\": { \"tools\": [${pmp_tools_json(home)}] }")
+        }
         if has_ios {
             let by_device_str = ""
             let fd = true
