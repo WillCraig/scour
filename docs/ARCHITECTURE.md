@@ -48,7 +48,7 @@ by the Blood conversion:
 |---|---|---|
 | D1 | Progress transport | NDJSON on **stderr**; stdout keeps the single final JSON document |
 | D2 | Selection input | `--selection-file` JSON (`paths`/`categories`) plus repeatable `--path` |
-| D3 | App shell | Blood `pkg/ui` window app (Blood 0.0.19 has no status-item API; the retired SwiftUI app used `MenuBarExtra`) |
+| D3 | App shell | Blood `pkg/ui` window app (Blood 0.0.24 has no status-item API; the retired SwiftUI app used `MenuBarExtra`) |
 | D4 | Engine discovery | Panel override → bundled `Contents/Helpers/scour` → PATH search |
 | D5 | Audit storage | App-local JSONL (`~/Library/Application Support/ScourMenuBar/audit.jsonl`) |
 
@@ -67,7 +67,7 @@ failing silently. Clean completion notifications (issue #49) use
 `ui.desktop` `Host.notify`: at most one per clean, an "incomplete" notice
 on a non-cancelled partial failure, nothing for a cancelled clean, and a
 failed post never fails the clean (the audit JSONL remains the record).
-The remaining form-factor gap is upstream: Blood 0.0.19 has no status-item
+The remaining form-factor gap is upstream: Blood 0.0.24 has no status-item
 API (#50). Bundled-app on-screen GUI verification is tracked in
 #41/#47/#48/#49.
 
