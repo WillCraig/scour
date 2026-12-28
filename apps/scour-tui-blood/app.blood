@@ -1,0 +1,749 @@
+namespace scourtui
+
+// scour-tui (S0 spike + skeleton, issue #82): a Blood `pkg/tui`
+// terminal client over the scour engine, per docs/TUI-RESEARCH.md
+// (PR #79). Subprocess-only against schema_version 1, exactly like
+// the window app: this binary contains no verdict or deletion logic
+// and S0 issues read-only calls only (`scan --json --progress` plus
+// the --version/--help/doctor gate probes). No clean/apply path
+// exists in S0; scan/clean arrives in S1.
+//
+// Streaming spike (the S0 go/no-go unknown): the engine child is
+// spawned via std.sys.spawn_io and polled from UI ticks inside the
+// `tui.run` loop — the window app's issue #47 closure-slot pattern
+// adapted to pkg/tui. A ticker task sends Tick messages over the
+// WakeChannel inbox (wake after send, per pkg/tui README); the `on`
+// closure owns the linear run in a captured slot and folds progress
+// events into cloneable display state. `draw` stays pure/repeatable;
+// Cancel aborts only the engine process group. All engine strings
+// render via `text_untrusted`. Shared-client extraction from the
+// window app is the documented follow-up (self-contained for S0).
+
+@derive(Copy)
+pub enum Msg {
+    Tick,
+    CancelScan,
+    Back,
+}
+
+@derive(std.Eq, std.Copy)
+pub enum Screen {
+    Menu,
+    Scanning,
+    ScanDone,
+    Placeholder,
+    EngineError,
+}
+
+/// A live scan run. Held outside AppState in the `on` closure's slot
+/// because `StreamingEngineRun` is linear and `tui.run` requires the
+/// state `S: Storable`. This is the window app's `ActiveRun`, trimmed
+/// to the single read-only scan kind S0 needs.
+pub struct ActiveRun {
+    pub run: StreamingEngineRun,
+    pub applied: u64,
+}
+
+pub struct AppState {
+    pub screen: Screen,
+    pub menu_index: u64,
+    pub engine_kind: EngineAvailabilityKind,
+    pub engine_path: str,
+    pub engine_version: str,
+    pub engine_reason: str,
+    pub scan_root: str,
+    pub placeholder_title: str,
+    pub want_scan: bool,
+    pub cancel_requested: bool,
+    pub scan_cancelled: bool,
+    pub scan_exit_code: i64,
+    pub scan_result: Option<ScanResult>,
+    pub scan_error: Option<str>,
+    pub progress_phase: str,
+    pub progress_percent: Option<f64>,
+    pub progress_current_path: Option<str>,
+    pub progress_items_scanned: i64,
+    pub progress_bytes_found: u64,
+    pub progress_last_error: Option<str>,
+    pub events_seen: u64,
+    pub tick_count: u64,
+}
+
+pub fn AppState.new(scan_root: str) -> AppState {
+    AppState {
+        screen: .Menu,
+        menu_index: 0u64,
+        engine_kind: .Missing,
+        engine_path: "",
+        engine_version: "",
+        engine_reason: "",
+        scan_root: scan_root.clone(),
+        placeholder_title: "",
+        want_scan: false,
+        cancel_requested: false,
+        scan_cancelled: false,
+        scan_exit_code: 0i64,
+        scan_result: .None,
+        scan_error: .None,
+        progress_phase: "",
+        progress_percent: .None,
+        progress_current_path: .None,
+        progress_items_scanned: 0i64,
+        progress_bytes_found: 0u64,
+        progress_last_error: .None,
+        events_seen: 0u64,
+        tick_count: 0u64,
+    }
+}
+
+pub fn menu_label(index: u64) -> str {
+    if index == 0u64 { "Scan & clean" }
+    else if index == 1u64 { "Analyze" }
+    else if index == 2u64 { "Status" }
+    else if index == 3u64 { "Doctor" }
+    else if index == 4u64 { "Optimize" }
+    else { "Quit" }
+}
+
+pub fn menu_count() -> u64 { 6u64 }
+
+fn draw_header(s: AppState, mut v: tui.View<Msg>) {
+    match s.screen {
+        .Menu => v.text("scour", .{ bold: true }),
+        .Scanning => v.text("scour — scanning", .{ bold: true }),
+        .ScanDone => v.text("scour — scan result", .{ bold: true }),
+        .Placeholder => v.text("scour — ${s.placeholder_title}", .{ bold: true }),
+        .EngineError => v.text("scour — no usable engine", .{ bold: true }),
+    }
+}
+
+fn draw_engine_error(s: AppState, mut v: tui.View<Msg>) {
+    match s.engine_kind {
+        .Ready => v.text("Engine ready."),
+        .Missing => {
+            v.text("No scour engine found.")
+            if !s.engine_reason.is_empty() { v.text_untrusted(s.engine_reason.clone()) }
+        }
+        .Incompatible => {
+            v.text_untrusted("Incompatible engine at ${s.engine_path}: ${s.engine_reason}")
+        }
+    }
+    v.text("Install scour (docs/INSTALL.md), place the `scour` binary next to")
+    v.text("`scour-tui`, put it on PATH, or set SCOUR_ENGINE to its path.")
+}
+
+fn draw_menu(s: AppState, mut v: tui.View<Msg>) {
+    if s.engine_kind == .Ready {
+        v.text_untrusted("Engine: ${s.engine_path} (v${s.engine_version})")
+    }
+    if !s.scan_root.is_empty() {
+        v.text_untrusted("Scan root: ${s.scan_root}")
+    }
+    v.text("")
+    for i in 0..menu_count() {
+        let label = menu_label(i)
+        if i == s.menu_index {
+            v.text("> ${label}", .{ bold: true })
+        } else {
+            v.text("  ${label}")
+        }
+    }
+    v.text("")
+    tui.kit.key_hints(mut v, "hints", [
+        tui.kit.KeyHint { key: "j/k", label: "move" },
+        tui.kit.KeyHint { key: "Enter", label: "select" },
+        tui.kit.KeyHint { key: "q", label: "quit" },
+    ])
+}
+
+fn draw_scanning(s: AppState, mut v: tui.View<Msg>) {
+    let glyph = tui.kit.spinner_glyph(s.tick_count)
+    v.text("${glyph} Scanning…", .{ bold: true })
+    if !s.progress_phase.is_empty() {
+        v.text_untrusted("Phase: ${s.progress_phase}")
+    }
+    match s.progress_percent {
+        .Some(p) => v.text("Progress: ${p}%"),
+        .None => v.text("Progress: unknown (no denominator yet)"),
+    }
+    v.text("${s.progress_items_scanned} items · ${format_bytes(s.progress_bytes_found)} found")
+    match s.progress_current_path.clone() {
+        .Some(cp) => {
+            if !cp.is_empty() { v.text_untrusted("At: ${cp}") }
+        }
+        .None => (),
+    }
+    match s.progress_last_error.clone() {
+        .Some(e) => v.text_untrusted("Error: ${e}"),
+        .None => (),
+    }
+    v.text("")
+    v.button("cancel-scan", "Cancel scan", .CancelScan)
+    v.text("")
+    tui.kit.key_hints(mut v, "hints", [
+        tui.kit.KeyHint { key: "Ctrl-C", label: "cancel scan" },
+        tui.kit.KeyHint { key: "Esc", label: "cancel scan" },
+    ])
+}
+
+fn draw_scan_done(s: AppState, mut v: tui.View<Msg>) {
+    if s.scan_cancelled {
+        v.text("Scan cancelled")
+        v.text("${s.progress_items_scanned} items · ${format_bytes(s.progress_bytes_found)} found (engine-confirmed progress only)")
+        match s.progress_percent {
+            .Some(p) => v.text("Progress at cancel: ${p}%"),
+            .None => (),
+        }
+    } else {
+        match s.scan_result.clone() {
+            .Some(r) => {
+                v.text("Scan complete (exit ${s.scan_exit_code})")
+                v.text("${r.summary.item_count} items · ${format_bytes(r.summary.total_bytes)} total · ${format_bytes(r.summary.reclaimable_bytes)} reclaimable")
+            }
+            .None => v.text("Scan finished without a result."),
+        }
+    }
+    match s.scan_error.clone() {
+        .Some(e) => v.text_untrusted("Error: ${e}"),
+        .None => (),
+    }
+    v.text("")
+    v.button("back-menu", "Back to menu", .Back)
+    v.text("")
+    tui.kit.key_hints(mut v, "hints", [
+        tui.kit.KeyHint { key: "Esc", label: "menu" },
+        tui.kit.KeyHint { key: "q", label: "quit" },
+    ])
+}
+
+fn draw_placeholder(s: AppState, mut v: tui.View<Msg>) {
+    v.text_untrusted("${s.placeholder_title} is coming in a later slice.")
+    v.text("S0 ships the skeleton plus the streaming scan spike only;")
+    v.text("Analyze/Status/Doctor/Optimize screens land in S2–S4.")
+    v.text("")
+    v.button("back-menu", "Back to menu", .Back)
+    v.text("")
+    tui.kit.key_hints(mut v, "hints", [
+        tui.kit.KeyHint { key: "Esc", label: "menu" },
+        tui.kit.KeyHint { key: "q", label: "quit" },
+    ])
+}
+
+pub fn draw_app(s: AppState, mut v: tui.View<Msg>) {
+    v.col(tui.Box { width: tui.Sizing.Fill, height: tui.Sizing.Fill, padding: .all(1) }) { mut v =>
+        draw_header(s.clone(), mut v)
+        v.text("")
+        match s.screen {
+            .Menu => draw_menu(s.clone(), mut v),
+            .Scanning => draw_scanning(s.clone(), mut v),
+            .ScanDone => draw_scan_done(s.clone(), mut v),
+            .Placeholder => draw_placeholder(s.clone(), mut v),
+            .EngineError => {
+                draw_engine_error(s.clone(), mut v)
+                v.text("")
+                tui.kit.key_hints(mut v, "hints", [
+                    tui.kit.KeyHint { key: "q", label: "quit" },
+                ])
+            }
+        }
+    }
+}
+
+/// Fold one streamed engine event into the display progress fields.
+/// Counters are cumulative snapshots, so applying an event twice is
+/// harmless; `events_seen` still counts applications (callers pass
+/// each event once via the applied offset).
+pub fn state_apply_event(mut s: AppState, e: ProgressEvent) {
+    if !e.phase.is_empty() { s.progress_phase = e.phase.clone() }
+    s.progress_percent = e.percent
+    s.progress_current_path = e.current_path.clone()
+    s.progress_items_scanned = e.items_scanned
+    s.progress_bytes_found = e.bytes_found
+    s.events_seen = s.events_seen + 1u64
+    if e.kind == .ErrorEv {
+        match (e.message.clone(), e.path.clone()) {
+            (.Some(m), _) => s.progress_last_error = .Some(m),
+            (_, .Some(p)) => s.progress_last_error = .Some(p),
+            _ => (),
+        }
+    }
+}
+
+pub fn state_apply_events_from(mut s: AppState, events: Vec<ProgressEvent>, from: u64) {
+    let ix: u64 = 0
+    for ev in events.clone() {
+        if ix >= from { state_apply_event(mut s, ev.clone()) }
+        ix += 1u64
+    }
+}
+
+pub fn state_reset_progress(mut s: AppState) {
+    s.progress_phase = ""
+    s.progress_percent = .None
+    s.progress_current_path = .None
+    s.progress_items_scanned = 0i64
+    s.progress_bytes_found = 0u64
+    s.progress_last_error = .None
+    s.events_seen = 0u64
+    s.tick_count = 0u64
+}
+
+pub fn app_start_scan(mut s: AppState, mut slot: Vec<ActiveRun>) -> tui.Action needs { std.sys.Process } {
+    if s.engine_kind != .Ready { return .None }
+    if !slot.is_empty() { return .None }
+    match engine_spawn(s.engine_path.clone(), scan_args(s.scan_root.clone())) {
+        .Some(run) => {
+            slot.push(ActiveRun { run, applied: 0u64 })
+            s.screen = .Scanning
+            s.scan_cancelled = false
+            s.scan_error = .None
+            s.scan_result = .None
+            s.scan_exit_code = 0i64
+            s.cancel_requested = false
+            state_reset_progress(mut s)
+            .Redraw
+        }
+        .None => {
+            s.screen = .ScanDone
+            s.scan_error = .Some("Scan failed: engine could not be started.")
+            .Redraw
+        }
+    }
+}
+
+pub fn app_abort_active(mut s: AppState, mut slot: Vec<ActiveRun>) -> tui.Action needs { std.sys.Process } {
+    let active = try { slot.pop()? } catch { NotFound { .. } => return .None }
+    let ActiveRun { run, applied } = move active
+    let events = StreamingEngineRun.cancel(move run)
+    state_apply_events_from(mut s, events.clone(), applied)
+    s.screen = .ScanDone
+    s.scan_cancelled = true
+    s.cancel_requested = false
+    .Redraw
+}
+
+pub fn app_finish_active(mut s: AppState, move active: ActiveRun) -> tui.Action needs { std.sys.Process } {
+    let ActiveRun { run, applied } = move active
+    let fin = StreamingEngineRun.finish(move run)
+    s.scan_exit_code = fin.exit_code
+    state_apply_events_from(mut s, fin.events.clone(), applied)
+    s.screen = .ScanDone
+    match parse_scan_result(fin.stdout.clone()) {
+        .Some(r) => {
+            s.scan_result = .Some(r)
+            s.scan_error = .None
+        }
+        .None => {
+            s.scan_result = .None
+            s.scan_error = .Some("Scan finished (exit ${fin.exit_code}) but stdout was not schema_version 1 JSON.")
+        }
+    }
+    .Redraw
+}
+
+/// One UI tick: service scan intents, then poll the live run once.
+/// Called from the `on` closure on every ticker message; the slot
+/// (linear child) never enters draw state.
+pub fn app_on_tick(mut s: AppState, mut slot: Vec<ActiveRun>) -> tui.Action needs { std.sys.Process } {
+    if s.want_scan {
+        s.want_scan = false
+        return app_start_scan(mut s, mut slot)
+    }
+    if slot.is_empty() { return .None }
+    if s.cancel_requested { return app_abort_active(mut s, mut slot) }
+    let active = try { slot.pop()? } catch { NotFound { .. } => return .None }
+    s.tick_count = s.tick_count + 1u64
+    let fresh = StreamingEngineRun.poll(mut active.run)
+    for ev in fresh.clone() { state_apply_event(mut s, ev.clone()) }
+    active.applied = active.applied + fresh.len()
+    if StreamingEngineRun.has_exited(mut active.run) {
+        return app_finish_active(mut s, move active)
+    }
+    slot.push(active)
+    .Redraw
+}
+
+pub fn handle_msg(mut s: AppState, mut slot: Vec<ActiveRun>, msg: Msg) -> tui.Action needs { std.sys.Process } {
+    match msg {
+        .Tick => app_on_tick(mut s, mut slot),
+        .CancelScan => app_abort_active(mut s, mut slot),
+        .Back => {
+            if s.screen == .Scanning { return .None }
+            s.screen = .Menu
+            .Redraw
+        }
+    }
+}
+
+pub fn menu_activate(mut s: AppState) -> tui.Action {
+    if s.menu_index == 0u64 {
+        // Spawn happens on the next tick (the `on` closure owns the
+        // slot; `on_event` only records intent). ≤100ms latency.
+        s.want_scan = true
+        .Redraw
+    } else if s.menu_index == 5u64 {
+        .Quit
+    } else {
+        s.placeholder_title = menu_label(s.menu_index)
+        s.screen = .Placeholder
+        .Redraw
+    }
+}
+
+pub fn app_on_key(mut s: AppState, ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
+        if s.screen == .Scanning {
+            s.cancel_requested = true
+            return .Redraw
+        }
+        // At the menu, Ctrl-C keeps the toolkit default: quit cleanly.
+        return .None
+    }
+    match s.screen {
+        .EngineError => {
+            if tui.matches_chord(tui.chord('q', 0), ev) { .Quit } else { .None }
+        }
+        .Menu => {
+            if tui.matches_chord(tui.chord('j', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) {
+                s.menu_index = if s.menu_index + 1u64 >= menu_count() { 0u64 } else { s.menu_index + 1u64 }
+                .Redraw
+            } else if tui.matches_chord(tui.chord('k', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) {
+                s.menu_index = if s.menu_index == 0u64 { menu_count() - 1u64 } else { s.menu_index - 1u64 }
+                .Redraw
+            } else if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+                menu_activate(mut s)
+            } else if tui.matches_chord(tui.chord('q', 0), ev) {
+                .Quit
+            } else {
+                .None
+            }
+        }
+        .Scanning => {
+            if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+                s.cancel_requested = true
+                .Redraw
+            } else {
+                .None
+            }
+        }
+        .ScanDone => {
+            if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+                s.screen = .Menu
+                .Redraw
+            } else if tui.matches_chord(tui.chord('q', 0), ev) {
+                .Quit
+            } else {
+                .None
+            }
+        }
+        .Placeholder => {
+            if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+                s.screen = .Menu
+                .Redraw
+            } else if tui.matches_chord(tui.chord('q', 0), ev) {
+                .Quit
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// Startup state: locate + gate the engine before the loop starts
+/// (blocking probes are fast and run before the alternate screen).
+/// A missing/incompatible engine yields the error screen, never a
+/// stack trace.
+pub fn initial_state(scan_root: str) -> AppState needs { std.os.Libc, std.sys.Env, std.sys.Process } {
+    let s = AppState.new(scan_root)
+    match locate_engine() {
+        .Some(binary) => {
+            let avail = engine_gate_check(binary.clone())
+            if avail.kind == .Ready {
+                s.engine_kind = .Ready
+                s.engine_path = binary.clone()
+                s.engine_version = avail.version.clone()
+                s.screen = .Menu
+            } else {
+                s.engine_kind = .Incompatible
+                s.engine_path = binary.clone()
+                s.engine_reason = avail.reason.clone()
+                s.screen = .EngineError
+            }
+        }
+        .None => {
+            s.engine_kind = .Missing
+            s.engine_reason = "No scour engine found next to scour-tui or on PATH."
+            s.screen = .EngineError
+        }
+    }
+    s
+}
+
+pub const USAGE: str = "scour-tui — terminal UI for scour (S0 skeleton)\n\nUsage: scour-tui [root]\n\n  Opens the menu. The optional root is passed to `scour scan --root`.\n  Engine discovery: $$SCOUR_ENGINE, then a `scour` binary next to\n  scour-tui, then PATH. Run inside a terminal; piped stdin/stdout\n  exits 2 without emitting UI codes.\n"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() > 0u64 && (args[0] == "--help" || args[0] == "-h") {
+            try { std.sys.Stdio.write_out(USAGE)? } catch { std.sys.IoError { .. } => () }
+            return 0u8
+        }
+        let scan_root = ""
+        if args.len() > 0u64 {
+            if args[0].starts_with("-") {
+                std.sys.Stdio.eprintln("scour-tui: unknown option \"${args[0]}\" (try --help)")
+                return 2u8
+            }
+            scan_root = args[0].clone()
+        }
+        let config = tui.RunConfig { title: "scour" }
+        // Non-TTY guard: probe the host before entering the loop.
+        // An inactive host wrote nothing, so no ANSI reaches a pipe.
+        let probe = tui.open_host(config)
+        if !probe.is_tty() {
+            let _pc = terminal.Host.close(move probe)
+            std.sys.Stdio.eprintln("scour-tui: needs a terminal - stdin/stdout is not a TTY")
+            return 2u8
+        }
+        let _pc2 = terminal.Host.close(move probe)
+        let state = initial_state(scan_root)
+        let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let inbox = std.sync.Channel.new<Msg>(16)
+        defer std.sync.Channel.release(inbox)
+        let slot: Vec<ActiveRun> = []
+        let status = scope {
+            let ticker = fork {
+                loop (n: u64 = 0) {
+                    try { std.tasks.sleep(std.time.millis(100))? } catch { std.tasks.Cancelled { .. } => break }
+                    match std.sync.Channel.send(inbox, .Tick) {
+                        .Ok(()) => {
+                            waker.wake()
+                            continue(n + 1u64)
+                        }
+                        .Err(_) => break
+                    }
+                }
+            }
+            let run_status = tui.run(
+                mut rt, mut state, config, wake, inbox,
+                { mut s, mut v => draw_app(s.clone(), mut v) },
+                { mut s, move msg => handle_msg(mut s, mut slot, msg) },
+                { mut s, ev, _rx => app_on_key(mut s, ev) },
+            )
+            std.sync.Channel.close(inbox)
+            let _joined = match std.tasks.Task.join(move ticker) {
+                .Ok(()) => 0i32,
+                .Err(_) => 0i32,
+            }
+            run_status
+        }
+        slot.drain_with { move active =>
+            let ActiveRun { run, .. } = move active
+            let _ev = StreamingEngineRun.cancel(move run)
+        }
+        if status == 0 { 0u8 } else { 1u8 }
+    }
+}
+
+fn key_event(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+fn write_stub_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.write_text(path, text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+test "menu renders and keys drive selection" {
+    let s = AppState.new("")
+    s.engine_kind = .Ready
+    s.engine_path = "/opt/homebrew/bin/scour"
+    s.engine_version = "0.1.0"
+    let app = tui.TestApp.new<Msg>(48, 14)
+    app.draw { mut v => draw_app(s.clone(), mut v) }
+    assert app.contains("Scan & clean")
+    assert app.contains("Analyze")
+    assert app.contains("Quit")
+    assert app.contains("move")
+    assert app_on_key(mut s, key_event('j', 0)) == .Redraw
+    assert s.menu_index == 1u64
+    assert app_on_key(mut s, key_event(terminal.KEY_DOWN, 0)) == .Redraw
+    assert s.menu_index == 2u64
+    assert app_on_key(mut s, key_event('k', 0)) == .Redraw
+    assert s.menu_index == 1u64
+    // Enter on Analyze opens the S0 placeholder; Esc returns.
+    assert app_on_key(mut s, key_event(terminal.KEY_ENTER, 0)) == .Redraw
+    assert s.screen == .Placeholder
+    assert s.placeholder_title == "Analyze"
+    let app2 = tui.TestApp.new<Msg>(48, 14)
+    app2.draw { mut v => draw_app(s.clone(), mut v) }
+    assert app2.contains("coming in a later slice")
+    assert app_on_key(mut s, key_event(terminal.KEY_ESCAPE, 0)) == .Redraw
+    assert s.screen == .Menu
+    // Enter on Scan & clean records intent for the next tick.
+    s.menu_index = 0u64
+    assert app_on_key(mut s, key_event(terminal.KEY_ENTER, 0)) == .Redraw
+    assert s.want_scan
+    // q quits at the menu; Ctrl-C at the menu keeps toolkit default.
+    s.menu_index = 5u64
+    assert app_on_key(mut s, key_event('q', 0)) == .Quit
+    assert app_on_key(mut s, key_event('c', terminal.MOD_CTRL)) == .None
+}
+
+test "missing engine renders a clear error screen" {
+    let s = AppState.new("")
+    s.engine_kind = .Missing
+    s.engine_reason = "No scour engine found next to scour-tui or on PATH."
+    s.screen = .EngineError
+    let app = tui.TestApp.new<Msg>(80, 14)
+    app.draw { mut v => draw_app(s.clone(), mut v) }
+    assert app.contains("no usable engine")
+    assert app.contains("No scour engine found")
+    assert app.contains("SCOUR_ENGINE")
+    assert app_on_key(mut s, key_event('q', 0)) == .Quit
+}
+
+test "scan streams progress through ticks to done" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("scourtui_stream")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let script = td.join("stub_engine")?
+        let stub: str = "#!/usr/bin/env python3\n"
+        stub.push("""
+import json, sys, time
+def ev(**kw):
+    d = {"schema_version": 1, "command": "scan", "mode": "report", "phase": "walk"}
+    d.update(kw)
+    sys.stderr.write(json.dumps(d) + "\\n")
+    sys.stderr.flush()
+time.sleep(0.3)
+ev(event="progress", items_scanned=5, bytes_found=500, current_path="/a", percent=40)
+time.sleep(0.3)
+ev(event="progress", items_scanned=9, bytes_found=900, current_path="/b", percent=None)
+time.sleep(0.35)
+ev(event="done", items_scanned=9, bytes_found=900, current_path=None, percent=100)
+result = {"schema_version": 1, "tool": {"name": "scour", "version": "0.0.0-test", "implementation": "stub"}, "command": "scan", "mode": "report", "summary": {"item_count": 2, "total_bytes": 8192, "reclaimable_bytes": 4096, "skipped_bytes": 0, "freed_bytes": 0, "by_category": {}}, "items": [], "errors": []}
+sys.stdout.write(json.dumps(result))
+sys.stdout.flush()
+""")
+        assert write_stub_file(script.clone(), stub)
+        match run_engine_raw("/bin/chmod", ["+x", script.clone()], 10.0) {
+            .Some(_) => (),
+            .None => assert false,
+        }
+        let s = AppState.new("")
+        s.engine_kind = .Ready
+        s.engine_path = script.clone()
+        s.engine_version = "stub"
+        let slot: Vec<ActiveRun> = []
+        // Menu Enter records intent; the first tick spawns the run.
+        assert app_on_key(mut s, key_event(terminal.KEY_ENTER, 0)) == .Redraw
+        assert s.want_scan
+        let saw_40 = false
+        let saw_null = false
+        let rounds: u64 = 0
+        while rounds < 300u64 {
+            rounds += 1u64
+            app_on_tick(mut s, mut slot)
+            if s.progress_percent == .Some(40.0) { saw_40 = true }
+            if s.screen == .Scanning && s.progress_items_scanned == 9i64 && s.progress_percent.is_none() { saw_null = true }
+            if s.screen == .ScanDone { break }
+            std.time.sleep(std.time.millis(25))
+        }
+        assert saw_40
+        assert saw_null
+        assert s.screen == .ScanDone
+        assert !s.scan_cancelled
+        assert slot.is_empty()
+        match s.scan_result.clone() {
+            .Some(r) => {
+                assert r.summary.item_count == 2i64
+                assert r.summary.reclaimable_bytes == 4096u64
+            }
+            .None => assert false,
+        }
+        match s.scan_error.clone() {
+            .Some(_) => assert false,
+            .None => (),
+        }
+        assert s.events_seen >= 3u64
+        let app = tui.TestApp.new<Msg>(48, 14)
+        app.draw { mut v => draw_app(s.clone(), mut v) }
+        assert app.contains("Scan complete")
+        assert app.contains("4 KB")
+        slot.drain_with { move active =>
+            let ActiveRun { run, .. } = move active
+            let _ev = StreamingEngineRun.cancel(move run)
+        }
+    }
+}
+
+test "cancel via ctrl-c intent aborts engine keeping confirmed progress" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("scourtui_cancel")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let script = td.join("stub_engine")?
+        let stub: str = "#!/usr/bin/env python3\n"
+        stub.push("""
+import json, sys, time
+def ev(**kw):
+    d = {"schema_version": 1, "command": "scan", "mode": "report", "phase": "walk"}
+    d.update(kw)
+    sys.stderr.write(json.dumps(d) + "\\n")
+    sys.stderr.flush()
+ev(event="progress", items_scanned=3, bytes_found=300, current_path="/slow", percent=10)
+time.sleep(60)
+""")
+        assert write_stub_file(script.clone(), stub)
+        match run_engine_raw("/bin/chmod", ["+x", script.clone()], 10.0) {
+            .Some(_) => (),
+            .None => assert false,
+        }
+        let s = AppState.new("")
+        s.engine_kind = .Ready
+        s.engine_path = script.clone()
+        let slot: Vec<ActiveRun> = []
+        s.want_scan = true
+        app_on_tick(mut s, mut slot)
+        assert s.screen == .Scanning
+        let rounds: u64 = 0
+        while rounds < 200u64 {
+            rounds += 1u64
+            app_on_tick(mut s, mut slot)
+            if s.progress_percent == .Some(10.0) { break }
+            std.time.sleep(std.time.millis(25))
+        }
+        assert s.progress_percent == .Some(10.0)
+        assert s.progress_items_scanned == 3i64
+        // Ctrl-C during scanning records intent (no quit); the next
+        // tick aborts only the engine process group, promptly.
+        assert app_on_key(mut s, key_event('c', terminal.MOD_CTRL)) == .Redraw
+        assert s.cancel_requested
+        assert s.screen == .Scanning
+        let t0: u64 = std.time.wall_ns().to_u64()
+        let act = app_on_tick(mut s, mut slot)
+        let elapsed: u64 = std.time.wall_ns().to_u64() - t0
+        assert act == .Redraw
+        assert elapsed < 3000000000u64
+        assert slot.is_empty()
+        assert s.screen == .ScanDone
+        assert s.scan_cancelled
+        assert !s.cancel_requested
+        // Confirmed progress survives the abort; no fabricated result.
+        assert s.progress_percent == .Some(10.0)
+        assert s.progress_items_scanned == 3i64
+        match s.scan_result.clone() {
+            .Some(_) => assert false,
+            .None => (),
+        }
+        let app = tui.TestApp.new<Msg>(48, 14)
+        app.draw { mut v => draw_app(s.clone(), mut v) }
+        assert app.contains("cancelled")
+        slot.drain_with { move active =>
+            let ActiveRun { run, .. } = move active
+            let _ev = StreamingEngineRun.cancel(move run)
+        }
+    }
+}

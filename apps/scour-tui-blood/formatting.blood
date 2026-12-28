@@ -1,0 +1,27 @@
+namespace scourtui
+
+// Deterministic byte formatting (1024-based, one decimal at most,
+// KB/MB/GB labels like the window app). Locale-independent.
+// Copied from apps/scour-menubar-blood/formatting.blood for S0;
+// extracting a shared client package is the documented follow-up.
+
+pub fn format_bytes(value: u64) -> str {
+    if value < 1024u64 { return "${value} B" }
+    let units = ["KB", "MB", "GB", "TB", "PB"]
+    let cur = value.to_f64()
+    let unit = "B"
+    for u in units {
+        cur = cur / 1024.0
+        unit = u
+        if cur < 1024.0 { break }
+    }
+    let text = std.text.fmt_f64_fixed(cur, 1u64)
+    let trimmed = if text.ends_with(".0") { text[0u64..text.len() - 2].clone() } else { text }
+    "${trimmed} ${unit}"
+}
+
+test "format bytes" {
+    assert format_bytes(0u64) == "0 B"
+    assert format_bytes(1024u64) == "1 KB"
+    assert format_bytes(1536u64) == "1.5 KB"
+}

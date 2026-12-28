@@ -1,0 +1,360 @@
+namespace scourtui
+
+// Engine subprocess client: discovery/gate plus the streaming layer.
+// Adapted from apps/scour-menubar-blood/engineclient.blood for S0
+// (issue #82 spike); shared-client extraction is the follow-up.
+// Subprocess-only against schema_version 1: this client contains no
+// verdict or deletion logic, and S0 issues read-only calls only
+// (scan --json --progress; the --version/--help/doctor gate probes).
+
+pub struct EngineRunOutput {
+    pub exit_code: i64,
+    pub stdout: str,
+    pub stderr: str,
+    pub timed_out: bool,
+}
+
+pub fn run_engine_raw(binary: str, args: Vec<str>, timeout_seconds: f64) -> Option<EngineRunOutput> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: binary.clone(),
+        args: args.clone(),
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: (timeout_seconds * 1000000000.0).to_u64(),
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return .Some(EngineRunOutput { exit_code: -1, stdout: "", stderr: "", timed_out: true }),
+        std.sys.IoError { .. } => return .None,
+    }
+    let code: i64 = match out.status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        _ => -1i64,
+    }
+    .Some(EngineRunOutput { exit_code: code, stdout: out.stdout.clone(), stderr: out.stderr.clone(), timed_out: out.timed_out })
+}
+
+pub fn is_executable_file(path: str) -> bool needs { std.os.Libc } {
+    let st: Option<std.sys.CStat> = try { .Some(std.os.lstat(path)?) } catch { std.os.Errno { .. } => .None }
+    match st {
+        .Some(s) => (std.sys.stat_mode(s) & 0o111u16) != 0u16,
+        .None => false,
+    }
+}
+
+pub fn parent_dir(path: str) -> str {
+    let bytes: [u8] = path
+    let idx: u64 = u64.MAX
+    for i in 0..bytes.len() {
+        if bytes[i] == 47u8 { idx = i }
+    }
+    if idx == u64.MAX || idx == 0u64 { "/" } else { path[0u64..idx].clone() }
+}
+
+/// Engine discovery: override → sibling binary → search dirs.
+pub fn engine_locate(override_path: Option<str>, sibling_dirs: Vec<str>, search_dirs: Vec<str>) -> Option<str> needs { std.os.Libc } {
+    let candidates: Vec<str> = []
+    match override_path.clone() {
+        .Some(o) => {
+            if !o.is_empty() { candidates.push(o.clone()) }
+        }
+        .None => (),
+    }
+    for d in sibling_dirs {
+        if d.is_empty() { continue }
+        candidates.push(if d.ends_with("/") { "${d}scour" } else { "${d}/scour" })
+    }
+    for d in search_dirs {
+        if d.is_empty() { continue }
+        candidates.push(if d.ends_with("/") { "${d}scour" } else { "${d}/scour" })
+    }
+    for c in candidates {
+        if is_executable_file(c.clone()) { return .Some(c.clone()) }
+    }
+    .None
+}
+
+/// Sibling candidates: a `scour` binary next to the `scour-tui` binary
+/// (the Homebrew/release layout installs both side by side).
+pub fn sibling_dirs(self_dir: str) -> Vec<str> {
+    if self_dir.is_empty() { [] } else { [self_dir.clone()] }
+}
+
+pub fn default_search_dirs(env_path: Option<str>, home: str) -> Vec<str> {
+    let dirs: Vec<str> = []
+    match env_path.clone() {
+        .Some(p) => {
+            for part in p.split(":") { dirs.push(part.clone()) }
+        }
+        .None => (),
+    }
+    for d in ["/opt/homebrew/bin", "/usr/local/bin", "${home}/.local/bin", "${home}/bin"] {
+        dirs.push(d.clone())
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for d in dirs {
+        if seen.insert(d.clone()) { out.push(d.clone()) }
+    }
+    out
+}
+
+/// Locate the engine: `SCOUR_ENGINE` override → sibling → PATH dirs.
+pub fn locate_engine() -> Option<str> needs { std.os.Libc, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let self_path_str: str = try { std.os.self_path()? } catch { std.os.Errno { .. } => "" }
+    let self_dir = if self_path_str.is_empty() { "" } else { parent_dir(self_path_str) }
+    let dirs = default_search_dirs(std.sys.Env.var("PATH"), home.clone())
+    engine_locate(std.sys.Env.var("SCOUR_ENGINE"), sibling_dirs(self_dir), dirs)
+}
+
+@derive(std.Eq, std.Copy)
+pub enum EngineAvailabilityKind {
+    Ready,
+    Missing,
+    Incompatible,
+}
+
+pub struct EngineAvailability {
+    pub kind: EngineAvailabilityKind,
+    pub path: str,
+    pub version: str,
+    pub reason: str,
+}
+
+pub struct EngineClient {
+    pub binary: str,
+}
+
+pub fn EngineClient.run(self_: EngineClient, args: Vec<str>, timeout_seconds: f64) -> EngineRunOutput needs { std.sys.Process } {
+    match run_engine_raw(self_.binary.clone(), args, timeout_seconds) {
+        .Some(o) => {
+            if o.timed_out {
+                EngineRunOutput { exit_code: -1, stdout: o.stdout.clone(), stderr: o.stderr.clone(), timed_out: true }
+            } else {
+                o
+            }
+        }
+        .None => EngineRunOutput { exit_code: -1, stdout: "", stderr: "", timed_out: false },
+    }
+}
+
+pub fn EngineClient.probe_version(self_: EngineClient) -> Option<str> needs { std.sys.Process } {
+    let out = EngineClient.run(self_, ["--version"], 10.0)
+    let text = out.stdout.trim().clone()
+    if !text.starts_with("scour ") { return .None }
+    let v = text["scour ".len()..text.len()].trim().clone()
+    if v.is_empty() { .None } else { .Some(v) }
+}
+
+pub fn EngineClient.probe_help_v12(self_: EngineClient) -> bool needs { std.sys.Process } {
+    let out = EngineClient.run(self_, ["--help"], 10.0)
+    out.stdout.contains("--progress") && out.stdout.contains("--selection-file")
+}
+
+pub fn EngineClient.doctor(self_: EngineClient) -> Option<DoctorResult> needs { std.sys.Process } {
+    let out = EngineClient.run(self_, ["doctor", "--json"], 30.0)
+    if out.exit_code != 0 && out.exit_code != 1 { return .None }
+    parse_doctor_result(out.stdout)
+}
+
+/// Read-only streaming scan. `root` empty means engine defaults
+/// (config roots, else ~/Developer); S1 adds an options screen.
+pub fn scan_args(root: str) -> Vec<str> {
+    let args: Vec<str> = ["scan", "--json", "--progress"]
+    if !root.is_empty() {
+        args.push("--root")
+        args.push(root.clone())
+    }
+    args
+}
+
+// MARK: - Streaming engine runs
+//
+// `std.sys.IoChild` is linear (guarded; must be consumed by close/abort),
+// so a streaming run can never live inside draw state. The TUI keeps the
+// run in the `on` closure's captured slot (the window app's issue #47
+// pattern) and polls it from ticker messages arriving over the
+// WakeChannel inbox; this layer is the testable core: spawn without
+// blocking, drain NDJSON progress lines as they arrive, parse the final
+// stdout JSON at completion (schema gate unchanged), and abort
+// (process-group kill) on cancel. Adapted verbatim from the window app.
+
+pub struct StreamingEngineRun {
+    pub child: std.sys.IoChild,
+    pub stderr_pending: std.bytes.Bytes,
+    pub stdout_bytes: std.bytes.Bytes,
+    pub events: Vec<ProgressEvent>,
+}
+
+/// Spawn `binary` with captured stdout/stderr; stdin is closed immediately
+/// (the engine never reads it). `SpawnOptions.piped()` puts the child in its
+/// own process group, so `abort` terminates only the engine subtree.
+pub fn engine_spawn(binary: str, args: Vec<str>) -> Option<StreamingEngineRun> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: binary.clone(),
+        args: args.clone(),
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0u64,
+    }
+    let child: std.sys.IoChild = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { std.sys.IoError { .. } => return .None }
+    std.sys.IoChild.close_stdin(mut child)
+    .Some(StreamingEngineRun { child, stderr_pending: std.bytes.Bytes.new(), stdout_bytes: std.bytes.Bytes.new(), events: [] })
+}
+
+/// Pure core of the line drain: consume complete `\n`-terminated lines from
+/// `pending`, parse each NDJSON line into `into` (returned events are those
+/// just parsed), and return the trailing partial line as the new pending
+/// buffer. Malformed lines are skipped, matching `parse_progress_lines`.
+pub fn progress_events_from_pending(pending: std.bytes.Bytes) -> (std.bytes.Bytes, Vec<ProgressEvent>) {
+    let work: std.bytes.Bytes = pending.clone()
+    let fresh: Vec<ProgressEvent> = []
+    loop {
+        let view: [u8] = work.view_of()
+        let nl: u64 = u64.MAX
+        for i in 0..view.len() {
+            if view[i] == 10u8 { nl = i }
+            if nl != u64.MAX { break }
+        }
+        if nl == u64.MAX { break }
+        let line_bytes: Vec<u8> = []
+        for i in 0..nl { line_bytes.push(view[i]) }
+        let rest: Vec<u8> = []
+        for i in (nl + 1u64)..view.len() { rest.push(view[i]) }
+        let line = std.text.from_utf8_lossy(line_bytes.view_of())
+        work.clear()
+        work.push_bytes(rest.view_of())
+        match parse_progress_event(line.clone()) {
+            .Some(ev) => fresh.push(ev),
+            .None => (),
+        }
+    }
+    (work, fresh)
+}
+
+/// Non-blocking drain: read whatever stdout/stderr is currently available
+/// (bounded rounds), parse newly completed progress lines, and return the
+/// events that arrived since the last poll. Never waits for the child.
+/// Uses `read_*_within(0)`: the `read_*_some` variants block until data or
+/// EOF on that pipe, which would freeze the UI thread this poll is meant
+/// to keep responsive.
+pub fn StreamingEngineRun.poll(mut run: StreamingEngineRun) -> Vec<ProgressEvent> {
+    let fresh: Vec<ProgressEvent> = []
+    let rounds: u64 = 0
+    while rounds < 64u64 {
+        rounds += 1u64
+        let echunk = std.bytes.Bytes.new()
+        let n_err: u64 = try { std.sys.IoChild.read_stderr_within(mut run.child, mut echunk, 0u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n_err > 0u64 { run.stderr_pending.push_bytes(echunk.view_of()) }
+        let ochunk = std.bytes.Bytes.new()
+        let n_out: u64 = try { std.sys.IoChild.read_stdout_within(mut run.child, mut ochunk, 0u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n_out > 0u64 { run.stdout_bytes.push_bytes(ochunk.view_of()) }
+        let (rest, drained) = progress_events_from_pending(run.stderr_pending)
+        run.stderr_pending = rest
+        for ev in drained.clone() {
+            run.events.push(ev.clone())
+            fresh.push(ev.clone())
+        }
+        if n_err == 0u64 && n_out == 0u64 { break }
+    }
+    fresh
+}
+
+/// True once the child has exited (non-blocking `try_wait`). A `try_wait`
+/// error is treated as exited so the caller proceeds to `finish`, which
+/// surfaces the failure through the close path instead of polling forever.
+pub fn StreamingEngineRun.has_exited(mut run: StreamingEngineRun) -> bool {
+    let w: Option<std.sys.Exit> = try { std.sys.IoChild.try_wait(mut run.child)? } catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+    match w {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub struct StreamingFinished {
+    pub exit_code: i64,
+    pub stdout: str,
+    pub events: Vec<ProgressEvent>,
+}
+
+/// Consume the run after exit: close the child (draining any unread output),
+/// combine buffered + remaining stdout, parse any remaining stderr lines,
+/// and return everything. The caller applies the usual schema gate to
+/// `stdout` exactly as the blocking path did.
+pub fn StreamingEngineRun.finish(move run: StreamingEngineRun) -> StreamingFinished needs { std.sys.Process } {
+    let _drained = StreamingEngineRun.poll(mut run)
+    let buffered_stdout: str = try { run.stdout_bytes.to_str()? } catch { std.Malformed { .. } => "" }
+    let pending: std.bytes.Bytes = run.stderr_pending.clone()
+    let events: Vec<ProgressEvent> = run.events.clone()
+    let child = move run.child
+    let out: Option<std.sys.Output> = try { .Some(std.sys.IoChild.close(move child)?) } catch { std.sys.IoError { .. } => .None }
+    match out {
+        .Some(o) => {
+            let code: i64 = match o.status {
+                std.sys.Exit.Code { code } => code.to_i64(),
+                _ => -1i64,
+            }
+            pending.push_str(o.stderr.clone())
+            let (_rest, rem) = progress_events_from_pending(pending)
+            for ev in rem.clone() { events.push(ev.clone()) }
+            StreamingFinished { exit_code: code, stdout: "${buffered_stdout}${o.stdout}", events }
+        }
+        .None => StreamingFinished { exit_code: -1, stdout: buffered_stdout, events },
+    }
+}
+
+/// Cancel a running engine: drain whatever progress is already available,
+/// then abort the child (process-group kill via `SpawnOptions.piped`).
+/// Returns every engine-confirmed event seen so far — display state after
+/// cancel is built from exactly these, never from UI-side guesses.
+pub fn StreamingEngineRun.cancel(move run: StreamingEngineRun) -> Vec<ProgressEvent> needs { std.sys.Process } {
+    let _drained = StreamingEngineRun.poll(mut run)
+    let events: Vec<ProgressEvent> = run.events.clone()
+    let child = move run.child
+    std.sys.IoChild.abort(move child)
+    events
+}
+
+pub fn engine_gate_check(binary: str) -> EngineAvailability needs { std.sys.Process } {
+    let client = EngineClient { binary: binary.clone() }
+    let version = match EngineClient.probe_version(client.clone()) {
+        .Some(v) => v,
+        .None => return EngineAvailability { kind: .Incompatible, path: binary.clone(), version: "", reason: "\"${binary}\" did not report a scour version." },
+    }
+    if !EngineClient.probe_help_v12(client.clone()) {
+        return EngineAvailability { kind: .Incompatible, path: binary.clone(), version: version.clone(), reason: "scour at ${binary} predates the v1.2 --progress/--selection-file contract. Rebuild or update the engine (schema_version 1 is not enough)." }
+    }
+    match EngineClient.doctor(client.clone()) {
+        .Some(_) => EngineAvailability { kind: .Ready, path: binary.clone(), version, reason: "" },
+        .None => EngineAvailability { kind: .Incompatible, path: binary.clone(), version: version.clone(), reason: "Engine doctor check failed: not schema_version 1 JSON." },
+    }
+}
+
+test "discovery search dirs dedupe PATH then fallbacks" {
+    let dirs = default_search_dirs(.Some("/opt/homebrew/bin:/usr/bin:/opt/homebrew/bin"), "/Users/test")
+    assert dirs[0] == "/opt/homebrew/bin"
+    assert dirs[1] == "/usr/bin"
+    assert dirs.len() == 5u64
+    assert dirs[4] == "/Users/test/bin"
+    assert sibling_dirs("").is_empty()
+    assert sibling_dirs("/opt/homebrew/bin")[0] == "/opt/homebrew/bin"
+    assert parent_dir("/a/b/scour-tui") == "/a/b"
+    assert parent_dir("scour-tui") == "/"
+}
+
+test "discovery finds executables only" {
+    provide { std.sys.Host, std.os.Libc } {
+        assert is_executable_file("/bin/sh")
+        assert !is_executable_file("/definitely/not/here/scour")
+        match engine_locate(.Some("/bin/sh"), [], []) {
+            .Some(p) => assert p == "/bin/sh",
+            .None => assert false,
+        }
+        match engine_locate(.None, ["/definitely/not/here"], []) {
+            .Some(_) => assert false,
+            .None => (),
+        }
+    }
+}

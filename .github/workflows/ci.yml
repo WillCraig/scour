@@ -58,13 +58,14 @@ jobs:
           "$RUNNER_TEMP/scour-blood" --version
           test -x "$RUNNER_TEMP/scour-blood-fixture"
 
-      - name: Build contract-test runner (Blood) + menu bar app
+      - name: Build contract-test runner (Blood) + menu bar app + TUI
         run: |
           set -euo pipefail
           export PATH="$HOME/.blood/bin:$PATH"
           (cd bench/runner && blood check && blood test)
           (cd bench/runner && blood build --release -o "$RUNNER_TEMP/scourtest")
           (cd apps/scour-menubar-blood && blood check && blood test && blood build --release -o "$RUNNER_TEMP/scour-menubar-blood")
+          (cd apps/scour-tui-blood && blood check && blood test && blood lint && blood build --release -o "$RUNNER_TEMP/scour-tui-blood")
 
       - name: Contract tests against Blood engine (fixtures only)
         env:
