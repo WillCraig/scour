@@ -1,10 +1,12 @@
 # Language statistics for GitHub Linguist.
-# The .blood extension is not in Linguist's language map, so without the
-# override the repository reports Shell/Roff/Ruby instead of Blood.
+# GitHub Linguist does not know the .blood extension (and rejects custom
+# linguist-language names not in its languages.yml), so the language bar
+# currently falls back to the remaining source files (Shell/Roff/Ruby/ObjC).
+# These overrides are future-proofing for when Blood is added upstream, and
+# keep docs and generated packaging artifacts out of language stats.
 *.blood linguist-language=Blood
 *.blood linguist-detectable=true
 
-# Docs and generated packaging artifacts should not mask the primary language.
 docs/** linguist-documentation
 *.md linguist-documentation
 packaging/** linguist-generated
