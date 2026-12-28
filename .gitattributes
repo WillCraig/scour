@@ -1,0 +1,10 @@
+# Language statistics for GitHub Linguist.
+# The .blood extension is not in Linguist's language map, so without the
+# override the repository reports Shell/Roff/Ruby instead of Blood.
+*.blood linguist-language=Blood
+*.blood linguist-detectable=true
+
+# Docs and generated packaging artifacts should not mask the primary language.
+docs/** linguist-documentation
+*.md linguist-documentation
+packaging/** linguist-generated
