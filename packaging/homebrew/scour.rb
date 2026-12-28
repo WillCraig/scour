@@ -10,10 +10,12 @@
 # installs the SVG scrubber, not this tool. The tap formula lives in
 # WillCraig/homebrew-tap and installs via `brew install WillCraig/tap/scour`.
 #
-# STATUS: fill sha256 from the v0.1.0 tag tarball before publishing the tap
-# formula. The `url` below targets the v0.1.0 tag archive; never invent a
-# checksum. No `bottle` block: bottles need a released build/signing setup;
-# until then this formula builds from source. License: MIT (see LICENSE).
+# STATUS: v0.1.0 released. `url` is the v0.1.0 tag archive and `sha256` is
+# the verified checksum of that tarball. The published tap copy lives at
+# WillCraig/homebrew-tap (Formula/scour.rb) and installs via
+# `brew install WillCraig/tap/scour`. No `bottle` block: bottles need a
+# released build/signing setup; until then this formula builds from source.
+# License: MIT (see LICENSE).
 #
 # Build toolchain: scour is implemented in pure Blood
 # (`implementations/blood/` in the source tree) and is built here with the
@@ -31,7 +33,7 @@ class Scour < Formula
 
   url "https://github.com/WillCraig/scour/archive/refs/tags/v0.1.0.tar.gz"
   version "0.1.0"
-  sha256 ""
+  sha256 "7d40fcc5a1040b001ecb626c1694003d1f025dd8fba19fa56ec36ad25f29227d"
   license "MIT"
 
   def install

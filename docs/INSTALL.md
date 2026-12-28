@@ -1,6 +1,27 @@
 # Installing scour locally
 
-This page covers building scour from source on a Mac and putting the `scour` CLI on your `PATH`. There is no public release download, Homebrew tap, or notarized/signed binary yet; those are intentionally out of scope for this slice.
+This page covers installing scour on a Mac — Homebrew, prebuilt release binary, or building from source — and putting the `scour` CLI on your `PATH`.
+
+## Install from Homebrew
+
+```sh
+brew install WillCraig/tap/scour
+```
+
+The tap formula builds from source, so it needs the Blood 0.0.24 toolchain and clang 16+ (see Requirements below); it checks for both and fails with instructions if either is missing.
+
+## Install a release binary
+
+Prebuilt arm64 binaries are attached to [GitHub releases](https://github.com/WillCraig/scour/releases) (v0.1.0 and later). Download the binary and `SHA256SUMS`, verify, and install:
+
+```sh
+shasum -a 256 -c SHA256SUMS
+chmod +x scour-v0.1.0-arm64-macos
+install -d "$HOME/.local/bin"
+install -m 0755 scour-v0.1.0-arm64-macos "$HOME/.local/bin/scour"
+```
+
+Release binaries are ad-hoc signed, not Developer ID signed or notarized; if Gatekeeper quarantines the download, remove the attribute with `xattr -d com.apple.quarantine "$HOME/.local/bin/scour"` (or build from source).
 
 ## Requirements
 
