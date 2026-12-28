@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/WillCraig/scour)](https://github.com/WillCraig/scour/releases)
 
-**Fast, safe, opinionated macOS disk cleanup for developers.** scour knows what Xcode `DerivedData`, `.xcresult` bundles, Swift `.build`, Rust `target/`, JS `node_modules` / `.next`, stale git worktrees, scratch clones, and package-manager caches actually are — and it understands git state well enough to clean them without losing work.
+**Fast, safe, opinionated macOS disk cleanup for developers.** scour knows what Xcode `DerivedData`, `.xcresult` bundles, Swift `.build`, Rust `target/`, JS `node_modules` / `.next`, stale git worktrees, scratch clones, the generic per-app caches and logs in `~/Library`, and package-manager caches actually are — and it understands git state well enough to clean them without losing work.
 
 It is built to be fast enough that scanning before cleaning is something you actually do.
 
@@ -38,6 +38,8 @@ install -m 0755 scour-v0.1.0-arm64-macos "$HOME/.local/bin/scour"
 
 The release binary is not notarized; if Gatekeeper quarantines it, remove the attribute with `xattr -d com.apple.quarantine "$HOME/.local/bin/scour"`.
 
+The `v0.1.0` prebuilt predates the opt-in `--clear-simulators` flag described below — build from source for current `main`.
+
 **From source**:
 
 ```sh
@@ -67,6 +69,19 @@ scour clean --root ~/Developer     # dry run by default — deletes nothing
 
 Review the dry run and configure the paths you care about in `~/.config/scour/config.toml` (see [docs/SPEC.md](docs/SPEC.md)). Only pass `clean --apply` after reviewing what it would remove.
 
+### Generic per-app caches and logs (opt-in)
+
+The broad `~/Library` sweeps are never on by default. They need **both** opt-ins — naming the categories *and* enabling global scope (naming a category alone does not reach outside your roots):
+
+```sh
+scour scan --include-global-caches --category library-caches,library-logs,app-support-caches,dev-app-caches,dev-app-logs,apple-caches
+scour clean --include-global-caches --category library-caches,library-logs,app-support-caches,dev-app-caches,dev-app-logs,apple-caches  # dry run; add --apply only after review
+```
+
+`library-caches`/`library-logs` cover per-app `~/Library/Caches/*` and `~/Library/Logs/*`; `app-support-caches` covers enumerated Electron app caches (Slack, VS Code, Discord, …); `dev-app-caches`/`dev-app-logs` cover Cursor, JetBrains, Zed, OpenCode, and Playwright MCP; `apple-caches` covers the Help, GeoServices, and CrashReporter buckets. Defaults are 14 days for caches and 30 days for logs (config `[age]`), and a cache whose app is currently running is refused. Every category, threshold, and path is enumerated in [docs/SPEC.md](docs/SPEC.md).
+
+Other read-only commands worth trying: `scour analyze ~/Developer` (largest-paths tree), `scour status` (disk/memory/pressure), and `scour optimize` (named maintenance tasks such as `clear-font-caches`; dry-run by default, `--apply` to run — `scour optimize` lists them).
+
 ### Full simulator clear before an Xcode update
 
 Clearing every simulator device and runtime is a separate, explicit opt-in (never a default, category, or config setting):
@@ -92,7 +107,7 @@ It calls `simctl` only (never `rm`), stops at the first error, reports before/af
 
 ## What it cleans
 
-Developer artifacts inside project trees (`derived-data`, `xcresult`, `swift-build`, `rust-target`, `node-modules`, `next-build`, `gradle-cache`, `maven-cache`, `bun-cache`, git worktrees and scratch clones), stale package caches, logs, Trash, installers, browser caches, Xcode simulators/XCTest devices/DeviceSupport, Electron and dev-app caches/logs, plus report-only surfaces such as Docker Desktop, Colima, iOS backups, and Time Machine local snapshots.
+Inside project trees: `.xcresult` bundles, Swift `.build`, Rust `target/`, `node_modules`, `.next`, stale git worktrees, and scratch clones. By default at global scope: Xcode `DerivedData`, Homebrew/Cargo/npm and uv/pip caches, browser caches (including GoogleUpdater CRX/old files, old Chrome versions, and Crashpad reports), installers in Downloads/Desktop, plus report-only iOS backups, Time Machine local snapshots, and Docker Desktop/Colima footprints; the pnpm store is prune-only. Generic per-app caches and logs — `library-caches`, `library-logs`, `app-support-caches` (enumerated Electron apps), `dev-app-caches`/`dev-app-logs` (Cursor, JetBrains, Zed, OpenCode, Playwright MCP), and `apple-caches` (Help/GeoServices/CrashReporter) — plus `simulator`/`xctest-device`/`device-support`, `gradle-cache`/`maven-cache`/`bun-cache`, `orphan-leftover` (leftovers of uninstalled apps; bundle-id matches only, never an uninstaller), `trash`, and `package-manager-purge` (report-only would-reclaim entries for pnpm, Corepack, bun, pip, Go, gh, and npm — purge commands are reported, never run) are opt-in: 19 categories run by default, and the rest are discovered only when named with `--category` **and** global scope is enabled (`--include-global-caches`, config, or a root covering `$HOME`).
 
 Every category, its exact paths, thresholds, and opt-in rules are enumerated in [docs/SPEC.md](docs/SPEC.md) and reconciled against Mole in [docs/MOLE-PARITY.md](docs/MOLE-PARITY.md).
 
@@ -115,7 +130,7 @@ Blood 0.0.24 has no macOS status-item (`MenuBarExtra`) API, so this is a regular
 - [**Mole parity**](docs/MOLE-PARITY.md): 2026-12-27 coverage reconciliation and timing comparison.
 - [**Soak note**](docs/SOAK.md): overnight read-only real-tree soak (#56).
 - [**Architecture**](docs/ARCHITECTURE.md) · [**Roadmap**](docs/ROADMAP.md) · [**Packaging**](packaging/README.md).
-- [**TUI research**](docs/TUI-RESEARCH.md): mole-like terminal UI evaluation (Blood `pkg/tui` vs OpenTUI/Bubble Tea) and slice plan (#78).
+- [**TUI research**](docs/TUI-RESEARCH.md): mole-like terminal UI evaluation (Blood `pkg/tui` vs OpenTUI/Bubble Tea) and slice plan (#78). No TUI binary ships yet — the build is tracked in #82.
 
 ## License
 
