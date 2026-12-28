@@ -1,0 +1,381 @@
+namespace scour
+
+/// Full simulator clear (issue #61): an explicit `clean --clear-simulators`
+/// mode that clears devices and runtimes ONLY through simctl, in a fixed
+/// order, with a dry-run report (device count, runtimes, CoreSimulator size)
+/// when --apply is absent. It never touches the CoreSimulator directory with
+/// filesystem deletion, never reads a config value to enable itself, and
+/// treats every simctl failure as fail-closed (stop, report, no fallback).
+pub struct SimClearState {
+    pub devices_known: bool,
+    pub device_count: u64,
+    pub runtimes_known: bool,
+    pub runtimes: Vec<str>,
+    pub size_known: bool,
+    pub size_bytes: u64,
+}
+
+pub struct SimClearCmd {
+    pub argv: Vec<str>,
+    pub label: str,
+    pub status: str,
+    pub exit_code: Option<i64>,
+}
+
+pub struct SimClearReport {
+    pub mode: str,
+    pub path: str,
+    pub before: SimClearState,
+    pub after: Option<SimClearState>,
+    pub commands: Vec<SimClearCmd>,
+    pub cleared: bool,
+}
+
+pub const SIM_CLEAR_HELP_PREFIX: str = "  --clear-simulators   clean only: full clear via simctl only (dry-run by default):\n                          shutdown all, delete all, delete unavailable, runtime delete all.\n                          Reports device count, runtimes and CoreSimulator size; with\n                          --apply stops on the first simctl error (no filesystem fallback).\n                          Cannot be enabled from config and cannot be combined with scan\n                          flags or selections. --json/--apply/--config only.\n"
+
+pub fn planned_sim_clear_commands() -> Vec<SimClearCmd> {
+    let out: Vec<SimClearCmd> = []
+    out.push(SimClearCmd { argv: ["shutdown", "all"], label: "simctl shutdown all", status: "planned", exit_code: .None })
+    out.push(SimClearCmd { argv: ["delete", "all"], label: "simctl delete all", status: "planned", exit_code: .None })
+    out.push(SimClearCmd { argv: ["delete", "unavailable"], label: "simctl delete unavailable", status: "planned", exit_code: .None })
+    out.push(SimClearCmd { argv: ["runtime", "delete", "all"], label: "simctl runtime delete all", status: "planned", exit_code: .None })
+    out
+}
+
+priv fn json_obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let ks: [str] = keys.view_of()
+            let vs: [std.json.Value] = values.view_of()
+            for i in 0..ks.len() {
+                if ks[i] == key { return .Some(vs[i].clone()) }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn parse_sim_device_count(text: str) -> Option<u64> {
+    let dom = try { std.json.decode_value_bytes(text, 256u64)? } catch { std.json.Bad { .. } => return .None }
+    let devs = match json_obj_get(dom, "devices") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    match devs {
+        .Object { keys: _, values } => {
+            let vs: [std.json.Value] = values.view_of()
+            let count: u64 = 0
+            for val in vs {
+                match val {
+                    .List { items } => {
+                        let n: u64 = 0
+                        for _ in items.view_of() { n = n + 1 }
+                        count = count + n
+                    }
+                    _ => return .None,
+                }
+            }
+            .Some(count)
+        }
+        _ => .None,
+    }
+}
+
+pub fn parse_sim_runtime_ids(text: str) -> Option<Vec<str>> {
+    let dom = try { std.json.decode_value_bytes(text, 256u64)? } catch { std.json.Bad { .. } => return .None }
+    let runtimes = match json_obj_get(dom, "runtimes") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    match runtimes {
+        .List { items } => {
+            let out: Vec<str> = []
+            for el in items.view_of() {
+                match json_obj_get(el.clone(), "identifier") {
+                    .Some(.Str { value }) => out.push(value.clone()),
+                    _ => return .None,
+                }
+            }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+priv fn measure_core_simulator_size(path: str) -> (u64, bool) needs { scour.Seams, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    if !ScourPaths.exists(path) { return (0u64, true) }
+    let rep = ProgressReporter.new(false, "clean", "dry-run")
+    let stats = walk_path(path.clone(), mut rep, path)
+    (stats.bytes, stats.errors.is_empty())
+}
+
+pub fn snapshot_sim_clear_state() -> SimClearState needs { scour.Seams, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let home = ScourPaths.home()
+    let path = "${home}/Library/Developer/CoreSimulator"
+    let st = SimClearState {
+        devices_known: false,
+        device_count: 0u64,
+        runtimes_known: false,
+        runtimes: [],
+        size_known: false,
+        size_bytes: 0u64,
+    }
+    let dr = simctl_run(["list", "devices", "--json"], 20.0)
+    if !dr.timed_out && dr.exit_code == 0 {
+        match parse_sim_device_count(dr.stdout.clone()) {
+            .Some(n) => {
+                st.device_count = n
+                st.devices_known = true
+            }
+            .None => (),
+        }
+    }
+    let rr = simctl_run(["list", "runtimes", "--json"], 20.0)
+    if !rr.timed_out && rr.exit_code == 0 {
+        match parse_sim_runtime_ids(rr.stdout.clone()) {
+            .Some(ids) => {
+                st.runtimes = ids
+                st.runtimes_known = true
+            }
+            .None => (),
+        }
+    }
+    let (bytes, known) = measure_core_simulator_size(path)
+    st.size_bytes = bytes
+    st.size_known = known
+    st
+}
+
+priv fn state_json(s: SimClearState) -> str {
+    let rts = ""
+    let first = true
+    for rt in s.runtimes {
+        if !first { rts.push(", ") }
+        first = false
+        rts.push(json_escape(rt))
+    }
+    "{ \"devices_known\": ${bool_str_clear(s.devices_known)}, \"device_count\": ${s.device_count}, \"runtimes_known\": ${bool_str_clear(s.runtimes_known)}, \"runtimes\": [${rts}], \"size_known\": ${bool_str_clear(s.size_known)}, \"size_bytes\": ${s.size_bytes} }"
+}
+
+priv fn bool_str_clear(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn opt_str_clear(v: Option<str>) -> str {
+    match v {
+        .Some(s) => json_escape(s),
+        .None => "null",
+    }
+}
+
+priv fn opt_i64_clear(v: Option<i64>) -> str {
+    match v {
+        .Some(n) => "${n}",
+        .None => "null",
+    }
+}
+
+priv fn error_parts_clear(errors: Vec<ScourErrorEntry>) -> str {
+    let out = ""
+    let first = true
+    for e in errors {
+        if !first { out.push(", ") }
+        first = false
+        out.push("{\"path\": ${json_escape(e.path)}, \"message\": ${json_escape(e.message)}}")
+    }
+    out
+}
+
+pub fn simulator_clear_json(mode: str, report: SimClearReport, errors: Vec<ScourErrorEntry>) -> str needs { std.sys.Clock, std.sys.Env } {
+    let lines: Vec<str> = []
+    lines.push("{")
+    lines.push("  \"schema_version\": 1,")
+    lines.push("  \"tool\": { \"name\": \"scour\", \"version\": \"0.1.0\", \"implementation\": \"${TOOL_IMPLEMENTATION}\" },")
+    lines.push("  \"command\": \"clean\",")
+    lines.push("  \"mode\": ${json_escape(mode)},")
+    lines.push("  \"generated_at\": ${json_escape(now_rfc3339())},")
+    lines.push("  \"roots\": [],")
+    lines.push("  \"filters\": { \"categories\": [], \"older_than_days\": 0, \"include_global_caches\": false, \"permanent\": false, \"clear_simulators\": true },")
+    lines.push("  \"summary\": {")
+    lines.push("    \"item_count\": 0,")
+    lines.push("    \"total_bytes\": 0,")
+    lines.push("    \"reclaimable_bytes\": 0,")
+    lines.push("    \"skipped_bytes\": 0,")
+    lines.push("    \"freed_bytes\": 0,")
+    lines.push("    \"trashed_bytes\": 0,")
+    lines.push("    \"by_category\": {},")
+    lines.push("    \"by_scope\": {}")
+    lines.push("  },")
+    lines.push("  \"simulator_clear\": {")
+    lines.push("    \"mode\": ${json_escape(mode)},")
+    lines.push("    \"core_simulator_path\": ${json_escape(report.path)},")
+    lines.push("    \"before\": ${state_json(report.before)},")
+    let after_str = match report.after {
+        .Some(a) => state_json(a),
+        .None => "null",
+    }
+    lines.push("    \"after\": ${after_str},")
+    lines.push("    \"commands\": [")
+    let idx: u64 = 0
+    for c in report.commands {
+        let argv_str = ""
+        let firsta = true
+        for a in c.argv {
+            if !firsta { argv_str.push(", ") }
+            firsta = false
+            argv_str.push(json_escape(a))
+        }
+        let line = "      { \"command\": ${json_escape(c.label)}, \"argv\": [${argv_str}], \"status\": ${json_escape(c.status)}, \"exit_code\": ${opt_i64_clear(c.exit_code)} }"
+        if idx + 1 < report.commands.len() { line.push(",") }
+        lines.push(line)
+        idx = idx + 1
+    }
+    lines.push("    ],")
+    lines.push("    \"cleared\": ${bool_str_clear(report.cleared)}")
+    lines.push("  },")
+    lines.push("  \"excluded_paths\": [],")
+    lines.push("  \"items\": [],")
+    lines.push("  \"errors\": [${error_parts_clear(errors)}]")
+    lines.push("}")
+    join_strs(lines, "\n")
+}
+
+priv fn commands_text(commands: Vec<SimClearCmd>) -> str {
+    let out = ""
+    for c in commands {
+        let code = match c.exit_code {
+            .Some(n) => " exit_code=${n}",
+            .None => "",
+        }
+        out.push("  ${c.status}\t${c.label}${code}\n")
+    }
+    out
+}
+
+pub fn simulator_clear_human(report: SimClearReport, errors: Vec<ScourErrorEntry>) -> str {
+    let out = "scour clean --clear-simulators (${report.mode})\n"
+    out.push("CoreSimulator: ${report.path}\n")
+    let bsize = if report.before.size_known { human_bytes(report.before.size_bytes) } else { "unknown" }
+    out.push("before: ${report.before.device_count} devices, ${report.before.runtimes.len()} runtimes, ${bsize}\n")
+    let rts_before = if report.before.runtimes_known { join_strs(report.before.runtimes.clone(), ", ") } else { "unknown" }
+    let rts_before_show = if rts_before.is_empty() { "(none)" } else { rts_before }
+    out.push("  runtimes: ${rts_before_show}\n")
+    out.push("commands:\n")
+    out.push(commands_text(report.commands.clone()))
+    match report.after {
+        .Some(a) => {
+            let asize = if a.size_known { human_bytes(a.size_bytes) } else { "unknown" }
+            out.push("after: ${a.device_count} devices, ${a.runtimes.len()} runtimes, ${asize}\n")
+            let rts_after = if a.runtimes_known { join_strs(a.runtimes.clone(), ", ") } else { "unknown" }
+            let rts_after_show = if rts_after.is_empty() { "(none)" } else { rts_after }
+            out.push("  runtimes: ${rts_after_show}\n")
+        }
+        .None => out.push("after: not run (dry run; nothing deleted)\n"),
+    }
+    if report.mode == "dry-run" {
+        out.push("result: dry run — would clear ${report.before.device_count} devices and ${report.before.runtimes.len()} runtimes; nothing deleted\n")
+    } else if report.cleared {
+        out.push("result: simulator clear completed via simctl\n")
+    } else {
+        out.push("result: simulator clear FAILED or incomplete; see commands/errors above (no filesystem fallback)\n")
+    }
+    for e in errors {
+        out.push("error: ${e.path}: ${e.message}\n")
+    }
+    let trimmed = out[0u64..out.len() - 1].clone()
+    trimmed
+}
+
+pub fn run_clear_simulators(json: bool, apply: bool) -> u8 needs { scour.Seams, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let mode = if apply { "apply" } else { "dry-run" }
+    let home = ScourPaths.home()
+    let path = "${home}/Library/Developer/CoreSimulator"
+    let before = snapshot_sim_clear_state()
+    let errors: Vec<ScourErrorEntry> = []
+    let commands = planned_sim_clear_commands()
+    let after: Option<SimClearState> = .None
+    let cleared = false
+    let probed_ok = before.devices_known && before.runtimes_known
+    if !probed_ok {
+        for c in mut commands { c.status = "not_run" }
+        errors.push(ScourErrorEntry { path: "simctl", message: "simctl list devices/runtimes failed or returned malformed output; failing closed without clearing anything" })
+    } else if apply {
+        for c in mut commands { c.status = "not_run" }
+        loop (i: u64 = 0) {
+            if i >= commands.len() { break i }
+            let res = simctl_run(commands[i].argv.clone(), 120.0)
+            if res.timed_out || res.exit_code != 0 {
+                commands[i].status = "failed"
+                commands[i].exit_code = .Some(res.exit_code)
+                let timed = if res.timed_out { " (timed out)" } else { "" }
+                errors.push(ScourErrorEntry {
+                    path: "simctl",
+                    message: "${commands[i].label} failed (exit_code=${res.exit_code}${timed}); stopped at command ${i + 1} of ${commands.len()}; remaining commands not run; no filesystem fallback",
+                })
+                break i
+            }
+            commands[i].status = "completed"
+            commands[i].exit_code = .Some(0)
+            continue(i + 1)
+        }
+        let after_state = snapshot_sim_clear_state()
+        let all_done = true
+        for c in commands {
+            if c.status != "completed" { all_done = false }
+        }
+        cleared = all_done
+        if !after_state.devices_known || !after_state.runtimes_known {
+            errors.push(ScourErrorEntry { path: "simctl", message: "after-state simctl list failed or returned malformed output; before/after report incomplete" })
+        }
+        after = .Some(after_state)
+    }
+    if !before.size_known {
+        errors.push(ScourErrorEntry { path: path.clone(), message: "CoreSimulator size could not be fully measured (some entries unreadable); reported size is partial" })
+    }
+    match after.clone() {
+        .Some(a) => {
+            if !a.size_known {
+                errors.push(ScourErrorEntry { path: path.clone(), message: "after CoreSimulator size could not be fully measured (some entries unreadable); reported size is partial" })
+            }
+        }
+        .None => (),
+    }
+    let report = SimClearReport {
+        mode: mode.clone(),
+        path: path.clone(),
+        before,
+        after,
+        commands,
+        cleared,
+    }
+    if json {
+        print_clear_stdout(simulator_clear_json(mode.clone(), report, errors.clone()))
+    } else {
+        print_clear_stdout(simulator_clear_human(report, errors.clone()))
+    }
+    if errors.is_empty() { 0u8 } else { 1u8 }
+}
+
+priv fn print_clear_stdout(text: str) needs { std.sys.Stdio } {
+    let _ok = try { std.sys.Stdio.write_out(text)?; true } catch { std.sys.IoError { .. } => false }
+    let _nl = try { std.sys.Stdio.write_out("\n")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+test "parse sim snapshot json" {
+    let devices_json = "{\"devices\": {\"R1\": [{\"udid\": \"U1\", \"state\": \"Shutdown\"}, {\"udid\": \"U2\", \"state\": \"Booted\"}], \"R2\": [{\"udid\": \"U3\", \"state\": \"Shutdown\"}]}}"
+    assert parse_sim_device_count(devices_json) == .Some(3u64)
+    assert parse_sim_device_count("{\"devices\": {}}") == .Some(0u64)
+    assert parse_sim_device_count("{bad") == .None
+    let runtimes_json = "{\"runtimes\": [{\"identifier\": \"R1\", \"version\": \"17.0\"}, {\"identifier\": \"R2\"}]}"
+    match parse_sim_runtime_ids(runtimes_json) {
+        .Some(ids) => {
+            assert ids.len() == 2u64
+            assert ids[0] == "R1"
+            assert ids[1] == "R2"
+        }
+        .None => assert false,
+    }
+    assert parse_sim_runtime_ids("{\"runtimes\": [{\"version\": \"1\"}]}") == .None
+    assert planned_sim_clear_commands().len() == 4u64
+}

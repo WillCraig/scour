@@ -67,6 +67,17 @@ scour clean --root ~/Developer     # dry run by default — deletes nothing
 
 Review the dry run and configure the paths you care about in `~/.config/scour/config.toml` (see [docs/SPEC.md](docs/SPEC.md)). Only pass `clean --apply` after reviewing what it would remove.
 
+### Full simulator clear before an Xcode update
+
+Clearing every simulator device and runtime is a separate, explicit opt-in (never a default, category, or config setting):
+
+```sh
+scour clean --clear-simulators            # dry run: device count, runtimes, CoreSimulator size; nothing deleted
+scour clean --clear-simulators --apply    # simctl shutdown all → delete all → delete unavailable → runtime delete all
+```
+
+It calls `simctl` only (never `rm`), stops at the first error, reports before/after device count and CoreSimulator size, and never falls back to filesystem deletion.
+
 ## Safety by default
 
 - `scour clean` is a **dry run by default**; it removes items only with `--apply`, and then it **moves them to Trash by default** (recoverable — reported as `trashed_bytes`, not freed). `--permanent` restores hard deletion. Git worktrees and simulator devices go through `git worktree remove` / `simctl delete`, because Trash cannot unregister them from their parent tools.

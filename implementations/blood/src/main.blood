@@ -7,6 +7,7 @@ pub const HELP_TEXT: str = r#"scour — fast, safe cleanup of macOS developer di
 USAGE:
     scour scan [--json] [--progress] [--category <list>] [--older-than <days>] [--root <dir>]... [<root>...] [--include-global-caches] [--config <path>]
   scour clean [--json] [--apply] [--permanent] [--progress] [--selection-file <path>] [--path <path>]... [--category <list>] [--older-than <days>] [--root <dir>]... [<root>...] [--include-global-caches] [--config <path>]
+  scour clean --clear-simulators [--json] [--apply] [--config <path>]
   scour analyze [--json] [--top <n>] [--depth <n>] [--config <path>] [<path>]
   scour doctor [--json] [--config <path>]
   scour optimize <task> [--json] [--apply] [--config <path>]
@@ -48,6 +49,12 @@ FLAGS:
   --progress              scan/clean: NDJSON progress events on stderr (stdout unchanged).
   --selection-file <path> clean only: JSON selection {"schema_version":1,"paths":[...],"categories":[...]}.
   --path <path>           clean only: one explicitly selected path (repeatable).
+  --clear-simulators      clean only: full simulator clear via simctl only, dry-run by
+                          default: shutdown all, delete all, delete unavailable, runtime
+                          delete all. Reports device count, runtimes, CoreSimulator size.
+                          With --apply stops on the first simctl error; never falls back to
+                          filesystem deletion. Cannot be enabled from config; cannot be
+                          combined with scan flags/selections; only --json/--apply/--config.
   --config <path>         Config file (default ~/.config/scour/config.toml).
   --version               Print version.
   --help                  Print this help.
@@ -74,6 +81,7 @@ pub struct Options {
     pub json: bool,
     pub apply: bool,
     pub permanent: bool,
+    pub clear_simulators: bool,
     pub progress: bool,
     pub selection_file: Option<str>,
     pub selection_paths: Vec<str>,
@@ -96,6 +104,7 @@ pub fn Options.new() -> Options {
         json: false,
         apply: false,
         permanent: false,
+        clear_simulators: false,
         progress: false,
         selection_file: .None,
         selection_paths: [],
@@ -145,6 +154,8 @@ pub fn parse_args(args: Vec<str>) -> Options needs { std.sys.Stdio, std.os.Libc 
             opts.apply = true
         } else if arg == "--permanent" {
             opts.permanent = true
+        } else if arg == "--clear-simulators" {
+            opts.clear_simulators = true
         } else if arg == "--progress" {
             opts.progress = true
         } else if arg == "--selection-file" {
@@ -265,6 +276,23 @@ pub fn parse_args(args: Vec<str>) -> Options needs { std.sys.Stdio, std.os.Libc 
         fail_usage("--permanent is only valid for clean")
     }
     let has_selection = opts.selection_file.is_some() || !opts.selection_paths.is_empty()
+    if opts.clear_simulators {
+        if opts.command != "clean" {
+            fail_usage("--clear-simulators is only valid for clean")
+        }
+        if opts.permanent {
+            fail_usage("--clear-simulators cannot be combined with --permanent")
+        }
+        if has_selection {
+            fail_usage("--clear-simulators cannot be combined with --selection-file/--path")
+        }
+        if opts.progress {
+            fail_usage("--clear-simulators cannot be combined with --progress")
+        }
+        if opts.has_category_arg || opts.older_than.is_some() || opts.include_global_caches || opts.fresh_build_days.is_some() || !opts.roots_arg.is_empty() {
+            fail_usage("--clear-simulators cannot be combined with --category/--older-than/--root/--include-global-caches/--fresh-build-days")
+        }
+    }
     if opts.command == "doctor" && (opts.include_global_caches || opts.fresh_build_days.is_some()) {
         fail_usage("--include-global-caches/--fresh-build-days are only valid for scan/clean")
     }
@@ -1331,6 +1359,9 @@ pub fn run_all(args: Vec<str>) -> u8 needs { scour.Seams, scour.ParentPid, scour
         .None => return 2u8,
     }
 
+    if opts.command == "clean" && opts.clear_simulators {
+        return run_clear_simulators(opts.json, opts.apply)
+    }
     if opts.command == "status" {
         return run_status(opts.json, config, find_git())
     }

@@ -40,6 +40,12 @@ scour \- fast, safe cleanup of macOS developer disk junk
 .RB [ \-\-config
 .IR path ]
 .PP
+.B scour clean \-\-clear\-simulators
+.RB [ \-\-json ]
+.RB [ \-\-apply ]
+.RB [ \-\-config
+.IR path ]
+.PP
 .B scour analyze
 .RB [ \-\-json ]
 .RB [ \-\-top
@@ -222,6 +228,17 @@ emptied. Exceptions even with Trash semantics: git\-worktree items use
 simulator and XCTest device items use
 .BR simctl\ delete ,
 and items already in Trash (category trash) are permanently removed.
+.TP
+.B \-\-clear\-simulators
+clean only, dry\-run by default: full simulator clear through simctl
+only. Without \-\-apply, reports device count, runtimes, and
+CoreSimulator size and runs no mutations. With \-\-apply, runs exactly
+\fBsimctl shutdown all\fR, \fBsimctl delete all\fR,
+\fBsimctl delete unavailable\fR, \fBsimctl runtime delete all\fR in
+that order, stops on the first error, reports before/after device
+count and CoreSimulator size in JSON/human output, and never falls
+back to filesystem deletion. Cannot be enabled from config; cannot be
+combined with \-\-permanent, \-\-progress, selections, or scan flags.
 .TP
 .B \-\-progress
 scan and clean only: emit NDJSON progress events (schema_version 1)

@@ -95,7 +95,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys,
         }
         if suite.is_empty() {
             print_err_line("usage: scourtest <suite> [--binary PATH] [--keep-fixtures]")
-            print_err_line("suites: main 05 06 07 08 09 10 11 12")
+            print_err_line("suites: main 05 06 07 08 09 10 11 12 13 14")
             return 2u8
         }
         let binary = match resolve_binary(cli_binary.clone()) {
@@ -122,6 +122,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys,
             "11" | "mount-guard" | "contract-tests-11-mount-guard" => run_suite11(binary.clone(), production_binary(cli_production.clone()), keep),
             "12" | "git-tracked" | "contract-tests-12-git-tracked" => run_suite12(binary.clone(), production_binary(cli_production.clone()), keep),
             "13" | "mole-parity" | "contract-tests-13-mole-parity" => run_suite13(binary.clone(), keep),
+            "14" | "clear-simulators" | "contract-tests-14-clear-simulators" => run_suite14(binary.clone(), keep),
             "main" | "contract-tests" => run_suitemain(binary.clone(), keep),
             _ => {
                 print_err_line("error: unknown suite '${suite}'")

@@ -112,7 +112,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 (cd implementations/blood && blood build --release -o /tmp/scour-blood)
 (cd implementations/blood/fixture && blood build --release -o /tmp/scour-blood-fixture)
 (cd bench/runner && blood build --release -o /tmp/scourtest)
-for suite in main 05 06 07 08 09 10; do SCOUR_BIN=/tmp/scour-blood-fixture /tmp/scourtest $suite; done
+for suite in main 05 06 07 08 09 10 13 14; do SCOUR_BIN=/tmp/scour-blood-fixture /tmp/scourtest $suite; done
 SCOUR_BIN=/tmp/scour-blood-fixture /tmp/scourtest 11 --production-binary /tmp/scour-blood
 SCOUR_BIN=/tmp/scour-blood-fixture /tmp/scourtest 12 --production-binary /tmp/scour-blood
 (cd apps/scour-menubar-blood && blood test)
