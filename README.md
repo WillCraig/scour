@@ -115,6 +115,7 @@ Blood 0.0.24 has no macOS status-item (`MenuBarExtra`) API, so this is a regular
 - [**Mole parity**](docs/MOLE-PARITY.md): 2026-12-27 coverage reconciliation and timing comparison.
 - [**Soak note**](docs/SOAK.md): overnight read-only real-tree soak (#56).
 - [**Architecture**](docs/ARCHITECTURE.md) · [**Roadmap**](docs/ROADMAP.md) · [**Packaging**](packaging/README.md).
+- [**TUI research**](docs/TUI-RESEARCH.md): mole-like terminal UI evaluation (Blood `pkg/tui` vs OpenTUI/Bubble Tea) and slice plan (#78).
 
 ## License
 
