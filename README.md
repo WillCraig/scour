@@ -1,5 +1,7 @@
 # scour
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 **Fast, safe, opinionated macOS disk cleanup for developers.** scour knows what Xcode `DerivedData`, `.xcresult` bundles, Swift `.build`, Rust `target/`, JS `node_modules` / `.next`, stale git worktrees, scratch clones, and package-manager caches actually are — and it understands git state well enough to clean them without losing work.
 
 It is built to be fast enough that scanning before cleaning is something you actually do.
@@ -86,4 +88,4 @@ Blood 0.0.24 has no macOS status-item (`MenuBarExtra`) API, so this is a regular
 
 ## License
 
-TBD — no license has been chosen yet. Until one is added, all rights are reserved.
+[MIT](LICENSE) © 2026 Will Craig
