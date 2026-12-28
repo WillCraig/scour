@@ -7,22 +7,13 @@
 # named `scour` (an SVG file scrubber, scour-project/scour). This file
 # therefore only ever installs via its fully-qualified tap name, e.g.
 # `brew install <tap-user>/<tap>/scour`; plain `brew install scour`
-# installs the SVG scrubber, not this tool. If the tap ever wants the
-# short name, this formula would need renaming — a decision for the
-# first public release, not made here.
+# installs the SVG scrubber, not this tool. The tap formula lives in
+# WillCraig/homebrew-tap and installs via `brew install WillCraig/tap/scour`.
 #
-# STATUS: PLACEHOLDER — read before publishing.
-# - The scour repository is currently private and has no tagged release
-#   tarball, so the `url` below is a placeholder for the intended
-#   first-release location and `sha256` is intentionally empty. Fill both
-#   in from the real release artifact at the first tagged release
-#   (compute the checksum from the actual tarball, e.g. `shasum -a 256`);
-#   never invent a checksum. Homebrew requires a real `sha256` and will
-#   refuse to fetch/audit-fail this formula until then.
-# - No `license` is declared yet: the project license is still TBD
-#   (see README.md). Add the SPDX license identifier when that is decided.
-# - No `bottle` block: bottles need a public tap and a build/signing setup
-#   that does not exist yet. Until then this formula builds from source.
+# STATUS: fill sha256 from the v0.1.0 tag tarball before publishing the tap
+# formula. The `url` below targets the v0.1.0 tag archive; never invent a
+# checksum. No `bottle` block: bottles need a released build/signing setup;
+# until then this formula builds from source. License: MIT (see LICENSE).
 #
 # Build toolchain: scour is implemented in pure Blood
 # (`implementations/blood/` in the source tree) and is built here with the
@@ -38,13 +29,10 @@ class Scour < Formula
   desc "Fast, safe cleanup of macOS developer disk junk"
   homepage "https://github.com/WillCraig/scour"
 
-  # TODO: at the first tagged public release, replace this placeholder url
-  # (the v0.1.0 tag does not exist yet) and fill in the real sha256 of the
-  # release tarball. See the STATUS note at the top of this file.
   url "https://github.com/WillCraig/scour/archive/refs/tags/v0.1.0.tar.gz"
   version "0.1.0"
   sha256 ""
-  # TODO: add `license` (SPDX identifier) once the project license is chosen.
+  license "MIT"
 
   def install
     blood = find_blood_compiler
