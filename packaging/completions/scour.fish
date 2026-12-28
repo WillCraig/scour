@@ -36,6 +36,7 @@ complete -c scour -n '__fish_seen_subcommand_from scan clean' -l fresh-build-day
 # clean only.
 complete -c scour -n '__fish_seen_subcommand_from clean' -l apply -d 'Actually remove items (without it, clean is a dry run; moves to Trash by default)'
 complete -c scour -n '__fish_seen_subcommand_from clean' -l permanent -d 'Hard-delete instead of moving items to Trash'
+complete -c scour -n '__fish_seen_subcommand_from clean' -l clear-simulators -d 'Full simulator clear via simctl only (dry-run by default; standalone clean mode)'
 complete -c scour -n '__fish_seen_subcommand_from clean' -l selection-file -r -d 'JSON selection file {"schema_version":1,"paths":[...],"categories":[...]}'
 complete -c scour -n '__fish_seen_subcommand_from clean' -l path -r -d 'One explicitly selected path (repeatable)'
 

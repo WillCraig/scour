@@ -249,14 +249,29 @@ pub fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(text)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-pub fn append_log(log_path: str, udid: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+pub fn append_log_line(log_path: str, line: str) -> bool needs { std.os.Libc, std.sys.Fs } {
     let existing_opt: Option<str> = try { .Some(std.sys.Fs.read_text(log_path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
     let existing = match existing_opt {
         .Some(t) => t.clone(),
         .None => "",
     }
     let _made = try { std.os.mkdir_all(parent_of(log_path))?; true } catch { std.os.Errno { .. } => false }
-    try { std.sys.write_text(log_path, "${existing}delete ${udid}\n")?; true } catch { std.sys.IoError { .. } => false }
+    try { std.sys.write_text(log_path, "${existing}${line}\n")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn append_log(log_path: str, udid: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    append_log_line(log_path, "delete ${udid}")
+}
+
+pub fn joined_args(args: Vec<str>) -> str {
+    let out = ""
+    let first = true
+    for a in args {
+        if !first { out.push(" ") }
+        first = false
+        out.push(a)
+    }
+    out
 }
 
 /// Removes the device dir under each simulator base in $HOME; symlinks
@@ -286,6 +301,8 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.FsSys } {
         let mode = std.sys.Env.var("SCOUR_FAKE_SIMCTL_MODE") ?? ""
         let state_path = std.sys.Env.var("SCOUR_FAKE_SIMCTL_STATE") ?? ""
         let log_path = std.sys.Env.var("SCOUR_FAKE_SIMCTL_LOG") ?? ""
+        let fail_on = std.sys.Env.var("SCOUR_FAKE_SIMCTL_FAIL_ON") ?? ""
+        let all_args = joined_args(args)
         if args.len() >= 2u64 && args[0] == "list" && args[1] == "devices" {
             if mode == "malformed" {
                 let _w = write_stdout("{not json at all")
@@ -317,6 +334,53 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.FsSys } {
                     return 1u8
                 }
             }
+        }
+        // Issue #61 full-clear commands (mutation commands logged; list does not log).
+        if args.len() == 2u64 && args[0] == "shutdown" && args[1] == "all" {
+            if !log_path.is_empty() { let _l = append_log_line(log_path, "shutdown all") }
+            if !fail_on.is_empty() && all_args == fail_on {
+                std.sys.Stdio.eprintln("simctl: simulated failure on shutdown all")
+                return 1u8
+            }
+            return 0u8
+        }
+        if args.len() == 2u64 && args[0] == "delete" && args[1] == "all" {
+            if !log_path.is_empty() { let _l = append_log_line(log_path, "delete all") }
+            if !fail_on.is_empty() && all_args == fail_on {
+                std.sys.Stdio.eprintln("simctl: simulated failure on delete all")
+                return 1u8
+            }
+            match load_devices(state_path) {
+                .Some(devs) => {
+                    for d in devs {
+                        let _del = delete_device_files(d.udid)
+                    }
+                    if !state_path.is_empty() {
+                        let _w = try { std.sys.write_text(state_path, "{\"devices\": {}}")?; true } catch { std.sys.IoError { .. } => false }
+                    }
+                    return 0u8
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("fake-simctl: cannot load state ${state_path}")
+                    return 1u8
+                }
+            }
+        }
+        if args.len() == 2u64 && args[0] == "delete" && args[1] == "unavailable" {
+            if !log_path.is_empty() { let _l = append_log_line(log_path, "delete unavailable") }
+            if !fail_on.is_empty() && all_args == fail_on {
+                std.sys.Stdio.eprintln("simctl: simulated failure on delete unavailable")
+                return 1u8
+            }
+            return 0u8
+        }
+        if args.len() == 3u64 && args[0] == "runtime" && args[1] == "delete" && args[2] == "all" {
+            if !log_path.is_empty() { let _l = append_log_line(log_path, "runtime delete all") }
+            if !fail_on.is_empty() && all_args == fail_on {
+                std.sys.Stdio.eprintln("simctl: simulated failure on runtime delete all")
+                return 1u8
+            }
+            return 0u8
         }
         if args.len() == 2u64 && args[0] == "delete" {
             let udid = args[1].clone()

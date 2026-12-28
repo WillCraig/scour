@@ -117,7 +117,17 @@ _scour() {
             flags="--json --progress --category --older-than --root --include-global-caches --fresh-build-days --config --help -h"
             ;;
         clean)
-            flags="--json --apply --permanent --progress --selection-file --path --category --older-than --root --include-global-caches --fresh-build-days --config --help -h"
+            local clear_mode="" j
+            for (( j = 2; j < COMP_CWORD; j++ )); do
+                if [[ "${COMP_WORDS[j]}" == "--clear-simulators" ]]; then
+                    clear_mode=1
+                fi
+            done
+            if [[ -n "$clear_mode" ]]; then
+                flags="--json --apply --config --help -h"
+            else
+                flags="--json --apply --permanent --progress --selection-file --path --category --older-than --root --include-global-caches --fresh-build-days --clear-simulators --config --help -h"
+            fi
             ;;
         analyze)
             flags="--json --top --depth --config --help -h"

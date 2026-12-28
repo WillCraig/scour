@@ -1,0 +1,342 @@
+namespace scourtest
+
+// Contract tests for issue #61: opt-in clean --clear-simulators.
+// Fixtures only; uses a shell mock simctl that logs mutation commands.
+
+pub struct Fixture14 {
+    pub binary: str,
+    pub dir: str,
+    pub home: str,
+    pub config: str,
+    pub sim_script: str,
+    pub sim_state: str,
+    pub sim_runtimes: str,
+    pub sim_log: str,
+    pub sim_emptied: str,
+}
+
+pub fn fx14_p(fx: Fixture14, rel: str) -> str {
+    "${fx.home}/${rel}"
+}
+
+pub fn fx14_devices_dir(fx: Fixture14) -> str {
+    fx14_p(fx.clone(), "Library/Developer/CoreSimulator/Devices")
+}
+
+pub fn fx14_runtimes_dir(fx: Fixture14) -> str {
+    fx14_p(fx.clone(), "Library/Developer/CoreSimulator/Profiles/Runtimes")
+}
+
+pub fn fx14_reset(fx: Fixture14) needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    // Recreate the fixture home fresh for each scenario.
+    let cs = fx14_p(fx.clone(), "Library/Developer/CoreSimulator")
+    let _rm = remove_entry_h(cs.clone())
+    let dev1 = "${cs}/Devices/11111111-1111-1111-1111-111111111111"
+    let dev2 = "${cs}/Devices/22222222-2222-2222-2222-222222222222"
+    let rt = "${cs}/Profiles/Runtimes/iOS 17.0.simruntime"
+    write_text_h("${dev1}/data.bin", "sim-device-one-payload")
+    write_text_h("${dev2}/data.bin", "sim-device-two-payload")
+    write_text_h("${rt}/runtime.bin", "sim-runtime-payload")
+    write_text_h(fx.sim_state.clone(), "{\"devices\": {\"com.apple.CoreSimulator.SimRuntime.iOS-17-0\": [{\"udid\": \"11111111-1111-1111-1111-111111111111\", \"state\": \"Booted\", \"name\": \"PhoneA\", \"runtime\": \"com.apple.CoreSimulator.SimRuntime.iOS-17-0\"}, {\"udid\": \"22222222-2222-2222-2222-222222222222\", \"state\": \"Shutdown\", \"name\": \"PhoneB\", \"runtime\": \"com.apple.CoreSimulator.SimRuntime.iOS-17-0\"}]}}")
+    write_text_h(fx.sim_runtimes.clone(), "{\"runtimes\": [{\"identifier\": \"com.apple.CoreSimulator.SimRuntime.iOS-17-0\", \"name\": \"iOS 17.0\", \"version\": \"17.0\", \"isAvailable\": true}, {\"identifier\": \"com.apple.CoreSimulator.SimRuntime.watchOS-10-0\", \"name\": \"watchOS 10.0\", \"version\": \"10.0\", \"isAvailable\": true}]}")
+    let _ul = try { std.os.unlink(fx.sim_log.clone())?; true } catch { std.os.Errno { .. } => false }
+    let _ue = try { std.os.unlink(fx.sim_emptied.clone())?; true } catch { std.os.Errno { .. } => false }
+}
+
+pub fn fx14_run(fx: Fixture14, args: Vec<str>, extra_env: Vec<(str, str)>, mut state: CheckState) -> (RunResult, Option<std.json.Value>) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let env: Vec<(str, str)> = [
+        ("HOME", fx.home.clone()),
+        ("SCOUR_SIMCTL", fx.sim_script.clone()),
+        ("FAKE_SIM_STATE", fx.sim_state.clone()),
+        ("FAKE_SIM_RUNTIMES", fx.sim_runtimes.clone()),
+        ("FAKE_SIM_LOG", fx.sim_log.clone()),
+        ("FAKE_SIM_EMPTIED", fx.sim_emptied.clone()),
+        ("SCOUR_FAKE_TMUTIL_OUTPUT", ""),
+        ("SCOUR_TMUTIL", "/usr/bin/true"),
+    ]
+    let env_all = env.clone()
+    for (k, v) in extra_env { env_all.push((k.clone(), v.clone())) }
+    let cmd_args: Vec<str> = []
+    for a in args.clone() { cmd_args.push(a.clone()) }
+    if !args.is_empty() && (args[0] == "scan" || args[0] == "clean" || args[0] == "doctor") {
+        let has_config = false
+        for a in args.clone() {
+            if a == "--config" || a.starts_with("--config=") { has_config = true }
+        }
+        if !has_config {
+            cmd_args.push("--config")
+            cmd_args.push(fx.config.clone())
+        }
+    }
+    let r = run_binary(fx.binary.clone(), cmd_args, env_all, "", 120.0)
+    let data: Option<std.json.Value> = .None
+    if (r.exit_code == 0 || r.exit_code == 1) && r.stdout.trim().starts_with("{") {
+        data = parse_dom(r.stdout.clone())
+    }
+    (r, data)
+}
+
+pub fn fx14_log_lines(fx: Fixture14) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    match read_text_h(fx.sim_log.clone()) {
+        .Some(text) => {
+            for line in text.split("\n") {
+                let t = line.trim().clone()
+                if !t.is_empty() { out.push(t) }
+            }
+        }
+        .None => (),
+    }
+    out
+}
+
+pub fn fx14_build(binary: str) -> Fixture14 needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let dir = temp_dir_h("scour-14-clear-sim-")
+    let home = "${dir}/home"
+    mkdir_all_h("${home}/Developer")
+    let config = "${dir}/config.toml"
+    write_text_h(config.clone(), "roots = [\"~/Developer\"]\ninclude_global_caches = false\nprotected = []\n")
+    let sim_script = "${dir}/mock-simctl"
+    let sim_state = "${dir}/sim-state.json"
+    let sim_runtimes = "${dir}/sim-runtimes.json"
+    let sim_log = "${dir}/simctl.log"
+    let sim_emptied = "${dir}/sim-emptied"
+    let script = r#"#!/bin/sh
+if [ "$1" = "list" ] && [ "$2" = "devices" ]; then
+  if [ -f "$FAKE_SIM_EMPTIED" ]; then printf '%s\n' '{"devices": {}}'; else cat "$FAKE_SIM_STATE"; fi
+  exit 0
+fi
+if [ "$1" = "list" ] && [ "$2" = "runtimes" ]; then
+  if [ -f "$FAKE_SIM_EMPTIED" ]; then printf '%s\n' '{"runtimes": []}'; else cat "$FAKE_SIM_RUNTIMES"; fi
+  exit 0
+fi
+if [ -n "$FAKE_SIM_FAIL_BEFORE_LOG" ] && [ "$*" = "$FAKE_SIM_FAIL_BEFORE_LOG" ]; then exit 1; fi
+echo "$*" >> "$FAKE_SIM_LOG"
+if [ -n "$FAKE_SIM_FAIL_ON" ] && [ "$*" = "$FAKE_SIM_FAIL_ON" ]; then exit 1; fi
+if [ "$1" = "delete" ] && [ "$2" = "all" ]; then
+  rm -rf "$HOME/Library/Developer/CoreSimulator/Devices"
+  mkdir -p "$HOME/Library/Developer/CoreSimulator/Devices"
+  touch "$FAKE_SIM_EMPTIED"
+fi
+exit 0
+"#
+    write_text_h(sim_script.clone(), script)
+    chmod755_h(sim_script.clone())
+    let fx = Fixture14 { binary: binary.clone(), dir: dir.clone(), home: home.clone(), config: config.clone(), sim_script: sim_script.clone(), sim_state: sim_state.clone(), sim_runtimes: sim_runtimes.clone(), sim_log: sim_log.clone(), sim_emptied: sim_emptied.clone() }
+    fx14_reset(fx.clone())
+    fx
+}
+
+pub fn fx14_cmds_list(d: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let sc = dom_get_or_null(d.clone(), "simulator_clear")
+    for it in dom_list(dom_get_or_null(sc, "commands")) ?? [] {
+        out.push(it.clone())
+    }
+    out
+}
+
+pub fn run_suite14(binary: str, keep_fixtures: bool) -> u8 needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock } {
+    let state = CheckState.new()
+    print_line("binary: ${binary}")
+    let fx = fx14_build(binary.clone())
+
+    print_line("== #61 flag absent: default scan + safe apply never touches simulators ==")
+    fx14_reset(fx.clone())
+    let (r, scan_data) = fx14_run(fx.clone(), ["scan", "--json"], [], mut state)
+    check(mut state, r.exit_code == 0 && scan_data.is_some(), "#61 flag-absent scan exits 0", "rc=${r.exit_code} err=${r.stderr}")
+    match scan_data.clone() {
+        .Some(d) => {
+            check(mut state, dom_is_null_or_absent(d.clone(), "simulator_clear"), "#61 flag-absent scan has no simulator_clear field", "")
+            let sim_items: u64 = 0
+            for it in items_list_of(d.clone()) {
+                if item_str(it.clone(), "category") == "simulator" || item_str(it.clone(), "category") == "xctest-device" { sim_items = sim_items + 1 }
+            }
+            check(mut state, sim_items == 0u64, "#61 flag-absent default scan selects no simulator items", "got ${sim_items}")
+        }
+        .None => (),
+    }
+    let (r, apply_data) = fx14_run(fx.clone(), ["clean", "--json", "--apply", "--permanent"], [], mut state)
+    check(mut state, r.exit_code == 0 && apply_data.is_some(), "#61 flag-absent safe apply exits 0", "rc=${r.exit_code} err=${r.stderr}")
+    let log0 = fx14_log_lines(fx.clone())
+    check(mut state, log0.is_empty(), "#61 flag-absent apply invoked zero simctl mutations", "log=${join_args(log0)}")
+    check(mut state, exists_lp(fx14_p(fx.clone(), "Library/Developer/CoreSimulator/Devices/11111111-1111-1111-1111-111111111111/data.bin")), "#61 flag-absent apply leaves simulator device untouched", "")
+    check(mut state, exists_lp(fx14_p(fx.clone(), "Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 17.0.simruntime/runtime.bin")), "#61 flag-absent apply leaves simulator runtime untouched", "")
+
+    print_line("== #61 config cannot enable clear-simulators ==")
+    let enabled_cfg = "${fx.dir}/clear-enabled.toml"
+    write_text_h(enabled_cfg.clone(), "roots = [\"~/Developer\"]\ninclude_global_caches = false\nprotected = []\nclear_simulators = true\n[clear_simulators]\nenabled = true\n")
+    let (r, _) = fx14_run(fx.clone(), ["clean", "--json", "--apply", "--config", enabled_cfg.clone()], [], mut state)
+    check(mut state, r.exit_code == 0, "#61 config with clear_simulators key still exits 0", "rc=${r.exit_code} err=${r.stderr}")
+    let log_cfg = fx14_log_lines(fx.clone())
+    check(mut state, log_cfg.is_empty(), "#61 config clear_simulators cannot trigger simctl", "log=${join_args(log_cfg)}")
+    check(mut state, exists_lp(fx14_p(fx.clone(), "Library/Developer/CoreSimulator/Devices/11111111-1111-1111-1111-111111111111/data.bin")), "#61 config cannot clear simulator devices", "")
+
+    print_line("== #61 dry-run reports counts/size and records zero delete invocations ==")
+    fx14_reset(fx.clone())
+    let (r, dry) = fx14_run(fx.clone(), ["clean", "--json", "--clear-simulators"], [], mut state)
+    check(mut state, r.exit_code == 0 && dry.is_some(), "#61 clear dry-run exits 0 with JSON", "rc=${r.exit_code} err=${r.stderr}")
+    let log_dry = fx14_log_lines(fx.clone())
+    check(mut state, log_dry.is_empty(), "#61 clear dry-run zero simctl mutation invocations", "log=${join_args(log_dry)}")
+    check(mut state, exists_lp(fx14_p(fx.clone(), "Library/Developer/CoreSimulator/Devices/11111111-1111-1111-1111-111111111111/data.bin")), "#61 clear dry-run deletes no device files", "")
+    match dry.clone() {
+        .Some(d) => {
+            check(mut state, dom_str(dom_get_or_null(d.clone(), "mode")) == .Some("dry-run"), "#61 clear dry-run mode dry-run", "")
+            let sc = dom_get_or_null(d.clone(), "simulator_clear")
+            check(mut state, !dom_is_null_or_absent(d.clone(), "simulator_clear"), "#61 clear dry-run emits simulator_clear", "")
+            check(mut state, dom_bool(dom_get_or_null(sc.clone(), "cleared")) == .Some(false), "#61 clear dry-run cleared=false", "")
+            let before = dom_get_or_null(sc.clone(), "before")
+            check(mut state, dom_u64(dom_get_or_null(before.clone(), "device_count")) == .Some(2u64), "#61 dry-run before device_count=2", "")
+            check(mut state, dom_bool(dom_get_or_null(before.clone(), "devices_known")) == .Some(true), "#61 dry-run before devices_known", "")
+            check(mut state, (dom_u64(dom_get_or_null(before.clone(), "size_bytes")) ?? 0u64) > 0u64, "#61 dry-run before CoreSimulator size reported", "")
+            check(mut state, dom_bool(dom_get_or_null(before.clone(), "runtimes_known")) == .Some(true), "#61 dry-run before runtimes_known", "")
+            let rts = dom_list(dom_get_or_null(before.clone(), "runtimes")) ?? []
+            check(mut state, rts.len() == 2u64, "#61 dry-run before runtime list", "got ${rts.len()}")
+            check(mut state, dom_is_null_or_absent(sc.clone(), "after"), "#61 dry-run after is null", "")
+            let cmds = fx14_cmds_list(d.clone())
+            check(mut state, cmds.len() == 4u64, "#61 dry-run reports 4 planned commands", "got ${cmds.len()}")
+            for c in cmds.clone() {
+                check(mut state, item_str(c.clone(), "status") == "planned", "#61 dry-run command status planned", item_str(c.clone(), "command"))
+            }
+        }
+        .None => (),
+    }
+    let (r, dry_human) = fx14_run(fx.clone(), ["clean", "--clear-simulators"], [], mut state)
+    check(mut state, r.exit_code == 0 && dry_human.is_none() && r.stdout.contains("before: 2 devices") && r.stdout.contains("runtimes:") && r.stdout.contains("dry run"), "#61 human dry-run reports before count/runtimes/size", r.stdout)
+    let log_dry2 = fx14_log_lines(fx.clone())
+    check(mut state, log_dry2.is_empty(), "#61 human dry-run zero mutations", "")
+
+    print_line("== #61 apply runs exactly four simctl commands in order ==")
+    fx14_reset(fx.clone())
+    let (r, applied) = fx14_run(fx.clone(), ["clean", "--json", "--apply", "--clear-simulators"], [], mut state)
+    check(mut state, r.exit_code == 0 && applied.is_some(), "#61 clear apply exits 0 with JSON", "rc=${r.exit_code} err=${r.stderr}")
+    let log_apply = fx14_log_lines(fx.clone())
+    let want = ["shutdown all", "delete all", "delete unavailable", "runtime delete all"]
+    check(mut state, log_apply.len() == 4u64, "#61 apply recorded exactly four simctl commands", "log=${join_args(log_apply)}")
+    if log_apply.len() == 4u64 {
+        for i in 0..4u64 {
+            check(mut state, log_apply[i] == want[i], "#61 apply command ${i + 1} order/content", "got '${log_apply[i]}'")
+        }
+    }
+    check(mut state, !exists_lp(fx14_p(fx.clone(), "Library/Developer/CoreSimulator/Devices/11111111-1111-1111-1111-111111111111/data.bin")), "#61 apply simulated device deletion happened", "")
+    match applied.clone() {
+        .Some(d) => {
+            check(mut state, dom_str(dom_get_or_null(d.clone(), "mode")) == .Some("apply"), "#61 clear apply mode apply", "")
+            let sc = dom_get_or_null(d.clone(), "simulator_clear")
+            check(mut state, dom_bool(dom_get_or_null(sc.clone(), "cleared")) == .Some(true), "#61 clear apply cleared=true", "")
+            let before = dom_get_or_null(sc.clone(), "before")
+            let after = dom_get_or_null(sc.clone(), "after")
+            check(mut state, dom_u64(dom_get_or_null(before.clone(), "device_count")) == .Some(2u64), "#61 apply before device_count=2", "")
+            check(mut state, dom_u64(dom_get_or_null(after.clone(), "device_count")) == .Some(0u64), "#61 apply after device_count=0", "")
+            let bsz = dom_u64(dom_get_or_null(before.clone(), "size_bytes")) ?? 0u64
+            let asz = dom_u64(dom_get_or_null(after.clone(), "size_bytes")) ?? u64.MAX
+            check(mut state, asz < bsz, "#61 apply after CoreSimulator size smaller than before", "before=${bsz} after=${asz}")
+            check(mut state, dom_bool(dom_get_or_null(after.clone(), "devices_known")) == .Some(true), "#61 apply after devices_known", "")
+            let cmds = fx14_cmds_list(d.clone())
+            check(mut state, cmds.len() == 4u64, "#61 apply reports 4 commands", "got ${cmds.len()}")
+            if cmds.len() == 4u64 {
+                for c in cmds.clone() {
+                    check(mut state, item_str(c.clone(), "status") == "completed" && dom_i64(dom_get_or_null(c.clone(), "exit_code")) == .Some(0i64), "#61 apply command completed exit 0", item_str(c.clone(), "command"))
+                }
+                check(mut state, item_str(cmds[0].clone(), "command") == "simctl shutdown all", "#61 apply command 1 label", item_str(cmds[0].clone(), "command"))
+                check(mut state, item_str(cmds[1].clone(), "command") == "simctl delete all", "#61 apply command 2 label", item_str(cmds[1].clone(), "command"))
+                check(mut state, item_str(cmds[2].clone(), "command") == "simctl delete unavailable", "#61 apply command 3 label", item_str(cmds[2].clone(), "command"))
+                check(mut state, item_str(cmds[3].clone(), "command") == "simctl runtime delete all", "#61 apply command 4 label", item_str(cmds[3].clone(), "command"))
+            }
+        }
+        .None => (),
+    }
+    fx14_reset(fx.clone())
+    let (r, _) = fx14_run(fx.clone(), ["clean", "--apply", "--clear-simulators"], [], mut state)
+    check(mut state, r.exit_code == 0 && r.stdout.contains("before: 2 devices") && r.stdout.contains("after: 0 devices") && r.stdout.contains("simulator clear completed"), "#61 human apply reports before/after", r.stdout)
+
+    print_line("== #61 fail closed partway: stop, report, no filesystem fallback ==")
+    fx14_reset(fx.clone())
+    let (r, failed) = fx14_run(fx.clone(), ["clean", "--json", "--apply", "--clear-simulators"], [("FAKE_SIM_FAIL_ON", "delete unavailable")], mut state)
+    check(mut state, r.exit_code == 1, "#61 partial simctl failure exits 1", "rc=${r.exit_code} err=${r.stderr}")
+    let log_fail = fx14_log_lines(fx.clone())
+    check(mut state, log_fail.len() == 3u64 && log_fail[0] == "shutdown all" && log_fail[1] == "delete all" && log_fail[2] == "delete unavailable", "#61 partial failure stopped before runtime delete all", "log=${join_args(log_fail)}")
+    check(mut state, exists_lp(fx14_p(fx.clone(), "Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 17.0.simruntime/runtime.bin")), "#61 partial failure leaves runtime files untouched", "")
+    match failed.clone() {
+        .Some(d) => {
+            let sc = dom_get_or_null(d.clone(), "simulator_clear")
+            check(mut state, dom_bool(dom_get_or_null(sc.clone(), "cleared")) == .Some(false), "#61 partial failure cleared=false", "")
+            let cmds = fx14_cmds_list(d.clone())
+            check(mut state, cmds.len() == 4u64, "#61 partial failure reports 4 commands", "")
+            if cmds.len() == 4u64 {
+                check(mut state, item_str(cmds[0].clone(), "status") == "completed", "#61 partial cmd1 completed", "")
+                check(mut state, item_str(cmds[1].clone(), "status") == "completed", "#61 partial cmd2 completed", "")
+                check(mut state, item_str(cmds[2].clone(), "status") == "failed" && dom_i64(dom_get_or_null(cmds[2].clone(), "exit_code")) == .Some(1i64), "#61 partial cmd3 failed exit 1", item_str(cmds[2].clone(), "status"))
+                check(mut state, item_str(cmds[3].clone(), "status") == "not_run", "#61 partial cmd4 not_run", item_str(cmds[3].clone(), "status"))
+            }
+            let errs = dom_get_or_null(d.clone(), "errors")
+            let has_err = false
+            for e in dom_list(errs) ?? [] {
+                if item_str(e.clone(), "message").contains("no filesystem fallback") && item_str(e.clone(), "message").contains("delete unavailable") { has_err = true }
+            }
+            check(mut state, has_err, "#61 partial failure error names failed command and no fallback", "")
+        }
+        .None => (),
+    }
+
+    print_line("== #61 first command failure: zero deletes and device files survive ==")
+    fx14_reset(fx.clone())
+    let (r, failed0) = fx14_run(fx.clone(), ["clean", "--json", "--apply", "--clear-simulators"], [("FAKE_SIM_FAIL_ON", "shutdown all")], mut state)
+    check(mut state, r.exit_code == 1, "#61 shutdown failure exits 1", "rc=${r.exit_code}")
+    let log_f0 = fx14_log_lines(fx.clone())
+    check(mut state, log_f0.len() == 1u64 && log_f0[0] == "shutdown all", "#61 shutdown failure stopped immediately", "log=${join_args(log_f0)}")
+    check(mut state, exists_lp(fx14_p(fx.clone(), "Library/Developer/CoreSimulator/Devices/11111111-1111-1111-1111-111111111111/data.bin")), "#61 shutdown failure leaves device files (no fallback delete)", "")
+    match failed0.clone() {
+        .Some(d) => {
+            let cmds = fx14_cmds_list(d.clone())
+            if cmds.len() == 4u64 {
+                check(mut state, item_str(cmds[0].clone(), "status") == "failed", "#61 shutdown failure cmd1 failed", "")
+                check(mut state, item_str(cmds[1].clone(), "status") == "not_run" && item_str(cmds[2].clone(), "status") == "not_run" && item_str(cmds[3].clone(), "status") == "not_run", "#61 shutdown failure cmds 2-4 not_run", "")
+            }
+            let after = dom_get_or_null(dom_get_or_null(d.clone(), "simulator_clear"), "after")
+            check(mut state, dom_u64(dom_get_or_null(after.clone(), "device_count")) == .Some(2u64), "#61 shutdown failure after device_count still 2", "")
+        }
+        .None => (),
+    }
+
+    print_line("== #61 usage guards: flag only on clean, no scan filters/selections ==")
+    fx14_reset(fx.clone())
+    let bad_args: Vec<Vec<str>> = [
+        ["scan", "--clear-simulators"],
+        ["doctor", "--clear-simulators"],
+        ["clean", "--clear-simulators", "--permanent"],
+        ["clean", "--clear-simulators", "--progress"],
+        ["clean", "--clear-simulators", "--category", "simulator"],
+        ["clean", "--clear-simulators", "--older-than", "1"],
+        ["clean", "--clear-simulators", "--root", "~/Developer"],
+        ["clean", "--clear-simulators", "--include-global-caches"],
+        ["clean", "--clear-simulators", "--fresh-build-days", "1"],
+        ["clean", "--clear-simulators", "--selection-file", "/tmp/selection.json"],
+        ["clean", "--clear-simulators", "--path", "/tmp/some-path"],
+    ]
+    for args in bad_args {
+        let (r, _) = fx14_run(fx.clone(), args.clone(), [], mut state)
+        check(mut state, r.exit_code == 2, "#61 usage error exit 2: ${join_args(args)}", "rc=${r.exit_code} stdout=${r.stdout} err=${r.stderr}")
+    }
+    check(mut state, fx14_log_lines(fx.clone()).is_empty(), "#61 usage errors never invoke simctl mutations", "")
+
+    print_line("== #61 regression: flag absent simulator reporting unchanged ==")
+    fx14_reset(fx.clone())
+    let (r, data) = fx14_run(fx.clone(), ["clean", "--json", "--include-global-caches", "--category", "simulator"], [("SCOUR_FAKE_SIMCTL_OUT", "")], mut state)
+    check(mut state, r.exit_code == 0 && data.is_some(), "#61 regression scan exits 0", "rc=${r.exit_code} err=${r.stderr}")
+    match data.clone() {
+        .Some(d) => {
+            check(mut state, dom_is_null_or_absent(d.clone(), "simulator_clear"), "#61 flag absent JSON has no simulator_clear", "")
+            check(mut state, !dom_is_null_or_absent(d.clone(), "report_only_summary") && !dom_is_null_or_absent(dom_get_or_null(d.clone(), "report_only_summary"), "simulator"), "#61 flag absent keeps report_only_summary.simulator", "")
+        }
+        .None => (),
+    }
+    check(mut state, fx14_log_lines(fx.clone()).is_empty(), "#61 regression scan dry-run invokes no simctl mutations", "")
+
+    if keep_fixtures {
+        print_line("fixtures kept: ${fx.dir}")
+    } else {
+        remove_entry_h(fx.dir.clone())
+    }
+    finish(mut state, "CLEAR SIMULATORS CONTRACT TESTS FAILED:", "CLEAR SIMULATORS CONTRACT TESTS PASSED")
+}

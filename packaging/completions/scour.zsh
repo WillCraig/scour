@@ -49,6 +49,7 @@ _scour() {
             '--json[Emit schema_version 1 JSON on stdout]' \
             '--apply[Actually remove items (without it, clean is a dry run; moves to Trash by default)]' \
             '--permanent[Hard-delete instead of moving items to Trash]' \
+            '--clear-simulators[Full simulator clear via simctl only (dry-run by default; standalone clean mode)]' \
             '--progress[Emit NDJSON progress events on stderr]' \
             '--selection-file=[JSON selection file (schema_version 1, paths/categories)]:file:_files' \
             '--path=[One explicitly selected path (repeatable)]:path:_files' \
