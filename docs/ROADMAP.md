@@ -48,3 +48,4 @@ report) remain future work.
 - [ ] Homebrew tap formula.
 - [ ] Shell completions and man page.
 - [ ] Optional scheduled scan report (e.g. a weekly summary of reclaimable space; report only, never auto-delete).
+- [ ] Terminal UI (`scour-tui`, Blood `pkg/tui`, subprocess-only like the window app) — see [TUI-RESEARCH.md](TUI-RESEARCH.md) and issue #78 for the evaluation and slice plan (S0 spike → S1 scan/clean → analyze/status/doctor/optimize).
