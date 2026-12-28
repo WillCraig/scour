@@ -15,13 +15,21 @@ does not accept, and `--apply` is only ever offered for `clean` /
 | `man/scour.1` | Man page. |
 | `scheduled/` | Report-only weekly scan via launchd (or cron): a wrapper script + plist template + install README. Never deletes; no engine daemon. |
 
-## Status: no public release yet
+## Status: v0.1.0 released
 
-The scour repository is currently private and has no tagged release,
-so the Homebrew formula's `url`/`sha256` are clearly-marked
-placeholders to fill from the real release tarball at the first tagged
-release (see the STATUS note at the top of `homebrew/scour.rb`). Until
-then, build from a checkout instead:
+`homebrew/scour.rb` carries the real `sha256` for the v0.1.0 tag archive
+and declares `license "MIT"`. The published tap formula lives in the
+[`WillCraig/homebrew-tap`](https://github.com/WillCraig/homebrew-tap)
+repository and installs via its fully-qualified name (the short name
+`scour` collides with an unrelated homebrew-core SVG scrubber):
+
+```sh
+brew install WillCraig/tap/scour
+```
+
+Prebuilt arm64 binaries and `SHA256SUMS` are attached to the
+[GitHub release](https://github.com/WillCraig/scour/releases/tag/v0.1.0).
+To build from a checkout without Homebrew:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"   # Blood 0.0.24 toolchain
@@ -33,8 +41,8 @@ Blood itself has no Homebrew formula, so source builds need the Blood
 0.0.24 compiler (`blood` on PATH or at `~/.blood/bin/blood`) and
 clang 16+ on PATH (Xcode 16+ / current Command Line Tools) — the
 formula checks for both and fails with instructions if they are
-missing. Signing/notarization is not set up yet; revisit when a public
-release exists.
+missing. Signing/notarization is not set up yet (including for release
+binaries).
 
 ## Installing completions and the man page by hand
 

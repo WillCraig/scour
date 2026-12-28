@@ -1,6 +1,7 @@
 # scour
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/WillCraig/scour)](https://github.com/WillCraig/scour/releases)
 
 **Fast, safe, opinionated macOS disk cleanup for developers.** scour knows what Xcode `DerivedData`, `.xcresult` bundles, Swift `.build`, Rust `target/`, JS `node_modules` / `.next`, stale git worktrees, scratch clones, and package-manager caches actually are — and it understands git state well enough to clean them without losing work.
 
@@ -19,7 +20,25 @@ Full tables and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [docs/M
 
 ## Install
 
-Requirements: macOS 15+ on Apple Silicon, and the Blood 0.0.24 toolchain (see [docs/INSTALL.md](docs/INSTALL.md) for toolchain setup).
+Requirements: macOS 15+ on Apple Silicon.
+
+**Homebrew** (builds from source; requires the Blood 0.0.24 toolchain and clang 16+, checked by the formula — see [docs/INSTALL.md](docs/INSTALL.md)):
+
+```sh
+brew install WillCraig/tap/scour
+```
+
+**Prebuilt arm64 binary** from the [v0.1.0 release](https://github.com/WillCraig/scour/releases/tag/v0.1.0): download `scour-v0.1.0-arm64-macos` and `SHA256SUMS`, verify with `shasum -a 256 -c SHA256SUMS`, then:
+
+```sh
+chmod +x scour-v0.1.0-arm64-macos
+install -d "$HOME/.local/bin"
+install -m 0755 scour-v0.1.0-arm64-macos "$HOME/.local/bin/scour"
+```
+
+The release binary is not notarized; if Gatekeeper quarantines it, remove the attribute with `xattr -d com.apple.quarantine "$HOME/.local/bin/scour"`.
+
+**From source**:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -35,7 +54,7 @@ scour --version
 scour doctor
 ```
 
-Homebrew formula, shell completions, man page, and a report-only scheduled scan are in [packaging/](packaging/README.md). There is no tagged public release yet, so build from a checkout.
+Shell completions, man page, and a report-only scheduled scan are in [packaging/](packaging/README.md).
 
 ## First run
 
