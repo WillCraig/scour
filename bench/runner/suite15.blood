@@ -1,0 +1,107 @@
+namespace scourtest
+
+// Usability / one-command flow (#88). Every run uses a sandbox HOME.
+
+pub fn suite15_run(binary: str, home: str, args: Vec<str>, extra: Vec<(str, str)>) -> RunResult needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let env: Vec<(str, str)> = [
+        ("HOME", home.clone()),
+        ("NO_COLOR", "1"),
+        ("SCOUR_TRASH_DIR", "${home}/.Trash"),
+    ]
+    for (k, v) in extra { env.push((k.clone(), v.clone())) }
+    run_binary(binary, args, env, "", 120.0)
+}
+
+pub fn run_suite15(binary: str, keep_fixtures: bool) -> u8 needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock } {
+    let state = CheckState.new()
+    print_line("binary: ${binary}")
+    let dir = temp_dir_h("scour-usability-")
+    let home = "${dir}/home"
+    mkdir_all_h("${home}/Developer/demo-app/.build")
+    mkdir_all_h("${home}/Library/Caches/Homebrew")
+    mkdir_all_h("${home}/Library/Developer/Xcode/DerivedData/Demo-abc")
+    mkdir_all_h("${home}/Library/Caches/OldApp")
+    mkdir_all_h("${home}/Documents")
+    mkdir_all_h("${home}/.ssh")
+    mkdir_all_h("${home}/.Trash")
+    write_text_h("${home}/Developer/demo-app/Package.swift", "// demo\n")
+    write_text_h("${home}/Developer/demo-app/.build/out.bin", "xxxxxxxxxxxxxxxx")
+    write_text_h("${home}/Library/Caches/Homebrew/bottle.tar.gz", "yyyyyyyy")
+    write_text_h("${home}/Library/Developer/Xcode/DerivedData/Demo-abc/Build.bin", "zzzzzzzz")
+    write_text_h("${home}/Library/Caches/OldApp/cache.bin", "cccccccc")
+    write_text_h("${home}/Documents/notes.txt", "keep me")
+    write_text_h("${home}/.ssh/id_ed25519", "secret")
+    mkdir_all_h("${home}/Developer/node-app/node_modules/pkg")
+    write_text_h("${home}/Developer/node-app/package.json", "{\"name\":\"node-app\"}\n")
+    write_text_h("${home}/Developer/node-app/node_modules/pkg/index.js", "module.exports = 1\n")
+    mkdir_all_h("${home}/Developer/dirty-app/.build")
+    write_text_h("${home}/Developer/dirty-app/Package.swift", "// dirty\n")
+    write_text_h("${home}/Developer/dirty-app/.build/out.bin", "dirty-build")
+    write_text_h("${home}/Developer/dirty-app/UNSAVED.txt", "do not lose me\n")
+    let _git = git_init_h("${home}/Developer/dirty-app")
+    let old = (std.time.wall_ns() / 1000000000i64) - (20i64 * 86400i64)
+    touch_tree_h(home.clone(), old)
+    write_text_h("${home}/Developer/dirty-app/UNSAVED.txt", "do not lose me — still dirty\n")
+
+    print_line("== snapshot: dry-run on fixture HOME ==")
+    let r = suite15_run(binary.clone(), home.clone(), ["--dry-run"], [])
+    check(mut state, r.exit_code == 0 || r.exit_code == 1, "dry-run exits 0/1", "rc=${r.exit_code} err=${r.stderr}")
+    check(mut state, r.stdout.contains("Safe to clean"), "dry-run summary has Safe to clean", r.stdout)
+    check(mut state, r.stdout.contains("Swift and Rust build folders") || r.stdout.contains("Xcode build files"), "dry-run groups by plain-English category", r.stdout)
+    check(mut state, !r.stdout.contains("\u{1b}["), "NO_COLOR output has no ANSI", "")
+    check(mut state, exists_lp("${home}/Developer/demo-app/.build/out.bin"), "dry-run deleted nothing", "")
+    check(mut state, exists_lp("${home}/Documents/notes.txt"), "documents untouched", "")
+    check(mut state, r.stdout.contains("Scanning… done"), "dry-run reports scan timing", r.stdout)
+    check(mut state, !r.stdout.contains("derived-data") && !r.stdout.contains("swift-build"), "human output hides internal category ids", r.stdout)
+
+    print_line("== non-TTY plain scour is a dry run ==")
+    let r = suite15_run(binary.clone(), home.clone(), [], [])
+    check(mut state, r.stdout.contains("Nothing was changed"), "non-TTY plain scour changes nothing", r.stdout)
+    check(mut state, r.stdout.contains("scour --yes"), "non-TTY plain scour hints --yes", r.stdout)
+    check(mut state, exists_lp("${home}/Developer/demo-app/.build/out.bin"), "non-TTY plain scour deleted nothing", "")
+
+    print_line("== --json preview keeps schema v1 and adds fields ==")
+    let r = suite15_run(binary.clone(), home.clone(), ["--json"], [])
+    check(mut state, r.stdout.contains("\"schema_version\": 1"), "json schema_version 1", r.stdout[0u64..std.num.min(r.stdout.len(), 80u64)])
+    check(mut state, r.stdout.contains("\"safe_bytes\"") && r.stdout.contains("\"kept_bytes\"") && r.stdout.contains("\"undo_hint\""), "json adds safe_bytes/kept_bytes/undo_hint", "")
+    check(mut state, r.stdout.contains("\"action\": \"preview\""), "json preview action", "")
+
+    print_line("== help and errors ==")
+    let r = suite15_run(binary.clone(), home.clone(), ["--help"], [])
+    check(mut state, r.exit_code == 0 && r.stdout.contains("scour --yes") && !r.stdout.contains("--include-global-caches"), "short help hides legacy flags", r.stdout)
+    let r = suite15_run(binary.clone(), home.clone(), ["scan", "--category", "bogus"], [])
+    check(mut state, r.exit_code == 2 && r.stderr.contains("Valid categories"), "unknown category lists valid ids", r.stderr)
+    let r = suite15_run(binary.clone(), home.clone(), ["help", "--all"], [])
+    check(mut state, r.exit_code == 0 && r.stdout.contains("--include-global-caches"), "help --all shows legacy flags", "")
+    let r = suite15_run(binary.clone(), home.clone(), ["help", "agents"], [])
+    check(mut state, r.exit_code == 0 && r.stdout.contains("scour --yes --json") && r.stdout.contains("Never pass --permanent"), "help agents documents safe automation", r.stdout)
+    let r = suite15_run(binary.clone(), home.clone(), ["scan"], [])
+    check(mut state, r.stdout.contains("Safe to clean") && r.stdout.contains("Nothing was changed"), "scour scan is a dry-run preview", r.stdout)
+    let r = suite15_run(binary.clone(), home.clone(), ["deep", "--dry-run"], [])
+    check(mut state, r.stdout.contains("Scour deep") && r.stdout.contains("riskier"), "deep dry-run explains extra buckets", r.stdout)
+
+    print_line("== --yes moves fixture items to fixture Trash ==")
+    let r = suite15_run(binary.clone(), home.clone(), ["--yes"], [])
+    check(mut state, r.exit_code == 0 || r.exit_code == 1, "--yes exits 0/1", "rc=${r.exit_code} err=${r.stderr} out=${r.stdout}")
+    check(mut state, r.stdout.contains("Moved") && r.stdout.contains("Trash"), "--yes prints friendly trash summary", r.stdout)
+    check(mut state, !exists_lp("${home}/Developer/demo-app/.build"), "--yes moved .build out of the project", "")
+    check(mut state, exists_lp("${home}/Documents/notes.txt"), "--yes left Documents alone", "")
+    check(mut state, exists_lp("${home}/.ssh/id_ed25519"), "--yes left ~/.ssh alone", "")
+    check(mut state, exists_lp("${home}/Developer/dirty-app/UNSAVED.txt"), "--yes left dirty project files alone", "")
+
+    print_line("== undo restores from fixture Trash ==")
+    let r = suite15_run(binary.clone(), home.clone(), ["undo"], [])
+    check(mut state, r.exit_code == 0 || r.exit_code == 1, "undo exits 0/1", "rc=${r.exit_code} out=${r.stdout}")
+    check(mut state, exists_lp("${home}/Developer/demo-app/.build"), "undo restored .build", r.stdout)
+
+    print_line("== --permanent without --yes is refused when non-TTY ==")
+    let r = suite15_run(binary.clone(), home.clone(), ["--permanent"], [])
+    check(mut state, r.exit_code == 3, "--permanent without --yes exits 3", "rc=${r.exit_code} err=${r.stderr}")
+
+    if keep_fixtures {
+        print_line("fixtures kept: ${dir}")
+    } else {
+        remove_entry_h(dir.clone())
+    }
+    finish(mut state, "USABILITY TESTS FAILED:", "USABILITY TESTS PASSED")
+}

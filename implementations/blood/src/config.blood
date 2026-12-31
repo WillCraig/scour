@@ -31,7 +31,7 @@ pub struct ScourConfig {
 pub fn ScourConfig.defaults(home: str) -> ScourConfig {
     ScourConfig {
         roots: ["${home}/Developer"],
-        protected_paths: [],
+        protected_paths: builtin_protected_paths(home),
         scratch_dirs: ["${home}/Developer/t3-runs"],
         include_global_caches: false,
         git_worktree_days: 14,
@@ -62,7 +62,9 @@ pub fn ScourConfig.load(path: str) -> ScourConfig needs { std.sys.Env, std.os.Li
         std.sys.IoError { .. } => fail ConfigError { message: "cannot read config ${path}: unreadable" },
         std.Malformed { .. } => fail ConfigError { message: "cannot read config ${path}: not valid UTF-8" },
     }
-    ScourConfig.apply(move cfg, text, path)?
+    let loaded = ScourConfig.apply(move cfg, text, path)?
+    loaded.protected_paths = merge_protected_paths(home, loaded.protected_paths.clone())
+    loaded
 }
 
 pub fn ScourConfig.apply(move cfg: ScourConfig, text: str, path: str) -> ScourConfig needs { std.sys.Env, std.os.Libc, std.sys.FsSys } fails { ConfigError } {
@@ -274,6 +276,8 @@ pub fn ScourConfig.parse_loose_value(value: str, path: str) -> () fails { Config
 test "config defaults" {
     let cfg = ScourConfig.defaults("/home/x")
     assert cfg.roots[0] == "/home/x/Developer"
+    assert cfg.protected_paths.contains("/home/x/.ssh")
+    assert cfg.protected_paths.contains("/home/x/Documents")
     assert cfg.fresh_build_days == 1
     assert cfg.app_support_caches_days == 14
     assert cfg.browser_cache_days == 0

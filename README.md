@@ -3,9 +3,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/WillCraig/scour)](https://github.com/WillCraig/scour/releases)
 
-**Fast, safe, opinionated macOS disk cleanup for developers.** scour knows what Xcode `DerivedData`, `.xcresult` bundles, Swift `.build`, Rust `target/`, JS `node_modules` / `.next`, stale git worktrees, scratch clones, the generic per-app caches and logs in `~/Library`, and package-manager caches actually are — and it understands git state well enough to clean them without losing work.
+**Free up disk space on your Mac with one word.** Type `scour`, read a plain-English summary of what is safe to clean, press Enter, and the junk goes to the Trash. If you change your mind, put it back from the Trash or run `scour undo`.
 
-It is built to be fast enough that scanning before cleaning is something you actually do.
+scour knows developer leftovers — Xcode build files, Swift and Rust build folders, `node_modules`, Homebrew/npm/pip caches, browser caches, and old installers — and it refuses to touch documents, credentials, or projects with unsaved work.
 
 ## Speed
 
@@ -60,27 +60,32 @@ Shell completions, man page, and a report-only scheduled scan are in [packaging/
 
 ## First run
 
-scour is read-only unless you pass `--apply`:
+You do not need a config file. Open Terminal and type:
 
 ```sh
-scour scan --root ~/Developer      # report only
-scour clean --root ~/Developer     # dry run by default — deletes nothing
+scour
 ```
 
-Review the dry run and configure the paths you care about in `~/.config/scour/config.toml` (see [docs/SPEC.md](docs/SPEC.md)). Only pass `clean --apply` after reviewing what it would remove.
+scour scans the usual project folders and known caches, shows two groups — **Safe to clean** and **Kept, because it may hold your work** — and asks once:
 
-### Generic per-app caches and logs (opt-in)
+```
+Move 6.8 GB to the Trash? [Y/n]
+```
 
-The broad `~/Library` sweeps are never on by default. They need **both** opt-ins — naming the categories *and* enabling global scope (naming a category alone does not reach outside your roots):
+Press Enter to move those items to the Trash. Answer `n` to leave everything as it is. Space comes back when you empty the Trash.
 
 ```sh
-scour scan --include-global-caches --category library-caches,library-logs,app-support-caches,dev-app-caches,dev-app-logs,apple-caches
-scour clean --include-global-caches --category library-caches,library-logs,app-support-caches,dev-app-caches,dev-app-logs,apple-caches  # dry run; add --apply only after review
+scour --dry-run       # same summary, never changes anything
+scour undo            # put back what the last run moved to the Trash
+scour doctor          # permissions, git, and disk space
+scour deep            # simulators, old worktrees, Docker/Colima (asks first)
 ```
 
-`library-caches`/`library-logs` cover per-app `~/Library/Caches/*` and `~/Library/Logs/*`; `app-support-caches` covers enumerated Electron app caches (Slack, VS Code, Discord, …); `dev-app-caches`/`dev-app-logs` cover Cursor, JetBrains, Zed, OpenCode, and Playwright MCP; `apple-caches` covers the Help, GeoServices, and CrashReporter buckets. Defaults are 14 days for caches and 30 days for logs (config `[age]`), and a cache whose app is currently running is refused. Every category, threshold, and path is enumerated in [docs/SPEC.md](docs/SPEC.md).
+Documents, Desktop files that are not installers, Pictures, Mail, Messages, Photos, Keychains, `~/.ssh`, and similar folders are never cleaned. Projects with unsaved or unpushed git work stay put.
 
-Other read-only commands worth trying: `scour analyze ~/Developer` (largest-paths tree), `scour status` (disk/memory/pressure), and `scour optimize` (named maintenance tasks such as `clear-font-caches`; dry-run by default, `--apply` to run — `scour optimize` lists them).
+`scour scan` is a dry-run preview. `scour clean --apply` still works for existing scripts. Every flag is listed by `scour help --all`. Details: [docs/SPEC.md](docs/SPEC.md).
+
+Other read-only commands: `scour analyze ~/Developer` (largest-paths tree), `scour status` (disk and memory), and `scour optimize` (named maintenance tasks; dry-run by default).
 
 ### Full simulator clear before an Xcode update
 
@@ -95,9 +100,9 @@ It calls `simctl` only (never `rm`), stops at the first error, reports before/af
 
 ## Safety by default
 
-- `scour clean` is a **dry run by default**; it removes items only with `--apply`, and then it **moves them to Trash by default** (recoverable — reported as `trashed_bytes`, not freed). `--permanent` restores hard deletion. Git worktrees and simulator devices go through `git worktree remove` / `simctl delete`, because Trash cannot unregister them from their parent tools.
-- Scans are **confined to the named roots**; known caches and out-of-root worktrees are included only with explicit `--include-global-caches`. `--apply` never deletes outside the named roots without it.
-- **Protected paths** from `~/.config/scour/config.toml` are never touched (`doctor` warns loudly when none are configured).
+- Plain `scour` asks once, then **moves items to Trash by default**. `--permanent` is the only path to hard deletion, and it asks you to type a confirmation. Git worktrees and simulator devices go through `git worktree remove` / `simctl delete`, because Trash cannot unregister them from their parent tools.
+- `scour scan` and `scour clean` without `--apply` stay dry runs. Legacy `--root` still confines those commands unless `--include-global-caches` is given.
+- **Built-in protected paths** apply even with no config file. Extra paths in `~/.config/scour/config.toml` are honored too.
 - Whole checkouts (worktrees/scratch clones) with uncommitted or unpushed git work are never deleted; other in-repo items use a path-scoped check so git-tracked paths and non-ignored untracked files are never touched, while gitignored build output stays reclaimable even in a dirty repo. Checks run at scan time and again at deletion time, failing closed if git errors.
 - Unknown-age items fail closed, and just-built DerivedData / `.build` / `target` output is not safe by default.
 - The pnpm store is **prune-only** (`pnpm store prune`), never wholesale-deleted.
@@ -107,7 +112,7 @@ It calls `simctl` only (never `rm`), stops at the first error, reports before/af
 
 ## What it cleans
 
-Inside project trees: `.xcresult` bundles, Swift `.build`, Rust `target/`, `node_modules`, `.next`, stale git worktrees, and scratch clones. By default at global scope: Xcode `DerivedData`, Homebrew/Cargo/npm and uv/pip caches, browser caches (including GoogleUpdater CRX/old files, old Chrome versions, and Crashpad reports), installers in Downloads/Desktop, plus report-only iOS backups, Time Machine local snapshots, and Docker Desktop/Colima footprints; the pnpm store is prune-only. Generic per-app caches and logs — `library-caches`, `library-logs`, `app-support-caches` (enumerated Electron apps), `dev-app-caches`/`dev-app-logs` (Cursor, JetBrains, Zed, OpenCode, Playwright MCP), and `apple-caches` (Help/GeoServices/CrashReporter) — plus `simulator`/`xctest-device`/`device-support`, `gradle-cache`/`maven-cache`/`bun-cache`, `orphan-leftover` (leftovers of uninstalled apps; bundle-id matches only, never an uninstaller), `trash`, and `package-manager-purge` (report-only would-reclaim entries for pnpm, Corepack, bun, pip, Go, gh, and npm — purge commands are reported, never run) are opt-in: 19 categories run by default, and the rest are discovered only when named with `--category` **and** global scope is enabled (`--include-global-caches`, config, or a root covering `$HOME`).
+Plain `scour` cleans regenerable junk only: Xcode DerivedData, Swift `.build`, Rust `target/`, `node_modules`, `.next`, Homebrew/Cargo/npm/pip caches, browser caches, old installers, and per-app caches and logs that are old enough and whose apps are not running. Worktrees, scratch clones, simulators, and Docker/Colima data live under `scour deep`. The pnpm store is prune-only. iOS backups and Time Machine snapshots stay report-only.
 
 Every category, its exact paths, thresholds, and opt-in rules are enumerated in [docs/SPEC.md](docs/SPEC.md) and reconciled against Mole in [docs/MOLE-PARITY.md](docs/MOLE-PARITY.md).
 

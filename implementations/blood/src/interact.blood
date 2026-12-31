@@ -1,0 +1,53 @@
+namespace scour
+
+/// Returns (line, saw_input). `saw_input` is false only on immediate EOF.
+pub fn read_stdin_line() -> (str, bool) needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let saw = false
+    let done = false
+    loop {
+        if done { break }
+        chunk.clear()
+        let n = try { std.sys.Stdio.read_in(mut chunk)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+        saw = true
+        let view = chunk.view_of()
+        for i in 0..view.len() {
+            let b = view[i]
+            if b == 10u8 { done = true; break }
+            if b != 13u8 { buf.push_byte(b) }
+        }
+        continue
+    }
+    let text = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+    (text, saw)
+}
+
+pub fn confirm_yes_default(prompt: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(prompt)? } catch { std.sys.IoError { .. } => () }
+    let (raw, saw) = read_stdin_line()
+    // Closed stdin is a decline. A lone Enter is still the default yes.
+    if !saw { return false }
+    let line = std.text.lower(raw.trim())
+    line.is_empty() || line == "y" || line == "yes"
+}
+
+pub fn confirm_typed(prompt: str, expected: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(prompt)? } catch { std.sys.IoError { .. } => () }
+    let (line, _) = read_stdin_line()
+    line.trim() == expected
+}
+
+pub fn tty_scan_progress(path: str) needs { std.sys.Stdio } {
+    let shown = path.clone()
+    if shown.len() > 60u64 {
+        shown = "…${shown[shown.len() - 59u64..shown.len()]}"
+    }
+    let line = "\rScanning… ${shown}          "
+    try { std.sys.Stdio.write_out(line)? } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn tty_scan_progress_clear() needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("\r                                                                 \r")? } catch { std.sys.IoError { .. } => () }
+}

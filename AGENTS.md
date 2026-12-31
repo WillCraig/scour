@@ -2,6 +2,16 @@
 
 See README.md for the project.
 
+## Agents
+
+Preview (never changes anything): `scour --json` or `scour --dry-run --json`.
+
+Clean to Trash: `scour --yes --json`. Never pass `--permanent` unless the user explicitly asked to hard-delete.
+
+Exit codes: `0` success (including nothing to clean or a declined confirmation), `1` completed with skipped/unreadable paths, `2` usage/config error, `3` refused for safety.
+
+JSON keeps `schema_version` 1. Existing fields stay; new fields may be added (`safe_bytes`, `kept_bytes`, `categories`, `action`, `undo_hint`). `scour help agents` prints the same notes.
+
 <!-- will-agent-hygiene v1 2026-12-21 -->
 ## Agent hygiene — finish clean (hard rule)
 

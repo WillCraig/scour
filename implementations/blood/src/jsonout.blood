@@ -76,6 +76,10 @@ priv fn pmp_tools_json(home: str) -> str {
 }
 
 pub fn scan_json(command: str, mode: str, roots: Vec<str>, categories: Vec<Category>, older_than_days: i64, include_global_caches: bool, items: Vec<Item>, errors: Vec<ScourErrorEntry>, selection: Option<Selection>, excluded_paths: Vec<ExcludedPath>, permanent: bool) -> str needs { std.sys.Clock, std.sys.Env } {
+    scan_json_ex(command, mode, roots, categories, older_than_days, include_global_caches, items, errors, selection, excluded_paths, permanent, "preview", "Put items back from the Trash, or run `scour undo`.")
+}
+
+pub fn scan_json_ex(command: str, mode: str, roots: Vec<str>, categories: Vec<Category>, older_than_days: i64, include_global_caches: bool, items: Vec<Item>, errors: Vec<ScourErrorEntry>, selection: Option<Selection>, excluded_paths: Vec<ExcludedPath>, permanent: bool, action: str, undo_hint: str) -> str needs { std.sys.Clock, std.sys.Env } {
     let s = summary_counts(items)
     let by_cat: Map<str, (i64, u64)> = Map.new()
     let by_scope: Map<str, (i64, u64)> = Map.new()
@@ -144,6 +148,8 @@ pub fn scan_json(command: str, mode: str, roots: Vec<str>, categories: Vec<Categ
     lines.push("    \"skipped_bytes\": ${s.2},")
     lines.push("    \"freed_bytes\": ${s.3},")
     lines.push("    \"trashed_bytes\": ${s.4},")
+    lines.push("    \"safe_bytes\": ${s.1},")
+    lines.push("    \"kept_bytes\": ${s.2},")
     let by_cat_parts = ""
     let first_bc = true
     for key in byte_sorted_keys(by_cat) {
@@ -275,9 +281,42 @@ pub fn scan_json(command: str, mode: str, roots: Vec<str>, categories: Vec<Categ
         idx = idx + 1
     }
     lines.push("  ],")
-    lines.push("  \"errors\": [${error_parts(errors)}]")
+    lines.push("  \"errors\": [${error_parts(errors)}],")
+    lines.push("  \"safe_bytes\": ${s.1},")
+    lines.push("  \"kept_bytes\": ${s.2},")
+    lines.push("  \"action\": ${json_escape(action)},")
+    lines.push("  \"undo_hint\": ${json_escape(undo_hint)},")
+    let cat_parts: Vec<str> = []
+    let cat_seen: Map<str, (i64, u64, bool)> = Map.new()
+    for item in items {
+        if item.contained_by.is_some() { continue }
+        let key = category_id(item.category)
+        match cat_seen.lookup(key) {
+            .Some(e) => cat_seen.insert(key.clone(), (e.0 + 1, e.1 + item.bytes, e.2 && item.safe)),
+            .None => cat_seen.insert(key.clone(), (1i64, item.bytes, item.safe)),
+        }
+    }
+    for key in byte_sorted_keys_triple(cat_seen) {
+        let e = cat_seen.lookup(key) ?? (0i64, 0u64, false)
+        match category_from_id(key.clone()) {
+            .Some(c) => cat_parts.push("    { \"id\": ${json_escape(key)}, \"label\": ${json_escape(category_label(c))}, \"item_count\": ${e.0}, \"bytes\": ${e.1}, \"safe\": ${bool_str(e.2)} }"),
+            .None => cat_parts.push("    { \"id\": ${json_escape(key)}, \"label\": ${json_escape(key)}, \"item_count\": ${e.0}, \"bytes\": ${e.1}, \"safe\": ${bool_str(e.2)} }"),
+        }
+    }
+    lines.push("  \"categories\": [")
+    if !cat_parts.is_empty() {
+        lines.push(join_strs(cat_parts, ",\n"))
+    }
+    lines.push("  ]")
     lines.push("}")
     join_strs(lines, "\n")
+}
+
+priv fn byte_sorted_keys_triple(m: Map<str, (i64, u64, bool)>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in m.keys_view() { keys.push(k.clone()) }
+    keys.sort_by({ (a: str, b: str) -> std.Ordering => if byte_order_less(a, b) { .Less } else if a == b { .Equal } else { .Greater } })
+    keys
 }
 
 priv fn excluded_parts(excluded: Vec<ExcludedPath>) -> str {

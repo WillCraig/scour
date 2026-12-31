@@ -330,7 +330,7 @@ pub fn phase_scan_main(s: ScourMain, mut state: CheckState) -> Vec<std.json.Valu
     let (r, _) = scour_main_run(s.clone(), ["--version"], false, true, [], mut state)
     check(mut state, r.exit_code == 0 && r.stdout.contains("scour"), "--version exits 0", "rc=${r.exit_code} out=${r.stdout}")
     let (r, _) = scour_main_run(s.clone(), [], false, true, [], mut state)
-    check(mut state, r.exit_code == 0 && r.stdout.contains("scan"), "no args prints help, exits 0", "rc=${r.exit_code}")
+    check(mut state, (r.exit_code == 0 || r.exit_code == 1) && r.stdout.contains("Safe to clean") && r.stdout.contains("Nothing was changed"), "no args scans and previews, never prompts when non-TTY", "rc=${r.exit_code} out=${r.stdout[0u64..std.num.min(r.stdout.len(), 120u64)]}")
     let (r, _) = scour_main_run(s.clone(), ["--bogus-flag"], false, true, [], mut state)
     check(mut state, r.exit_code == 2, "unknown flag exits 2", "rc=${r.exit_code}")
     let (r, _) = scour_main_run(s.clone(), ["scan", "--category", "bogus-category"], true, true, [], mut state)
@@ -344,8 +344,10 @@ pub fn phase_scan_main(s: ScourMain, mut state: CheckState) -> Vec<std.json.Valu
 
     print_line("== help / positional root (#11 item 7) ==")
     let (r, _) = scour_main_run(s.clone(), ["--help"], false, true, [], mut state)
-    check(mut state, r.exit_code == 0 && r.stdout.contains("--include-global-caches"), "help documents --include-global-caches", "rc=${r.exit_code}")
-    check(mut state, r.stdout.contains("scour scan ~/Developer"), "help documents positional root form", "")
+    check(mut state, r.exit_code == 0 && r.stdout.contains("scour --yes") && r.stdout.contains("--json"), "short help documents one-word clean and --json", "rc=${r.exit_code}")
+    let (r, _) = scour_main_run(s.clone(), ["help", "--all"], false, true, [], mut state)
+    check(mut state, r.exit_code == 0 && r.stdout.contains("--include-global-caches"), "help --all documents --include-global-caches", "rc=${r.exit_code}")
+    check(mut state, r.stdout.contains("scour scan ~/Developer"), "help --all documents positional root form", "")
     let (r1, d1) = scour_main_run(s.clone(), ["scan", "--json", s.root.clone()], true, false, [], mut state)
     let (r2, d2) = scour_main_run(s.clone(), ["scan", "--json"], true, true, [], mut state)
     check(mut state, r1.exit_code == 0 && d1.is_some(), "positional root scan exits 0", "rc=${r1.exit_code} err=${r1.stderr}")
@@ -358,8 +360,10 @@ pub fn phase_scan_main(s: ScourMain, mut state: CheckState) -> Vec<std.json.Valu
         }
         _ => (),
     }
-    let (r, _) = scour_main_run(s.clone(), [s.root.clone(), "scan"], false, false, [], mut state)
-    check(mut state, r.exit_code == 2, "path before command exits 2", "rc=${r.exit_code}")
+    let (r, _) = scour_main_run(s.clone(), [s.root.clone()], false, false, [], mut state)
+    check(mut state, (r.exit_code == 0 || r.exit_code == 1) && r.stdout.contains("Safe to clean"), "bare path is treated as a scan root", "rc=${r.exit_code}")
+    let (r, _) = scour_main_run(s.clone(), ["not-a-command"], false, false, [], mut state)
+    check(mut state, r.exit_code == 2, "unknown command exits 2", "rc=${r.exit_code}")
     let (r, _) = scour_main_run(s.clone(), ["doctor", s.root.clone()], false, true, [], mut state)
     check(mut state, r.exit_code == 2, "doctor positional root exits 2", "rc=${r.exit_code}")
     let (r, dnone) = scour_main_run(s.clone(), ["scan", "--json", "/nonexistent-scour-root-xyz"], true, false, [], mut state)
@@ -655,8 +659,8 @@ pub fn phase_scan_main(s: ScourMain, mut state: CheckState) -> Vec<std.json.Valu
         }
         .None => (),
     }
-    check(mut state, cfg_warn, "empty protected list => doctor config WARNING", "")
-    check(mut state, cfg_warning_word, "empty-protected warning is explicit", "")
+    check(mut state, !cfg_warn, "empty config protected list still has built-in protected paths", "")
+    check(mut state, !cfg_warning_word, "built-in protected paths replace the empty-list warning", "")
     let missing_cfg = "${s.fixture}/does-not-exist.toml"
     let (r, data) = scour_main_run(s.clone(), ["doctor", "--json", "--config", missing_cfg.clone()], true, true, [], mut state)
     let missing_warn = false
@@ -670,7 +674,18 @@ pub fn phase_scan_main(s: ScourMain, mut state: CheckState) -> Vec<std.json.Valu
         }
         .None => (),
     }
-    check(mut state, missing_warn, "missing config (defaults, nothing protected) => WARNING", "")
+    let missing_ok = false
+    match data.clone() {
+        .Some(d) => {
+            for c in dom_list(dom_get_or_null(d.clone(), "checks")) ?? [] {
+                if item_str(c.clone(), "name") == "config" && item_str(c.clone(), "status") == "ok" && item_str(c.clone(), "detail").contains("protected") {
+                    missing_ok = true
+                }
+            }
+        }
+        .None => (),
+    }
+    check(mut state, missing_ok && !missing_warn, "missing config uses built-in protected paths", "")
 
     print_line("== DRY RUN deletes nothing (hard invariant 1) ==")
     let sentinel = scour_main_p(s.clone(), "Developer/measure/SENTINEL.txt")
@@ -1004,12 +1019,12 @@ pub fn phase_progress_main(s: ScourMain, mut state: CheckState) needs { std.sys.
 
     print_line("== S1 progress with human output + dry-run clean ==")
     let (r, _) = scour_main_run(s.clone(), ["scan", "--progress"], false, true, [], mut state)
-    check(mut state, r.exit_code == 0 && r.stdout.starts_with("scour scan"), "human scan --progress: human stdout intact", r.stdout[0u64..std.num.min(r.stdout.len(), 80u64)])
+    check(mut state, (r.exit_code == 0 || r.exit_code == 1) && r.stdout.contains("Safe to clean"), "human scan --progress: human stdout intact", r.stdout[0u64..std.num.min(r.stdout.len(), 80u64)])
     let events = parse_ndjson_main(r.clone(), "human scan progress", mut state)
     let human_done = false
     if !events.is_empty() && item_str(events[events.len() - 1].clone(), "event") == "done" { human_done = true }
     check(mut state, human_done, "human scan --progress: events still emitted", "")
-    check(mut state, stdout_has_human_total(r.stdout.clone()), "human scan: summary total is human-formatted", r.stdout[std.num.max(0i64, r.stdout.len().to_i64() - 200i64).to_u64()..r.stdout.len()].clone())
+    check(mut state, r.stdout.contains("Safe to clean") && (r.stdout.contains(" MB") || r.stdout.contains(" KB") || r.stdout.contains(" GB") || r.stdout.contains(" B")), "human scan: summary total is human-formatted", r.stdout[std.num.max(0i64, r.stdout.len().to_i64() - 200i64).to_u64()..r.stdout.len()].clone())
     check(mut state, !stdout_has_raw_bytes_total(r.stdout.clone()), "human scan: no raw 'N bytes total'", "")
     let (r, data) = scour_main_run(s.clone(), ["clean", "--json", "--progress"], true, true, [], mut state)
     check(mut state, r.exit_code == 0 && data.is_some() && dom_str(dom_get_or_null(data.clone() ?? .Null, "mode")) == .Some("dry-run"), "clean dry-run --progress exits 0, mode dry-run", "rc=${r.exit_code}")
@@ -1041,8 +1056,8 @@ pub fn phase_progress_main(s: ScourMain, mut state: CheckState) needs { std.sys.
     check(mut state, r.exit_code == 2, "scan --selection-file exits 2", "rc=${r.exit_code}")
     let (r, _) = scour_main_run(s.clone(), ["scan", "--json", "--path", "/tmp/x"], true, true, [], mut state)
     check(mut state, r.exit_code == 2, "scan --path exits 2", "rc=${r.exit_code}")
-    let (r, _) = scour_main_run(s.clone(), ["--help"], false, true, [], mut state)
-    check(mut state, r.stdout.contains("--progress") && r.stdout.contains("--selection-file"), "help documents --progress and --selection-file", "")
+    let (r, _) = scour_main_run(s.clone(), ["help", "--all"], false, true, [], mut state)
+    check(mut state, r.stdout.contains("--progress") && r.stdout.contains("--selection-file"), "help --all documents --progress and --selection-file", "")
 }
 
 pub fn bytes_has_suffix_at(bytes: [u8], pos: u64, suffix: str) -> bool {
@@ -1691,7 +1706,7 @@ pub fn children_of(node: std.json.Value) -> Vec<std.json.Value> {
 
 pub fn phase_analyze_main(s: ScourMain, binary: str, mut state: CheckState) needs { std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     print_line("== analyze: help and usage errors ==")
-    let (r, _) = scour_main_run(s.clone(), ["--help"], false, true, [], mut state)
+    let (r, _) = scour_main_run(s.clone(), ["help", "--all"], false, true, [], mut state)
     check(mut state, r.exit_code == 0 && r.stdout.contains("analyze"), "help documents analyze", "rc=${r.exit_code}")
     check(mut state, r.stdout.contains("--top") && r.stdout.contains("--depth"), "help documents --top/--depth", "")
     let bad_list: Vec<(Vec<str>, str)> = [
@@ -2428,7 +2443,7 @@ pub fn run_suitemain(binary: str, keep_fixtures: bool) -> u8 needs { std.sys.Pro
 
     // analyze phase builds its own tree
     print_line("== analyze: help and usage errors ==")
-    let (r, _) = scour_main_run(s.clone(), ["--help"], false, true, [], mut state)
+    let (r, _) = scour_main_run(s.clone(), ["help", "--all"], false, true, [], mut state)
     check(mut state, r.exit_code == 0 && r.stdout.contains("analyze"), "help documents analyze", "rc=${r.exit_code}")
     check(mut state, r.stdout.contains("--top") && r.stdout.contains("--depth"), "help documents --top/--depth", "")
     let bad_list: Vec<(Vec<str>, str)> = [

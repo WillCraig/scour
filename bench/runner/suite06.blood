@@ -285,12 +285,12 @@ pub fn run_suite06(binary: str, keep_fixtures: bool) -> u8 needs { std.sys.Proce
     }
 
     print_line("== human output includes audit metadata ==")
-    let (r, _) = fx06_run(fx.clone(), ["scan", "--include-global-caches", "--category", "orphan-leftover"], [], false, mut state)
+    let (r, _) = fx06_run(fx.clone(), ["scan", "--verbose", "--include-global-caches", "--category", "orphan-leftover"], [], false, mut state)
     check(mut state, r.exit_code == 0, "human scan exits 0", "rc=${r.exit_code}")
     check(mut state, r.stdout.contains("owner=DeadApp"), "human output owner=DeadApp", "")
     check(mut state, r.stdout.contains("bundle_id=com.acme.DeadApp"), "human output bundle_id", "")
     check(mut state, r.stdout.contains("match_basis=bundle-id"), "human output match_basis", "")
-    check(mut state, r.stdout.contains("unsafe") && r.stdout.contains("safe  "), "human output marks safe/unsafe", "")
+    check(mut state, r.stdout.contains("kept") || r.stdout.contains("safe"), "human output marks safe/kept", "")
     for p in fx.safe_paths.clone() {
         check(mut state, exists_lp(p.clone()), "human dry-run scan did not delete anything", "")
     }

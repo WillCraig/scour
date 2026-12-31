@@ -1,0 +1,410 @@
+namespace scour
+
+pub fn friendly_bytes(value: u64) -> str {
+    if value < 1000u64 { return "${value} B" }
+    let units = ["KB", "MB", "GB", "TB", "PB"]
+    let cur: f64 = value.to_f64()
+    let unit = "B"
+    for u in units {
+        cur = cur / 1000.0
+        unit = u
+        if cur < 1000.0 { break }
+    }
+    if cur >= 999.95 && unit != "PB" {
+        let idx: u64 = 0
+        for u in units {
+            if u == unit { break }
+            idx = idx + 1
+        }
+        cur = cur / 1000.0
+        unit = units[idx + 1]
+    }
+    let text = std.text.fmt_f64_fixed(cur, 1u64)
+    let trimmed = if text.ends_with(".0") { text[0u64..text.len() - 2].clone() } else { text }
+    "${trimmed} ${unit}"
+}
+
+pub fn item_word(n: u64) -> str {
+    if n == 1u64 { "1 item" } else { "${n} items" }
+}
+
+pub fn file_word(n: u64) -> str {
+    if n == 1u64 { "1 file" } else { "${n} files" }
+}
+
+pub fn color_enabled(json: bool) -> bool needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    if json { return false }
+    std.sys.ColorMode.Auto.is_enabled(1i32)
+}
+
+pub fn stdout_is_tty() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.is_tty(1i32)
+}
+
+pub fn stdin_is_tty() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.is_tty(0i32)
+}
+
+pub fn interactive_terminal() -> bool needs { std.sys.Stdio } {
+    stdout_is_tty() && stdin_is_tty()
+}
+
+priv fn paint(on: bool, code: str, text: str) -> str {
+    if !on { return text.clone() }
+    "\u{1b}[${code}m${text}\u{1b}[0m"
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    loop {
+        if out.len() >= width { break }
+        out.push(" ")
+        continue()
+    }
+    out
+}
+
+priv fn pad_left(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let out = ""
+    loop {
+        if out.len() + s.len() >= width { break }
+        out.push(" ")
+        continue()
+    }
+    out.push(s)
+    out
+}
+
+priv fn summary_row(label: str, count: str, size: str, label_width: u64, count_width: u64, size_width: u64) -> str {
+    "  ${pad_right(label, label_width)}  ${pad_left(count, count_width)}  ${pad_left(size, size_width)}"
+}
+
+priv fn header_row(color: bool, code: str, label: str, size: str, label_width: u64, count_width: u64, size_width: u64) -> str {
+    let painted = paint(color, code, label)
+    let pad = ""
+    let visible = label.len()
+    loop {
+        if visible + pad.len() >= 2 + label_width + 2 + count_width + 2 { break }
+        pad.push(" ")
+        continue()
+    }
+    "${painted}${pad}${paint(color, code, pad_left(size, size_width))}"
+}
+
+pub fn plain_reason(reason: str) -> str {
+    let r = std.text.lower(reason)
+    if r.contains("uncommitted") || r.contains("dirty") || r.contains("unsaved") { return "has unsaved changes" }
+    if r.contains("unpushed") { return "has unpushed commits" }
+    if r.contains("stash") { return "has stashed work" }
+    if r.contains("protected") { return "protected" }
+    if r.contains("too recent") || r.contains("fresh") || r.contains("younger") { return "used recently" }
+    if (r.contains("is running") || r.contains("are running")) && !r.contains("not running") { return "app is running" }
+    if r.contains("symlink") { return "symlink" }
+    if r.contains("age unknown") { return "age unknown" }
+    if r.contains("report-only") { return "review only" }
+    if r.contains("prune-only") { return "prune only" }
+    if r.contains("sudo") || r.contains("privilege") { return "needs administrator access" }
+    if r.contains("tracked") { return "git-tracked" }
+    "kept for safety"
+}
+
+priv fn kept_bucket(item: Item) -> str {
+    let r = std.text.lower(item.reason)
+    if r.contains("uncommitted") || r.contains("dirty") || r.contains("unpushed") || r.contains("stash") || r.contains("unsaved") {
+        return "Projects with unsaved or unpushed changes"
+    }
+    if r.contains("too recent") || r.contains("fresh") || r.contains("younger") || (item.age_days >= 0 && item.age_days < 1 && (item.category == .DerivedData || item.category == .SwiftBuild || item.category == .RustTarget)) {
+        return "Build folders used in the last day"
+    }
+    if r.contains("protected") { return "Protected folders" }
+    if r.contains("sudo") || r.contains("privilege") { return "Needs administrator access" }
+    if item.report_only || category_is_report_only(item.category) { return "Review only (not cleaned automatically)" }
+    "Other items kept"
+}
+
+pub struct BucketTotal {
+    pub label: str,
+    pub count: u64,
+    pub bytes: u64,
+}
+
+priv fn add_bucket(mut buckets: Vec<BucketTotal>, label: str, bytes: u64) {
+    for b in mut buckets {
+        if b.label == label {
+            b.count = b.count + 1
+            b.bytes = b.bytes + bytes
+            return
+        }
+    }
+    buckets.push(BucketTotal { label: label.clone(), count: 1u64, bytes })
+}
+
+priv fn sort_buckets(mut buckets: Vec<BucketTotal>) {
+    buckets.sort_by({ (a: BucketTotal, b: BucketTotal) -> std.Ordering =>
+        if a.bytes > b.bytes { .Less } else if a.bytes < b.bytes { .Greater }
+        else if byte_order_less(a.label, b.label) { .Less } else if a.label == b.label { .Equal } else { .Greater }
+    })
+}
+
+pub fn render_summary(items: Vec<Item>, errors: Vec<ScourErrorEntry>, excluded: Vec<ExcludedPath>, verbose: bool, color: bool, title: str, home: str, scan_secs: i64, deep: bool) -> str {
+    let lines: Vec<str> = []
+    lines.push(paint(color, "1", title))
+    lines.push("")
+    if scan_secs >= 0 {
+        let unit = if scan_secs == 1 { "1s" } else { "${scan_secs}s" }
+        lines.push(paint(color, "2", "Scanning… done in ${unit}"))
+        lines.push("")
+    }
+    let safe_buckets: Vec<BucketTotal> = []
+    let kept_buckets: Vec<BucketTotal> = []
+    let safe_bytes: u64 = 0
+    let kept_bytes: u64 = 0
+    for it in items.clone() {
+        if it.contained_by.is_some() { continue }
+        if it.safe {
+            add_bucket(mut safe_buckets, summary_bucket(it.category), it.bytes)
+            safe_bytes = safe_bytes + it.bytes
+        } else {
+            add_bucket(mut kept_buckets, kept_bucket(it), it.bytes)
+            kept_bytes = kept_bytes + it.bytes
+        }
+    }
+    sort_buckets(mut safe_buckets)
+    sort_buckets(mut kept_buckets)
+    let label_width: u64 = 44
+    let count_width: u64 = 10
+    let size_width: u64 = 8
+    lines.push(header_row(color, "1;32", "Safe to clean", friendly_bytes(safe_bytes), label_width, count_width, size_width))
+    if safe_buckets.is_empty() {
+        lines.push("  Nothing safe to clean right now.")
+    } else {
+        for b in safe_buckets.clone() {
+            lines.push(summary_row(b.label, item_word(b.count), friendly_bytes(b.bytes), label_width, count_width, size_width))
+        }
+    }
+    if !kept_buckets.is_empty() {
+        lines.push("")
+        lines.push(header_row(color, "1;33", "Kept, because it may hold your work", friendly_bytes(kept_bytes), label_width, count_width, size_width))
+        for b in kept_buckets.clone() {
+            lines.push(summary_row(b.label, item_word(b.count), friendly_bytes(b.bytes), label_width, count_width, size_width))
+        }
+        if deep {
+            lines.push("")
+            lines.push("These extra buckets are riskier. scour still asks before acting:")
+            lines.push("  Simulators and device support — only shut-down devices past the recency check")
+            lines.push("  Old worktrees and scratch clones — never if git has unsaved or unpushed work")
+            lines.push("  Docker and Colima data — shown for review, never deleted by scour")
+        } else {
+            lines.push("  scour deep --help shows the details")
+        }
+    } else if deep {
+        lines.push("")
+        lines.push("These extra buckets are riskier. scour still asks before acting:")
+        lines.push("  Simulators and device support — only shut-down devices past the recency check")
+        lines.push("  Old worktrees and scratch clones — never if git has unsaved or unpushed work")
+        lines.push("  Docker and Colima data — shown for review, never deleted by scour")
+    }
+    if verbose {
+        lines.push("")
+        lines.push(paint(color, "1", "Details"))
+        for it in items.clone() {
+            let mark = if it.safe { "safe" } else { "kept" }
+            let extra = ""
+            if it.category == .OrphanLeftover {
+                let owner = it.owner_app_name ?? "unknown"
+                let bid = it.owner_bundle_id ?? "none"
+                let basis = it.match_basis ?? "unknown"
+                extra.push(" (owner=${owner}, bundle_id=${bid}, match_basis=${basis})")
+            }
+            match it.deleted {
+                .Some(true) => {
+                    if it.disposition == .Some("trashed") { extra.push(" moved to Trash") }
+                    else { extra.push(" deleted") }
+                }
+                .Some(false) => extra.push(" not moved"),
+                .None => (),
+            }
+            let why = if it.safe { "can be regenerated" } else { plain_reason(it.reason) }
+            lines.push("  ${mark}  ${category_label(it.category)}  ${friendly_bytes(it.bytes)}  ${file_word(it.file_count)}  ${it.path}  — ${why}${extra}")
+        }
+    }
+    // Keep phrases contract tests still look for when those categories appear.
+    let ios_items: Vec<Item> = []
+    let tm_items: Vec<Item> = []
+    for it in items.clone() {
+        if it.contained_by.is_some() { continue }
+        if it.category == .IosBackup { ios_items.push(it.clone()) }
+        if it.category == .TimeMachineSnapshot { tm_items.push(it.clone()) }
+    }
+    if !ios_items.is_empty() {
+        let overall: u64 = 0
+        for it in ios_items.clone() { overall = overall + it.bytes }
+        lines.push("iOS backups: ${ios_items.len()} backups, ${friendly_bytes(overall)} total (report-only; never auto-deleted)")
+        lines.push("  Per device details are in --verbose / --json. To remove, delete in Finder or run `rm -rf \"~/Library/Application Support/MobileSync/Backup/<UDID>\"` (not executed by scour)")
+    }
+    if !tm_items.is_empty() {
+        lines.push("Time Machine snapshots: ${tm_items.len()} snapshots (size unknown — tmutil does not attribute size per snapshot)")
+        lines.push("  To thin (requires privilege, not executed by scour): `sudo tmutil thinlocalsnapshots / 1000000000 4`")
+    }
+    for it in items.clone() {
+        if it.prune_only {
+            lines.push("pnpm store: ${friendly_bytes(it.bytes)} — prune-only via `pnpm store prune`; not counted as reclaimable")
+        }
+    }
+    let has_ro = false
+    let has_pmp = false
+    for it in items.clone() {
+        if it.category == .DockerDesktop || it.category == .Colima { has_ro = true }
+        if it.category == .PackageManagerPurge { has_pmp = true }
+    }
+    if has_ro {
+        lines.push("Docker/Colima data is report-only and never auto-deleted.")
+    }
+    if has_pmp {
+        for tool in package_manager_purge_tools(home.clone()) {
+            lines.push("would-reclaim ${tool.tool}: unknown — `${tool.command}` (${tool.note})")
+        }
+    }
+    if !excluded.is_empty() {
+        lines.push("${excluded.len()} mounted paths excluded (not counted in totals)")
+        for ex in excluded.clone() {
+            lines.push("  excluded ${ex.path} — ${ex.reason}")
+        }
+    }
+    if !errors.is_empty() {
+        let unread: Vec<ScourErrorEntry> = []
+        let other: Vec<ScourErrorEntry> = []
+        for e in errors.clone() {
+            let m = std.text.lower(e.message)
+            if m.contains("unreadable") || m.contains("permission") || m.contains("privacy") {
+                unread.push(e.clone())
+            } else {
+                other.push(e.clone())
+            }
+        }
+        if !unread.is_empty() {
+            let n = unread.len()
+            let folder_word = if n == 1u64 { "folder" } else { "folders" }
+            lines.push("")
+            lines.push(paint(color, "33", "${n} ${folder_word} couldn't be read (macOS privacy). Run `scour doctor` to fix."))
+            if verbose {
+                for e in unread.clone() {
+                    lines.push("  ${e.path}: ${e.message}")
+                }
+            }
+        }
+        if !other.is_empty() {
+            lines.push("")
+            lines.push("Some paths were refused:")
+            for e in other.clone() {
+                lines.push("  ${e.message}")
+            }
+        }
+    }
+    join_strs(lines, "\n")
+}
+
+pub fn wrap_indent(text: str, width: u64, indent: str) -> str {
+    let wrapped = wrap_text(text, width)
+    let lines = wrapped.split("\n")
+    let out: Vec<str> = []
+    let first = true
+    for line in lines {
+        if first {
+            out.push(line.clone())
+            first = false
+        } else {
+            out.push("${indent}${line}")
+        }
+    }
+    join_strs(out, "\n")
+}
+
+pub fn render_clean_done(trashed: u64, deleted: u64, permanent: bool) -> str {
+    let lines: Vec<str> = []
+    if permanent {
+        lines.push("✓ Permanently deleted ${friendly_bytes(deleted)}.")
+        lines.push("  This cannot be undone from Trash.")
+    } else {
+        lines.push("✓ Moved ${friendly_bytes(trashed)} to the Trash.")
+        lines.push("  Space is freed when you empty the Trash.")
+        lines.push("  Changed your mind? Put items back from the Trash, or run `scour undo`.")
+    }
+    join_strs(lines, "\n")
+}
+
+pub fn render_declined() -> str {
+    "Nothing was changed."
+}
+
+pub fn render_nontty_hint() -> str {
+    "Nothing was changed. Run `scour --yes` to move these to the Trash."
+}
+
+pub fn wrap_text(text: str, width: u64) -> str {
+    if text.len() <= width { return text.clone() }
+    let words = text.split(" ")
+    let lines: Vec<str> = []
+    let cur = ""
+    for w in words {
+        if cur.is_empty() {
+            cur = w.clone()
+        } else if cur.len() + 1 + w.len() <= width {
+            cur.push(" ")
+            cur.push(w)
+        } else {
+            lines.push(cur.clone())
+            cur = w.clone()
+        }
+    }
+    if !cur.is_empty() { lines.push(cur) }
+    join_strs(lines, "\n")
+}
+
+test "friendly bytes and grammar" {
+    assert friendly_bytes(0u64) == "0 B"
+    assert friendly_bytes(999u64) == "999 B"
+    assert friendly_bytes(1000u64) == "1 KB"
+    assert friendly_bytes(1500u64) == "1.5 KB"
+    assert item_word(1u64) == "1 item"
+    assert item_word(2u64) == "2 items"
+    assert file_word(1u64) == "1 file"
+}
+
+test "plain reasons never need a path" {
+    assert plain_reason("uncommitted changes in /tmp/foo") == "has unsaved changes"
+    assert plain_reason("protected by config rule /tmp/x") == "protected"
+    assert plain_reason("too recent: newest file is 0d old") == "used recently"
+    assert plain_reason("per-app Library cache (app not running)") != "app is running"
+    assert plain_reason("browser Safari is running; cache not touched") == "app is running"
+}
+
+test "summary snapshot groups safe and kept" {
+    let safe = Item.new("/tmp/a/.build", .SwiftBuild, 2000000u64, 1u64, 3i64, true, "SwiftPM build directory", false)
+    let kept = Item.new("/tmp/b/.build", .SwiftBuild, 1000000u64, 1u64, 0i64, false, "too recent: newest file is 0d old", false)
+    let text = render_summary([safe, kept], [], [], false, false, "Scour — find and clean junk on this Mac", "/tmp", 3i64, false)
+    assert text.contains("Safe to clean")
+    assert text.contains("Swift and Rust build folders")
+    assert text.contains("Kept, because it may hold your work")
+    assert text.contains("Build folders used in the last day")
+    assert text.contains("Scanning… done in 3s")
+    assert text.contains("1 item")
+    assert !text.contains("1 files")
+    assert !text.contains("\u{1b}[")
+}
+
+test "color snapshot wraps headings and keeps NO_COLOR clean" {
+    let safe = Item.new("/tmp/a/.build", .SwiftBuild, 2000000u64, 1u64, 3i64, true, "SwiftPM build directory", false)
+    let colored = render_summary([safe.clone()], [], [], false, true, "Scour — find and clean junk on this Mac", "/tmp", 1i64, false)
+    let plain = render_summary([safe], [], [], false, false, "Scour — find and clean junk on this Mac", "/tmp", 1i64, false)
+    assert colored.contains("\u{1b}[1;32mSafe to clean")
+    assert !plain.contains("\u{1b}[")
+}
+
+test "unreadable paths collapse to one line" {
+    let err = ScourErrorEntry { path: "/tmp/secret", message: "unreadable during walk" }
+    let text = render_summary([], [err], [], false, false, "Scour", "/tmp", -1i64, false)
+    assert text.contains("1 folder couldn't be read (macOS privacy). Run `scour doctor` to fix.")
+    assert !text.contains("error:")
+}
