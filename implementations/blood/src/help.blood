@@ -1,0 +1,57 @@
+namespace scour
+
+pub const HELP_SHORT: str = r#"Scour — find and clean junk on this Mac
+
+USAGE:
+  scour                 Scan, show what is safe to clean, ask, move to Trash
+  scour --dry-run       Same summary; never asks and never changes anything
+  scour --yes           Clean to Trash without asking (scripts and agents)
+  scour undo            Restore what the last run moved to the Trash
+  scour deep            Extra buckets: simulators, worktrees, Docker/Colima
+  scour doctor          Check permissions, git, and disk space
+  scour analyze [path]  Largest-paths tree (read-only)
+  scour status          Disk, memory, and pressure readout
+
+FLAGS:
+  --json       Machine-readable schema_version 1 output (never prompts)
+  --verbose    Per-path detail under the summary
+  --permanent  Hard-delete instead of Trash (asks a second typed confirmation)
+  --help       Show this help
+  --version    Print version
+
+`scour scan` is a dry-run preview. `scour clean --apply` still works for
+existing scripts. Run `scour help --all` for every flag, or `scour help agents`
+for automation.
+"#
+
+pub const HELP_AGENTS: str = r#"Scour for agents
+
+Preview (never changes anything):
+  scour --json
+  scour --dry-run --json
+
+Clean to Trash (never permanent unless the user asked):
+  scour --yes --json
+
+Exit codes:
+  0  success, including nothing to clean or a declined confirmation
+  1  completed with skipped or unreadable paths (partial)
+  2  usage or config error
+  3  refused for safety (for example --permanent without --yes when non-interactive)
+
+Never pass --permanent unless the user explicitly asked to hard-delete.
+JSON keeps schema_version 1. New fields may be added; existing fields stay.
+Non-interactive plain `scour` is a dry run and prints a hint to use --yes.
+"#
+
+pub const HELP_DEEP: str = r#"scour deep — extra, riskier cleanup buckets
+
+Shows simulators, device support, old worktrees and scratch clones, and
+Docker/Colima data (review only). Still asks before acting, still moves
+ordinary files to Trash, and still uses git/simctl for tool-managed items.
+
+  scour deep            Scan extra buckets, ask, then clean
+  scour deep --dry-run  Preview only
+  scour deep --yes      Clean without asking
+  scour deep --json     Machine-readable preview
+"#

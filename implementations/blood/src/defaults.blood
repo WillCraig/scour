@@ -1,0 +1,161 @@
+namespace scour
+
+/// Built-in paths that are never cleaned, even with no config file.
+/// `~/Desktop` is intentionally omitted: old installers there stay
+/// eligible, and non-installer Desktop files are never candidates.
+pub fn builtin_protected_paths(home: str) -> Vec<str> {
+    [
+        "${home}/.ssh",
+        "${home}/.gnupg",
+        "${home}/.aws",
+        "${home}/.kube",
+        "${home}/.config",
+        "${home}/Documents",
+        "${home}/Pictures",
+        "${home}/Movies",
+        "${home}/Music",
+        "${home}/Library/Mobile Documents",
+        "${home}/Library/Mail",
+        "${home}/Library/Messages",
+        "${home}/Library/Keychains",
+        "${home}/Pictures/Photos Library.photoslibrary",
+        "${home}/Library/Photos",
+        "${home}/Library/Containers/com.apple.mail",
+        "${home}/Library/Containers/com.apple.MobileSMS",
+        "${home}/Library/Containers/com.apple.Photos",
+    ]
+}
+
+pub fn merge_protected_paths(home: str, config_paths: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for p in builtin_protected_paths(home) {
+        let n = ScourPaths.normalize(p)
+        if seen.insert(n.clone()) { out.push(n) }
+    }
+    for p in config_paths {
+        let n = ScourPaths.normalize(p)
+        if seen.insert(n.clone()) { out.push(n) }
+    }
+    out
+}
+
+/// Usual project folders that exist under this home.
+pub fn existing_project_roots(home: str) -> Vec<str> needs { std.os.Libc } {
+    let out: Vec<str> = []
+    for name in ["Developer", "Projects", "code", "src"] {
+        let p = "${home}/${name}"
+        if ScourPaths.is_directory(p) && !ScourPaths.is_symlink(p) {
+            out.push(ScourPaths.normalize(p))
+        }
+    }
+    out
+}
+
+/// Regenerable caches and build output for the one-word clean.
+/// Worktrees, scratch clones, simulators, and VM data stay under `scour deep`.
+pub fn one_word_categories() -> Vec<Category> {
+    [
+        .DerivedData, .Xcresult, .SwiftBuild, .RustTarget, .NodeModules, .NextBuild,
+        .HomebrewCache, .CargoCache, .NpmCache, .PnpmStore, .PythonCache,
+        .BrowserCache, .Installer,
+        .LibraryCaches, .LibraryLogs, .AppSupportCaches, .DevAppCaches, .DevAppLogs, .AppleCaches,
+    ]
+}
+
+/// Extra, riskier buckets shown by `scour deep`.
+pub fn deep_categories() -> Vec<Category> {
+    let out = one_word_categories()
+    for c in [Category.GitWorktree, Category.ScratchClone, Category.Simulator, Category.XctestDevice, Category.DeviceSupport, Category.GradleCache, Category.MavenCache, Category.BunCache, Category.DockerDesktop, Category.Colima, Category.IosBackup, Category.TimeMachineSnapshot] {
+        out.push(c)
+    }
+    out
+}
+
+pub fn category_label(c: Category) -> str {
+    match c {
+        .DerivedData => "Xcode build files (DerivedData)",
+        .Xcresult => "Xcode test results",
+        .SwiftBuild => "Swift build folders",
+        .RustTarget => "Rust build folders",
+        .NodeModules => "JavaScript dependencies (node_modules)",
+        .NextBuild => "Next.js build folders",
+        .GitWorktree => "Old git worktrees",
+        .ScratchClone => "Old scratch clones",
+        .HomebrewCache => "Homebrew download cache",
+        .CargoCache => "Cargo download cache",
+        .NpmCache => "npm download cache",
+        .PnpmStore => "pnpm store (prune only)",
+        .PythonCache => "pip and uv download caches",
+        .Simulator => "Simulator devices",
+        .IosBackup => "iOS backups",
+        .TimeMachineSnapshot => "Time Machine snapshots",
+        .XctestDevice => "XCTest devices",
+        .DeviceSupport => "Old iOS Device Support",
+        .GradleCache => "Gradle caches",
+        .MavenCache => "Maven caches",
+        .BunCache => "Bun download cache",
+        .LibraryCaches => "App caches",
+        .LibraryLogs => "App logs",
+        .BrowserCache => "Browser caches",
+        .Trash => "Trash",
+        .Installer => "Old installers in Downloads",
+        .OrphanLeftover => "Leftovers of uninstalled apps",
+        .AppSupportCaches => "App support caches",
+        .DevAppCaches => "Developer app caches",
+        .DevAppLogs => "Developer app logs",
+        .AppleCaches => "Apple helper caches",
+        .PackageManagerPurge => "Package manager leftovers",
+        .DockerDesktop => "Docker Desktop data",
+        .Colima => "Colima data",
+    }
+}
+
+/// Coarser buckets used in the default grouped summary.
+pub fn summary_bucket(c: Category) -> str {
+    match c {
+        .DerivedData | .Xcresult => "Xcode build files (DerivedData)",
+        .SwiftBuild | .RustTarget => "Swift and Rust build folders",
+        .NodeModules | .NextBuild => "JavaScript dependencies and builds",
+        .HomebrewCache | .CargoCache | .NpmCache | .PythonCache | .PnpmStore | .BunCache | .GradleCache | .MavenCache => "Homebrew, npm and pip download caches",
+        .LibraryCaches | .LibraryLogs | .AppSupportCaches | .DevAppCaches | .DevAppLogs | .AppleCaches => "App caches and logs (older than 14 days)",
+        .BrowserCache => "Browser caches",
+        .Installer => "Old installers in Downloads",
+        .GitWorktree | .ScratchClone => "Old worktrees and scratch clones",
+        .Simulator | .XctestDevice | .DeviceSupport => "Simulators and device support",
+        .DockerDesktop | .Colima => "Docker and Colima data (review only)",
+        .IosBackup | .TimeMachineSnapshot => "Backups and snapshots (review only)",
+        .Trash => "Trash",
+        .OrphanLeftover => "Leftovers of uninstalled apps",
+        .PackageManagerPurge => "Package manager leftovers",
+    }
+}
+
+pub fn valid_category_list() -> str {
+    let ids: Vec<str> = []
+    for c in all_categories() { ids.push(category_id(c)) }
+    join_strs(ids, ", ")
+}
+
+test "builtin protected includes credentials and documents" {
+    let paths = builtin_protected_paths("/Users/x")
+    assert paths.contains("/Users/x/.ssh")
+    assert paths.contains("/Users/x/Documents")
+    assert paths.contains("/Users/x/.config")
+    assert !paths.contains("/Users/x/Desktop")
+}
+
+test "one-word categories skip worktrees" {
+    let cats = one_word_categories()
+    assert cats.contains(.DerivedData)
+    assert cats.contains(.LibraryCaches)
+    assert !cats.contains(.GitWorktree)
+    assert !cats.contains(.ScratchClone)
+    assert !cats.contains(.Simulator)
+}
+
+test "summary buckets use plain English" {
+    assert summary_bucket(.DerivedData) == "Xcode build files (DerivedData)"
+    assert summary_bucket(.SwiftBuild) == "Swift and Rust build folders"
+    assert category_label(.HomebrewCache) == "Homebrew download cache"
+}

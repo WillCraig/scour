@@ -1,0 +1,140 @@
+namespace scour
+
+pub struct UndoEntry {
+    pub original: str,
+    pub trash_path: str,
+    pub bytes: u64,
+}
+
+pub fn undo_journal_path() -> str needs { std.sys.Env } {
+    "${ScourPaths.home()}/.local/share/scour/last-clean.json"
+}
+
+pub fn write_undo_journal(entries: Vec<UndoEntry>) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let path = undo_journal_path()
+    let parent = ScourPaths.parent(path)
+    let made = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+    if !made { return false }
+    let parts: Vec<str> = []
+    parts.push("{\"schema_version\":1,\"items\":[")
+    let i: u64 = 0
+    for e in entries.clone() {
+        if i > 0 { parts.push(",") }
+        parts.push("{\"original\":${json_escape(e.original)},\"trash_path\":${json_escape(e.trash_path)},\"bytes\":${e.bytes}}")
+        i = i + 1
+    }
+    parts.push("]}")
+    let text = join_strs(parts, "")
+    try { std.sys.write_text(path, text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn read_undo_journal() -> Vec<UndoEntry> needs { std.sys.Env, std.sys.Fs } {
+    let path = undo_journal_path()
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return [],
+        std.Malformed { .. } => return [],
+    }
+    parse_undo_journal(text)
+}
+
+priv fn parse_undo_journal(text: str) -> Vec<UndoEntry> {
+    let out: Vec<UndoEntry> = []
+    // Minimal parse of the journal we write: objects with original/trash_path/bytes.
+    let chunks = text.split("{\"original\":")
+    let first = true
+    for chunk in chunks {
+        if first { first = false; continue }
+        let original = match json_string_after(chunk.clone(), "") {
+            .Some(s) => s,
+            .None => continue,
+        }
+        let trash = match find_after(chunk.clone(), "\"trash_path\":") {
+            .Some(rest) => match json_string_after(rest, "") { .Some(s) => s, .None => continue },
+            .None => continue,
+        }
+        out.push(UndoEntry { original, trash_path: trash, bytes: 0u64 })
+    }
+    out
+}
+
+priv fn find_after(text: str, needle: str) -> Option<str> {
+    let idx = try { text.find(needle)? } catch { std.NotFound {} => return .None }
+    .Some(text[idx + needle.len()..text.len()].clone())
+}
+
+priv fn json_string_after(text: str, _unused: str) -> Option<str> {
+    let t = text.trim()
+    if !t.starts_with("\"") { return .None }
+    let bytes: [u8] = t
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 1
+    loop {
+        if i >= bytes.len() { break }
+        let b = bytes[i]
+        if b == 34u8 { break }
+        if b == 92u8 && i + 1 < bytes.len() {
+            out.push_byte(bytes[i + 1])
+            i = i + 2
+            continue
+        }
+        out.push_byte(b)
+        i = i + 1
+        continue
+    }
+    let s = try { out.to_str()? } catch { std.Malformed { .. } => return .None }
+    .Some(s)
+}
+
+pub fn run_undo(json: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.FsSys } {
+    let entries = read_undo_journal()
+    if entries.is_empty() {
+        if json {
+            print_stdout("{\"schema_version\":1,\"command\":\"undo\",\"restored\":0,\"missing\":0,\"hint\":\"Nothing from the last run is recorded. Restore items from the Trash in Finder.\"}")
+        } else {
+            print_stdout("Nothing from the last scour run is recorded.\nRestore items from the Trash in Finder if you still need them.")
+        }
+        return 0u8
+    }
+    let restored: u64 = 0
+    let missing: u64 = 0
+    let lines: Vec<str> = []
+    lines.push("Last scour run moved these items to the Trash:")
+    for e in entries.clone() {
+        if ScourPaths.exists(e.trash_path.clone()) && !ScourPaths.exists(e.original.clone()) {
+            let parent = ScourPaths.parent(e.original.clone())
+            let _mk = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+            let ok = try { std.os.rename(e.trash_path.clone(), e.original.clone())?; true } catch { std.os.Errno { .. } => false }
+            if ok && ScourPaths.exists(e.original.clone()) {
+                restored = restored + 1
+                lines.push("  restored  ${e.original}")
+            } else {
+                missing = missing + 1
+                lines.push("  could not restore  ${e.original}  — put it back from the Trash in Finder")
+            }
+        } else if ScourPaths.exists(e.original.clone()) {
+            restored = restored + 1
+            lines.push("  already back  ${e.original}")
+        } else {
+            missing = missing + 1
+            lines.push("  no longer in Trash  ${e.original}  — restore from the Trash in Finder if it is still there")
+        }
+    }
+    if json {
+        print_stdout("{\"schema_version\":1,\"command\":\"undo\",\"restored\":${restored},\"missing\":${missing},\"undo_hint\":\"Put remaining items back from the Trash in Finder.\"}")
+    } else {
+        lines.push("Restored ${restored}. ${missing} could not be restored automatically.")
+        if missing > 0 {
+            lines.push("Open the Trash in Finder and choose Put Back for anything still there.")
+        }
+        print_stdout(join_strs(lines, "\n"))
+    }
+    if missing > 0 && restored == 0 { 1u8 } else { 0u8 }
+}
+
+test "undo journal roundtrip parse" {
+    let text = "{\"schema_version\":1,\"items\":[{\"original\":\"/tmp/a\",\"trash_path\":\"/tmp/trash/a\",\"bytes\":1}]}"
+    let items = parse_undo_journal(text)
+    assert items.len() == 1u64
+    assert items[0].original == "/tmp/a"
+    assert items[0].trash_path == "/tmp/trash/a"
+}

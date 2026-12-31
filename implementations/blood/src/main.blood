@@ -96,6 +96,13 @@ pub struct Options {
     pub top: Option<i64>,
     pub max_depth: Option<i64>,
     pub optimize_task: Option<str>,
+    pub dry_run: bool,
+    pub yes: bool,
+    pub verbose: bool,
+    pub help_all: bool,
+    pub one_word: bool,
+    pub deep: bool,
+    pub help_topic: Option<str>,
 }
 
 pub fn Options.new() -> Options {
@@ -119,12 +126,29 @@ pub fn Options.new() -> Options {
         top: .None,
         max_depth: .None,
         optimize_task: .None,
+        dry_run: false,
+        yes: false,
+        verbose: false,
+        help_all: false,
+        one_word: false,
+        deep: false,
+        help_topic: .None,
     }
 }
 
 pub fn fail_usage(message: str) needs { std.sys.Stdio, std.os.Libc } {
     std.sys.Stdio.eprintln("scour: ${message}")
+    std.sys.Stdio.eprintln("Run `scour --help` for usage.")
     std.os.exit(2u8)
+}
+
+pub fn fail_safety(message: str) needs { std.sys.Stdio, std.os.Libc } {
+    std.sys.Stdio.eprintln("scour: ${message}")
+    std.os.exit(3u8)
+}
+
+priv fn looks_like_path(arg: str) -> bool needs { std.os.Libc } {
+    arg.starts_with("/") || arg.starts_with("~") || arg.starts_with(".") || arg.contains("/") || ScourPaths.exists(arg)
 }
 
 priv fn parse_i64_or_null(s: str) -> Option<i64> {
@@ -141,17 +165,30 @@ pub fn parse_args(args: Vec<str>) -> Options needs { std.sys.Stdio, std.os.Libc 
         if arg == "--version" {
             print_stdout_no_nl("scour ${SCOUR_VERSION}")
             std.os.exit(0u8)
-        } else if arg == "--help" || arg == "-h" || arg == "help" {
-            print_stdout_no_nl(HELP_TEXT)
-            std.os.exit(0u8)
-        } else if arg == "scan" || arg == "clean" || arg == "doctor" || arg == "analyze" || arg == "optimize" || arg == "status" {
+        } else if arg == "--help" || arg == "-h" {
+            opts.help_topic = .Some("short")
+        } else if arg == "--all" {
+            opts.help_all = true
+        } else if arg == "help" {
+            if saw_command { fail_usage("multiple commands given") }
+            saw_command = true
+            opts.command = "help"
+        } else if arg == "scan" || arg == "clean" || arg == "doctor" || arg == "analyze" || arg == "optimize" || arg == "status" || arg == "undo" || arg == "deep" {
             if saw_command { fail_usage("multiple commands given") }
             saw_command = true
             opts.command = arg.clone()
+            if arg == "deep" { opts.deep = true }
         } else if arg == "--json" {
             opts.json = true
         } else if arg == "--apply" {
             opts.apply = true
+        } else if arg == "--yes" {
+            opts.yes = true
+            opts.apply = true
+        } else if arg == "--dry-run" {
+            opts.dry_run = true
+        } else if arg == "--verbose" {
+            opts.verbose = true
         } else if arg == "--permanent" {
             opts.permanent = true
         } else if arg == "--clear-simulators" {
@@ -253,27 +290,59 @@ pub fn parse_args(args: Vec<str>) -> Options needs { std.sys.Stdio, std.os.Libc 
             fail_usage("unknown flag '${arg}'")
         } else if saw_command && opts.command == "analyze" {
             opts.analyze_targets.push(arg.clone())
-        } else if saw_command && (opts.command == "scan" || opts.command == "clean") {
+        } else if saw_command && (opts.command == "scan" || opts.command == "clean" || opts.command == "deep") {
             opts.roots_arg.push(arg.clone())
+        } else if saw_command && opts.command == "help" {
+            opts.help_topic = .Some(arg.clone())
         } else if saw_command && opts.command == "optimize" {
             if opts.optimize_task.is_some() {
                 fail_usage("optimize runs exactly one task at a time; there is no 'optimize all'")
             }
             opts.optimize_task = .Some(arg.clone())
+        } else if !saw_command && looks_like_path(arg.clone()) {
+            opts.roots_arg.push(arg.clone())
+            opts.one_word = true
         } else {
-            fail_usage("unknown command '${arg}'")
+            fail_usage("unknown command '${arg}'. Run `scour --help`, or pass a folder to scan.")
         }
         continue(i + adv)
     }
-    if !saw_command {
-        print_stdout_no_nl(HELP_TEXT)
+    match opts.help_topic.clone() {
+        .Some(topic) => {
+            if topic == "agents" {
+                print_stdout_no_nl(HELP_AGENTS)
+            } else if topic == "deep" {
+                print_stdout_no_nl(HELP_DEEP)
+            } else if topic == "all" || opts.help_all {
+                print_stdout_no_nl(HELP_TEXT)
+            } else {
+                print_stdout_no_nl(HELP_SHORT)
+            }
+            std.os.exit(0u8)
+        }
+        .None => (),
+    }
+    if opts.command == "help" {
+        if opts.help_all { print_stdout_no_nl(HELP_TEXT) } else { print_stdout_no_nl(HELP_SHORT) }
         std.os.exit(0u8)
     }
-    if opts.apply && opts.command != "clean" && opts.command != "optimize" {
-        fail_usage("--apply is only valid for clean/optimize")
+    if !saw_command {
+        opts.one_word = true
+        opts.command = "clean"
+        saw_command = true
     }
-    if opts.permanent && opts.command != "clean" {
+    if opts.command == "undo" {
+        return opts
+    }
+    if (opts.apply || opts.yes) && opts.command != "clean" && opts.command != "optimize" && opts.command != "deep" {
+        fail_usage("--apply/--yes is only valid for clean/optimize/deep")
+    }
+    if opts.permanent && opts.command != "clean" && opts.command != "deep" {
         fail_usage("--permanent is only valid for clean")
+    }
+    if opts.dry_run {
+        opts.apply = false
+        opts.yes = false
     }
     let has_selection = opts.selection_file.is_some() || !opts.selection_paths.is_empty()
     if opts.clear_simulators {
@@ -336,7 +405,7 @@ pub fn parse_args(args: Vec<str>) -> Options needs { std.sys.Stdio, std.os.Libc 
     for raw in opts.categories_arg.clone() {
         match category_from_id(raw) {
             .Some(_) => (),
-            .None => fail_usage("unknown category '${raw}'"),
+            .None => fail_usage("unknown category '${raw}'. Valid categories: ${valid_category_list()}"),
         }
     }
     if opts.command == "optimize" {
@@ -1159,6 +1228,21 @@ pub fn human_scan(command: str, mode: str, items: Vec<Item>, errors: Vec<ScourEr
     join_strs(lines, "\n")
 }
 
+pub fn doctor_label(name: str) -> str {
+    match name {
+        "config" => "Config and protected folders",
+        "git" => "Git",
+        "full-disk-access" => "Full Disk Access",
+        "disk-free" => "Free disk space",
+        "category-locations" => "Known cache locations",
+        "simulator" => "Simulator tools",
+        "mole-parity-categories" => "Extra cache categories",
+        "ios-backup" => "iOS backups",
+        "time-machine-snapshot" => "Time Machine snapshots",
+        _ => name.clone(),
+    }
+}
+
 pub fn run_doctor(json: bool, config_path: str) -> u8 needs { scour.Seams, scour.NativeStatus, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let home = ScourPaths.home()
     let config_detail = ""
@@ -1180,6 +1264,8 @@ pub fn run_doctor(json: bool, config_path: str) -> u8 needs { scour.Seams, scour
             } else {
                 "no config file at ${config_path}; defaults used"
             }
+            config.protected_paths = merge_protected_paths(home.clone(), config.protected_paths.clone())
+            config_detail.push("; ${config.protected_paths.len()} paths protected (built-in defaults plus config)")
             if config.protected_paths.is_empty() {
                 config_status = "warn"
                 config_detail.push("; WARNING: protected list is empty — no paths are protected from deletion")
@@ -1306,14 +1392,23 @@ pub fn run_doctor(json: bool, config_path: str) -> u8 needs { scour.Seams, scour
     if json {
         print_stdout(doctor_json(checks.clone(), []))
     } else {
-        let out = "scour doctor\n"
+        let out = "Scour doctor\n\n"
         for c in checks.clone() {
-            out.push("${c.status}\t${c.name}\t${c.detail}\n")
+            let label = doctor_label(c.name.clone())
+            let mark = match c.status.clone() {
+                "ok" => "OK",
+                "warn" => "Check",
+                "fail" => "Problem",
+                _ => c.status.clone(),
+            }
+            out.push("${mark}  ${label}\n")
+            out.push("  ${wrap_indent(c.detail.clone(), 72, "  ")}\n\n")
         }
         if config_status == "fail" {
-            out.push("error: ${config_detail}\n")
+            out.push("Could not load config: ${config_detail}\n")
+            out.push("Fix the file or pass --config with a valid path.\n")
         }
-        let trimmed = out[0u64..out.len() - 1].clone()
+        let trimmed = if out.ends_with("\n") { out[0u64..out.len() - 1].clone() } else { out }
         print_stdout(trimmed)
     }
     let any_fail = false
@@ -1331,6 +1426,9 @@ pub fn run_all(args: Vec<str>) -> u8 needs { scour.Seams, scour.ParentPid, scour
         .None => "${home}/.config/scour/config.toml",
     }
 
+    if opts.command == "undo" {
+        return run_undo(opts.json)
+    }
     if opts.command == "doctor" {
         return run_doctor(opts.json, config_path)
     }
@@ -1358,6 +1456,7 @@ pub fn run_all(args: Vec<str>) -> u8 needs { scour.Seams, scour.ParentPid, scour
         .Some(c) => c,
         .None => return 2u8,
     }
+    config.protected_paths = merge_protected_paths(home.clone(), config.protected_paths.clone())
 
     if opts.command == "clean" && opts.clear_simulators {
         return run_clear_simulators(opts.json, opts.apply)
@@ -1373,7 +1472,12 @@ pub fn run_all(args: Vec<str>) -> u8 needs { scour.Seams, scour.ParentPid, scour
     }
 
     let roots: Vec<str> = if opts.roots_arg.is_empty() {
-        config.roots.clone()
+        if opts.one_word || opts.deep {
+            let found = existing_project_roots(home.clone())
+            if found.is_empty() { config.roots.clone() } else { found }
+        } else {
+            config.roots.clone()
+        }
     } else {
         let rs: Vec<str> = []
         for r in opts.roots_arg.clone() { rs.push(ScourPaths.absolutize(r)) }
@@ -1396,6 +1500,18 @@ pub fn run_all(args: Vec<str>) -> u8 needs { scour.Seams, scour.ParentPid, scour
             }
         }
         out
+    } else if opts.one_word {
+        let out: Vec<Category> = []
+        for c in one_word_categories() {
+            if !config.disabled_categories.contains(category_id(c)) { out.push(c) }
+        }
+        out
+    } else if opts.deep {
+        let out: Vec<Category> = []
+        for c in deep_categories() {
+            if !config.disabled_categories.contains(category_id(c)) { out.push(c) }
+        }
+        out
     } else {
         enabled_categories_from_config(config.clone())
     }
@@ -1404,7 +1520,7 @@ pub fn run_all(args: Vec<str>) -> u8 needs { scour.Seams, scour.ParentPid, scour
     for r in roots.clone() {
         if ScourPaths.is_inside(home.clone(), r) { root_covers_home = true }
     }
-    let effective_include_global = opts.include_global_caches || config.include_global_caches || root_covers_home
+    let effective_include_global = opts.include_global_caches || config.include_global_caches || root_covers_home || opts.one_word || opts.deep
     let effective_fresh: i64 = match opts.fresh_build_days { .Some(f) => f, .None => config.fresh_build_days }
 
     // Selection parsed before any discovery/deletion (exit 2 malformed).
@@ -1419,8 +1535,22 @@ pub fn run_all(args: Vec<str>) -> u8 needs { scour.Seams, scour.ParentPid, scour
         .None => return 2u8,
     }
 
-    let mode = if opts.command == "scan" { "report" } else if opts.apply { "apply" } else { "dry-run" }
-    let reporter = ProgressReporter.new(opts.progress, opts.command.clone(), mode.clone())
+    let interactive = interactive_terminal() && !opts.json
+    if opts.permanent && !opts.apply && !opts.yes {
+        if interactive {
+            fail_usage("--permanent needs --yes (or --apply). Permanent deletion is never implied.")
+        } else {
+            fail_safety("--permanent requires --yes when input/output is not a terminal")
+        }
+    }
+    let wants_apply = (opts.command == "clean" || opts.command == "deep") && (opts.apply || opts.yes) && !opts.dry_run
+    let mode = if opts.command == "scan" || opts.dry_run { "report" } else if wants_apply { "apply" } else { "dry-run" }
+    let json_command = if opts.command == "deep" { "clean" } else { opts.command.clone() }
+    let reporter = ProgressReporter.new(opts.progress, json_command.clone(), mode.clone())
+    let human_progress = stdout_is_tty() && !opts.progress && !opts.json
+    if human_progress { ProgressReporter.enable_human(mut reporter) }
+    let scan_started_ns = std.time.wall_ns()
+    if human_progress { tty_scan_progress("starting") }
     let (items, errors, excluded_paths, _trunc) = collect_items(
         roots.clone(), enabled.clone(), config.clone(), git.clone(),
         effective_include_global, effective_fresh, opts.older_than, 0i64, mut reporter,
@@ -1447,7 +1577,43 @@ pub fn run_all(args: Vec<str>) -> u8 needs { scour.Seams, scour.ParentPid, scour
         .None => (),
     }
 
-    if opts.command == "clean" && opts.apply {
+    if human_progress { tty_scan_progress_clear() }
+    let scan_secs = ((std.time.wall_ns() - scan_started_ns) / 1000000000i64)
+    let scan_secs_shown = if scan_secs < 1 { 1i64 } else { scan_secs }
+    let do_apply = (opts.command == "clean" || opts.command == "deep") && opts.apply && !opts.dry_run
+    let declined = false
+    let preview_printed = false
+    let color = color_enabled(opts.json)
+    let title = if opts.deep { "Scour deep — extra cleanup buckets" } else { "Scour — find and clean junk on this Mac" }
+    if !opts.json && (opts.one_word || opts.deep || opts.command == "scan" || opts.command == "clean") {
+        print_stdout(render_summary(items.clone(), errors.clone(), excluded_paths.clone(), opts.verbose, color, title, home.clone(), scan_secs_shown, opts.deep))
+        preview_printed = true
+    }
+    if (opts.one_word || opts.deep) && !opts.json && !opts.dry_run && !opts.apply {
+        let safe_bytes = summary_counts(items.clone()).1
+        if !interactive {
+            print_stdout(render_nontty_hint())
+        } else if safe_bytes == 0u64 {
+            print_stdout("Nothing safe to clean.")
+        } else if opts.permanent {
+            print_stdout("Permanently delete ${friendly_bytes(safe_bytes)}? Type delete permanently to confirm.")
+            if confirm_typed("", "delete permanently") { do_apply = true } else { declined = true; print_stdout(render_declined()) }
+        } else {
+            let prompt = "\nMove ${friendly_bytes(safe_bytes)} to the Trash? [Y/n] "
+            if confirm_yes_default(prompt) { do_apply = true } else { declined = true; print_stdout(render_declined()) }
+        }
+    } else if (opts.one_word || opts.deep) && opts.json && !opts.apply && !opts.yes {
+        do_apply = false
+    }
+    if do_apply && opts.permanent && interactive && !opts.json {
+        if !confirm_typed("Type delete permanently to confirm: ", "delete permanently") {
+            do_apply = false
+            declined = true
+            print_stdout(render_declined())
+        }
+    }
+
+    if do_apply {
         let delete_total: i64 = match selection.clone() {
             .Some(_) => {
                 let n: i64 = 0
@@ -1608,11 +1774,36 @@ pub fn run_all(args: Vec<str>) -> u8 needs { scour.Seams, scour.ParentPid, scour
     ProgressReporter.finish(mut reporter, items.clone(), deleted_count)
 
     let older_days: i64 = match opts.older_than { .Some(v) => v, .None => 0i64 }
+    let counts = summary_counts(items.clone())
+    let action = if declined { "declined" } else if do_apply && opts.permanent { "deleted" } else if do_apply { "trashed" } else { "preview" }
+    let undo_hint = if do_apply && !opts.permanent { "Put items back from the Trash, or run `scour undo`." } else if do_apply { "Permanent deletion cannot be undone from Trash." } else { "Nothing was changed." }
+    if do_apply && !opts.permanent {
+        let journal: Vec<UndoEntry> = []
+        for it in items.clone() {
+            match it.trash_path.clone() {
+                .Some(tp) => journal.push(UndoEntry { original: it.path.clone(), trash_path: tp, bytes: it.bytes }),
+                .None => (),
+            }
+        }
+        let _wrote = write_undo_journal(journal)
+    }
     if opts.json {
-        let text = scan_json(opts.command.clone(), mode.clone(), roots.clone(), enabled.clone(), older_days, effective_include_global, items.clone(), errors.clone(), selection.clone(), excluded_paths.clone(), opts.permanent)
+        let json_mode = if do_apply { "apply" } else if opts.command == "scan" || opts.dry_run { "report" } else { "dry-run" }
+        let text = scan_json_ex(json_command.clone(), json_mode, roots.clone(), enabled.clone(), older_days, effective_include_global, items.clone(), errors.clone(), selection.clone(), excluded_paths.clone(), opts.permanent, action, undo_hint)
         print_stdout(text)
     } else {
-        print_stdout(human_scan(opts.command.clone(), mode.clone(), items.clone(), errors.clone(), excluded_paths.clone(), enabled.clone()))
+        if do_apply {
+            print_stdout("")
+            print_stdout(render_clean_done(counts.4, counts.3, opts.permanent))
+        } else if declined {
+            // already printed
+        } else if !preview_printed {
+            print_stdout(render_summary(items.clone(), errors.clone(), excluded_paths.clone(), opts.verbose, color, title, home.clone(), scan_secs_shown, opts.deep))
+        } else if (opts.one_word || opts.deep) && !interactive && !opts.dry_run {
+            // hint already printed
+        } else if opts.command == "scan" || opts.dry_run || opts.command == "clean" {
+            print_stdout("Nothing was changed. Run `scour --yes` to move safe items to the Trash.")
+        }
     }
     if errors.is_empty() { 0u8 } else { 1u8 }
 }

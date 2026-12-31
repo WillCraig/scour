@@ -12,6 +12,7 @@ pub struct ProgressReporter {
     pub total_candidates: Option<i64>,
     pub delete_total: Option<i64>,
     pub delete_processed: i64,
+    pub human: bool,
 }
 
 pub const PROGRESS_MIN_EMIT_NS: i64 = 50000000i64
@@ -27,7 +28,12 @@ pub fn ProgressReporter.new(enabled: bool, command: str, mode: str) -> ProgressR
         total_candidates: .None,
         delete_total: .None,
         delete_processed: 0,
+        human: false,
     }
+}
+
+pub fn ProgressReporter.enable_human(mut r: ProgressReporter) {
+    r.human = true
 }
 
 pub fn ProgressReporter.set_total_candidates(mut r: ProgressReporter, n: i64) {
@@ -73,6 +79,12 @@ priv fn emit(mut r: ProgressReporter, event: str, phase: str, current_path: Opti
 }
 
 pub fn ProgressReporter.note_scanned(mut r: ProgressReporter, counted_bytes: u64, current_path: Option<str>) needs { std.sys.Stdio, std.sys.Clock } {
+    if r.human {
+        match current_path.clone() {
+            .Some(p) => tty_scan_progress(p),
+            .None => (),
+        }
+    }
     if !r.enabled { return }
     r.items_scanned = r.items_scanned + 1
     r.bytes_found = r.bytes_found + counted_bytes
@@ -93,6 +105,7 @@ pub fn ProgressReporter.phase_progress(mut r: ProgressReporter, phase: str, curr
 }
 
 pub fn ProgressReporter.walker_progress(mut r: ProgressReporter, coarse_path: str, current_bytes: u64, current_files: u64) needs { std.sys.Stdio, std.sys.Clock } {
+    if r.human { tty_scan_progress(coarse_path.clone()) }
     if !r.enabled { return }
     let extra = ", \"current_bytes\": ${current_bytes}, \"current_files\": ${current_files}"
     let pct = scan_percent(r)

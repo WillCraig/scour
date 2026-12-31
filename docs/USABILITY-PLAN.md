@@ -1,6 +1,6 @@
 # Scour usability plan: one word, like Mole
 
-Issue: #88. Status: proposal for the implementation PR.
+Issue: #88. Status: implemented on branch `usability/one-command-plan`.
 
 ## The target experience
 

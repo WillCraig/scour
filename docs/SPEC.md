@@ -10,14 +10,17 @@ This document defines the **contract** the scour implementation must satisfy. Th
 
 | Command | Purpose |
 |---|---|
-| `scour scan` | Find reclaimable items and report sizes. Never modifies anything. |
-| `scour clean` | Same discovery as `scan`, then delete the safe items **only if `--apply` is given**. Dry run by default. |
+| `scour` | Scan with built-in defaults, show a grouped summary, ask once, move safe items to Trash. Non-TTY: dry run. |
+| `scour scan` | Find reclaimable items and report sizes. Never modifies anything. Alias of a dry-run preview for the legacy scan defaults. |
+| `scour clean` | Same discovery as `scan`, then delete the safe items **only if `--apply`/`--yes` is given**. Dry run by default. |
+| `scour undo` | Restore items the last run moved to Trash, when they are still there. |
+| `scour deep` | Extra buckets (simulators, worktrees, Docker/Colima review-only). |
 | `scour analyze` | Read-only largest-paths tree over a target path. Never modifies anything; no deletion from within analyze. |
 | `scour doctor` | Check the environment: config file validity, protected paths, `git` availability, Full Disk Access, free disk space, and known category locations. Never modifies anything. |
 | `scour optimize <task>` | Run one named maintenance task (issue #7). Dry run by default; `--apply` required to mutate cache tasks. Privileged/system-managed tasks are report-only. Never invokes sudo. |
 | `scour status` | Read-only status readout: local disk volumes + free space, memory pressure, CPU load averages, battery (when present), thermal state (when exposed), and top scan-engine pressure sources. Never modifies anything; no daemon/polling/notifications; no sudo. |
 
-Running `scour` with no command prints help and exits `0`. `scour --version` prints the version and exits `0`.
+Running `scour` with no command scans and offers to clean. Non-interactive stdout/stdin never prompts: plain `scour` is a dry run. `scour --help` prints short help; `scour help --all` prints every flag. `scour --version` prints the version and exits `0`.
 
 ## Flags
 
@@ -53,6 +56,9 @@ Unknown flags or categories are errors: print a message to stderr and exit `2`. 
 | `0` | Success. |
 | `1` | Completed with partial failures (e.g. some items could not be read or deleted; details in `errors`). |
 | `2` | Usage or config error. |
+| `3` | Refused for safety (for example `--permanent` without `--yes` when non-interactive). |
+
+Exit `1` means the scan completed with skipped or unreadable paths (partial). Unreadable macOS privacy folders alone are not a crash.
 
 ## Category ids
 
