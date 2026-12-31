@@ -5,7 +5,7 @@
 #
 # Usage: apps/scour-tui-blood/build.sh
 # Env:   SCOUR_TUI_OUTPUT   where to write the binary
-#        BLOOD              path to the blood compiler (pinned 0.0.24)
+#        BLOOD              path to the blood compiler (pinned 0.0.28)
 set -euo pipefail
 
 SCRIPT_DIR="${0:A:h}"

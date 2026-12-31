@@ -19,14 +19,14 @@
 #
 # Build toolchain: scour is implemented in pure Blood
 # (`implementations/blood/` in the source tree) and is built here with the
-# Blood 0.0.24 compiler. Blood itself has no Homebrew formula, so this
+# Blood 0.0.28 compiler. Blood itself has no Homebrew formula, so this
 # formula cannot declare a `depends_on "blood"`. Instead, `install`
 # locates the compiler itself — `$BLOOD`, then `blood` on PATH, then
 # `~/.blood/bin/blood` — and fails with install instructions if none is
 # found. It likewise checks for clang 16+ on PATH (current Xcode 16+ /
 # Command Line Tools satisfy this), because Homebrew offers no versioned
 # Apple-clang dependency to declare. If Blood is present but is not
-# 0.0.24, the build warns and continues.
+# 0.0.28, the build warns and continues.
 class Scour < Formula
   desc "Fast, safe cleanup of macOS developer disk junk"
   homepage "https://github.com/WillCraig/scour"
@@ -77,18 +77,18 @@ class Scour < Formula
     blood = candidates.find { |path| File.executable?(path) }
     if blood
       blood_version = Utils.popen_read_text(blood, "--version").strip
-      unless blood_version.include?("0.0.24")
+      unless blood_version.include?("0.0.28")
         ohai "Building with #{blood_version}; scour #{version} is developed " \
-             "against Blood 0.0.24"
+             "against Blood 0.0.28"
       end
       return blood
     end
 
     odie <<~EOS
-      scour is built with the Blood compiler (0.0.24), which is not
+      scour is built with the Blood compiler (0.0.28), which is not
       available as a Homebrew formula, and no `blood` executable was found.
 
-      Install Blood 0.0.24 so that `blood` is on your PATH or at
+      Install Blood 0.0.28 so that `blood` is on your PATH or at
       ~/.blood/bin/blood (or set BLOOD=/path/to/blood), ensure clang 16+
       is available (Xcode 16+ or current Command Line Tools), then
       re-run the install. Nothing was installed.

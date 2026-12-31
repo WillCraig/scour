@@ -22,7 +22,7 @@ Full tables and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [docs/M
 
 Requirements: macOS 15+ on Apple Silicon.
 
-**Homebrew** (builds from source; requires the Blood 0.0.24 toolchain and clang 16+, checked by the formula — see [docs/INSTALL.md](docs/INSTALL.md)):
+**Homebrew** (builds from source; requires the Blood 0.0.28 toolchain and clang 16+, checked by the formula — see [docs/INSTALL.md](docs/INSTALL.md)):
 
 ```sh
 brew install WillCraig/tap/scour
@@ -120,7 +120,7 @@ apps/scour-menubar-blood/build-app.sh   # builds engine + app, bundles engine he
 open apps/scour-menubar-blood/.build/ScourMenuBar.app
 ```
 
-Blood 0.0.24 has no macOS status-item (`MenuBarExtra`) API, so this is a regular window rather than a menu-bar extra. Issues #47–#49 cover streaming/Cancel, launch-at-login, and notifications; #50 tracks the upstream status-item API.
+Blood 0.0.28 has no macOS status-item (`MenuBarExtra`) API, so this is a regular window rather than a menu-bar extra. Issues #47–#49 cover streaming/Cancel, launch-at-login, and notifications; #50 tracks the upstream status-item API.
 
 ## Docs
 
