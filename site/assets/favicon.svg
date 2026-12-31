@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="Scour">
+  <rect width="32" height="32" fill="#101210"/>
+  <path d="M7 9.5h18M7 16h13M7 22.5h18" fill="none" stroke="#C6A15A" stroke-width="1.6" stroke-linecap="square"/>
+  <path d="M22.5 13.2v5.6" fill="none" stroke="#EBE6DB" stroke-width="1.6"/>
+</svg>
