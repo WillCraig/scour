@@ -71,6 +71,7 @@
 
 html {
   scroll-behavior: smooth;
+  scroll-padding-top: 4.5rem;
 }
 
 html,
@@ -100,6 +101,12 @@ a {
 
 a:hover {
   color: var(--brass);
+}
+
+code {
+  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-size: 0.86em;
+  white-space: nowrap;
 }
 
 :focus-visible {
@@ -181,7 +188,9 @@ a:hover {
   color: var(--muted);
   background: none;
   border: 0;
-  padding: 0.4rem 0;
+  padding: 0.55rem 0;
+  min-width: 2.75rem;
+  min-height: 2.75rem;
   cursor: pointer;
 }
 
@@ -228,8 +237,10 @@ a:hover {
   min-width: 0;
 }
 
+.cmd,
 .cmd code,
-.code code,
+.code,
+.code pre,
 .term {
   font-family: "IBM Plex Mono", ui-monospace, monospace;
   font-size: 0.92rem;
@@ -358,6 +369,7 @@ a:hover {
 .section {
   padding: 3.2rem 0;
   border-top: 1px solid var(--line);
+  scroll-margin-top: 4.5rem;
 }
 
 .section h2 {
@@ -498,10 +510,13 @@ a:hover {
 
 @media (max-width: 800px) {
   .menu-btn {
-    display: inline-block;
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    margin-left: auto;
   }
 
-  .nav-links {
+  #site-nav {
     display: none;
     position: absolute;
     left: 0;
@@ -509,13 +524,18 @@ a:hover {
     top: 100%;
     background: var(--bg);
     border-bottom: 1px solid var(--line);
+  }
+
+  #site-nav.is-open {
+    display: block;
+  }
+
+  .nav-links {
+    display: flex;
+    position: static;
     padding: 0.8rem var(--pad) 1.1rem;
     flex-direction: column;
     gap: 0.8rem;
-  }
-
-  .nav-links.is-open {
-    display: flex;
   }
 
   .how {
@@ -549,7 +569,23 @@ a:hover {
   }
 
   .term-row {
-    gap: 0.35rem 0.5rem;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0.1rem 0.7rem;
+  }
+
+  .term-row .count {
+    grid-column: 1;
+    color: var(--muted);
+  }
+
+  .term-row .size {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+    align-self: start;
+  }
+
+  .term-total span:first-child {
+    min-width: 0;
   }
 
   .tabs {

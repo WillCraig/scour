@@ -22,11 +22,11 @@ PNG previews of the implemented site live in [`design/previews/`](design/preview
 
 ## Fonts
 
-Self-hosted under the SIL Open Font License:
+Self-hosted under the SIL Open Font License. License texts live next to the files:
 
-- Fraunces
-- Newsreader
-- IBM Plex Mono
+- Fraunces — [`fonts/OFL-Fraunces.txt`](fonts/OFL-Fraunces.txt)
+- Newsreader — [`fonts/OFL-Newsreader.txt`](fonts/OFL-Newsreader.txt)
+- IBM Plex Mono — [`fonts/OFL-IBMPlexMono.txt`](fonts/OFL-IBMPlexMono.txt)
 
 ## Notes
 

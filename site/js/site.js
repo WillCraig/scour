@@ -46,15 +46,15 @@
   });
 
   const menuBtn = document.querySelector(".menu-btn");
-  const navLinks = document.querySelector(".nav-links");
-  if (menuBtn && navLinks) {
+  const siteNav = document.getElementById("site-nav");
+  if (menuBtn && siteNav) {
     menuBtn.addEventListener("click", function () {
-      const open = navLinks.classList.toggle("is-open");
+      const open = siteNav.classList.toggle("is-open");
       menuBtn.setAttribute("aria-expanded", open ? "true" : "false");
     });
-    navLinks.querySelectorAll("a").forEach(function (link) {
+    siteNav.querySelectorAll("a").forEach(function (link) {
       link.addEventListener("click", function () {
-        navLinks.classList.remove("is-open");
+        siteNav.classList.remove("is-open");
         menuBtn.setAttribute("aria-expanded", "false");
       });
     });
