@@ -10,8 +10,8 @@ deletion logic lives here, and S0 issues read-only calls only.
 
 ## Build and run
 
-Requires the repo-pinned Blood 0.0.24 toolchain (as in CI:
-`blood toolchain install 0.0.24 && blood toolchain default 0.0.24`).
+Requires the repo-pinned Blood 0.0.28 toolchain (as in CI:
+`blood toolchain install 0.0.28 && blood toolchain default 0.0.28`).
 
 ```sh
 apps/scour-tui-blood/build.sh        # writes .build/scour-tui

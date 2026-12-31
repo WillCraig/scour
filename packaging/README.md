@@ -8,7 +8,7 @@ does not accept, and `--apply` is only ever offered for `clean` /
 
 | Path | What |
 |---|---|
-| `homebrew/scour.rb` | Homebrew formula (tap): builds scour from source with the Blood 0.0.24 compiler and installs the binary, completions, and man page. |
+| `homebrew/scour.rb` | Homebrew formula (tap): builds scour from source with the Blood 0.0.28 compiler and installs the binary, completions, and man page. |
 | `completions/scour.bash` | bash completion. |
 | `completions/scour.zsh` | zsh completion. |
 | `completions/scour.fish` | fish completion. |
@@ -32,13 +32,13 @@ Prebuilt arm64 binaries and `SHA256SUMS` are attached to the
 To build from a checkout without Homebrew:
 
 ```sh
-export PATH="$HOME/.blood/bin:$PATH"   # Blood 0.0.24 toolchain
+export PATH="$HOME/.blood/bin:$PATH"   # Blood 0.0.28 toolchain
 (cd implementations/blood && blood build --release -o /tmp/scour .)
 /tmp/scour doctor
 ```
 
 Blood itself has no Homebrew formula, so source builds need the Blood
-0.0.24 compiler (`blood` on PATH or at `~/.blood/bin/blood`) and
+0.0.28 compiler (`blood` on PATH or at `~/.blood/bin/blood`) and
 clang 16+ on PATH (Xcode 16+ / current Command Line Tools) — the
 formula checks for both and fails with instructions if they are
 missing. Signing/notarization is not set up yet (including for release
