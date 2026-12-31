@@ -89,20 +89,15 @@ scour clean --root ~/Developer     # dry run by default; deletes nothing without
 
 Only pass `clean --apply` after reviewing the dry-run output and configuring `protected` paths you care about. `clean` is dry-run by default, refuses symlinks/unknown-age items/dirty or unpushed git state, and never deletes outside the named roots unless you explicitly opt into global scope.
 
-## Menu bar app (optional)
+## Menu bar / window app (paused)
 
-The Blood window app (`apps/scour-menubar-blood/`, pkg/ui) is a separate Blood package that shells out to the engine; it does not need `scour` on `PATH` when bundled, because the helper is placed at `ScourMenuBar.app/Contents/Helpers/scour`.
+The Blood window app in `apps/scour-menubar-blood/` is **not a supported install path** right now. Work to finish it is tracked in [#86](https://github.com/WillCraig/scour/issues/86) (blocked on CI package fetch [#80](https://github.com/WillCraig/scour/issues/80), Blood status-item API [#50](https://github.com/WillCraig/scour/issues/50), and GUI verification [#41](https://github.com/WillCraig/scour/issues/41)). Prefer the CLI for scans and cleans.
 
-```sh
-apps/scour-menubar-blood/build-app.sh   # release build, bundles the engine helper, ad-hoc signs
-open apps/scour-menubar-blood/.build/ScourMenuBar.app
-```
-
-The default bundle is ad-hoc signed for local use only. There is no Developer ID signing, notarization, or public release pipeline in this slice. For unbundled development, build the app (`blood build` in `apps/scour-menubar-blood/`), point it at a built engine in its Engine path field, or have `scour` on `PATH`. Note: Blood 0.0.28 has no macOS status-item (menu bar) API, so the app is a regular window rather than a menu-bar-extra; the scan → preview → confirm → clean flow and audit history are unchanged.
+If you are experimenting locally: `cd apps/scour-menubar-blood && blood pkg fetch`, then `build-app.sh` bundles the engine helper into `ScourMenuBar.app` (ad-hoc signed only; no notarization). Blood 0.0.28 has no menu-bar status-item API — the app is a regular window.
 
 ## Local verification and CI
 
-CI runs on GitHub-hosted macOS runners via `.github/workflows/ci.yml` (Blood job). It installs Blood 0.0.28, runs `blood check/test/lint` for the engine, fixture entrypoint, bench tools, contract runner, and menu bar app, builds the production engine plus the fixture-seams entrypoint (`implementations/blood/fixture/`, the Blood equivalent of Swift's `-DSCOUR_TEST_SEAMS` compile gate — production ignores `SCOUR_*` fixture env vars), and runs all black-box contract suites through the Blood `scourtest` runner with `SCOUR_BIN` pointed at the fixture-seams binary. It uses no signing certificates, secrets, releases, or Homebrew publishing.
+CI runs on GitHub-hosted macOS runners via `.github/workflows/ci.yml` (Blood job). It installs Blood 0.0.28, runs `blood check/test/lint` for the engine, fixture entrypoint, bench tools, contract runner, and TUI (`apps/scour-tui-blood/`); the window app (`apps/scour-menubar-blood/`) is **out of CI** until [#86](https://github.com/WillCraig/scour/issues/86). CI builds the production engine plus the fixture-seams entrypoint (`implementations/blood/fixture/`, the Blood equivalent of Swift's `-DSCOUR_TEST_SEAMS` compile gate — production ignores `SCOUR_*` fixture env vars), and runs all black-box contract suites through the Blood `scourtest` runner with `SCOUR_BIN` pointed at the fixture-seams binary. It uses no signing certificates, secrets, releases, or Homebrew publishing.
 
 Run the same core checks locally from the repo root:
 
@@ -115,7 +110,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 for suite in main 05 06 07 08 09 10 13 14; do SCOUR_BIN=/tmp/scour-blood-fixture /tmp/scourtest $suite; done
 SCOUR_BIN=/tmp/scour-blood-fixture /tmp/scourtest 11 --production-binary /tmp/scour-blood
 SCOUR_BIN=/tmp/scour-blood-fixture /tmp/scourtest 12 --production-binary /tmp/scour-blood
-(cd apps/scour-menubar-blood && blood test)
+# Window app tests omitted until #86 — locally: (cd apps/scour-menubar-blood && blood pkg fetch && blood test)
 ```
 
 Production releases omit the fixture entrypoint, so the fixture environment variables are ignored. Suites accept `--binary PATH` as an alternative to `SCOUR_BIN` (via the runner's own `--binary`). They never need `sudo` and never apply changes against real paths.

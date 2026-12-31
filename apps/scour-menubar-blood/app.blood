@@ -1,7 +1,8 @@
 namespace scourmb
 
 // Blood windowed desktop app (pkg/ui): the Blood conversion of the
-// SwiftUI menu bar app. Blood 0.0.28 has no MenuBarExtra/status-item
+// SwiftUI menu bar app. Paused product slice — not in CI; finish in #86.
+// Blood 0.0.28 has no MenuBarExtra/status-item
 // API, so this is a regular window implementing the same flow:
 // scan -> dry-run preview (unsafe locked) -> confirm naming exact
 // items + counted bytes -> engine `clean --apply --selection-file`,

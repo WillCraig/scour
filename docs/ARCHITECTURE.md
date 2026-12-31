@@ -27,7 +27,12 @@ suite also passes against the v1 binary via `scourtest`), and the
 head-to-head numbers are in `docs/BENCHMARKS.md`. Restore from git
 history if ever needed.
 
-## Window app layer: `apps/scour-menubar-blood/`
+## Window app layer: `apps/scour-menubar-blood/` (paused)
+
+**Status:** Not built in CI and not offered as a supported interface until
+[#86](https://github.com/WillCraig/scour/issues/86). The package remains as
+reference code for a future menu-bar or window GUI over the same subprocess
+contract.
 
 A Blood `pkg/ui` window app that talks to the engine **only as a
 subprocess** against `schema_version: 1`. It links no engine internals
