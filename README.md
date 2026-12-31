@@ -111,16 +111,16 @@ Inside project trees: `.xcresult` bundles, Swift `.build`, Rust `target/`, `node
 
 Every category, its exact paths, thresholds, and opt-in rules are enumerated in [docs/SPEC.md](docs/SPEC.md) and reconciled against Mole in [docs/MOLE-PARITY.md](docs/MOLE-PARITY.md).
 
-## Window app
+## Window app (paused)
 
-`apps/scour-menubar-blood/` is a Blood `pkg/ui` window app over the engine. It contains **no cleaning logic or deletion code** — it shells out to `scour`, renders its `schema_version: 1` JSON, shows a dry-run preview (unsafe items visible but locked), and asks for confirmation naming the exact items and byte total before calling `clean --apply` with a selection file. Clean runs stream live progress with a Cancel button, support launch-at-login via `SMAppService`, and post at most one completion notification (failures never fail the clean). Completed cleans write an app-local audit entry viewable in the window.
+**The menu-bar/window GUI is on hold.** CI no longer builds it, and we are not treating it as a supported install path until [#86](https://github.com/WillCraig/scour/issues/86) is done (CI provenance [#80](https://github.com/WillCraig/scour/issues/80), real menu-bar placement [#50](https://github.com/WillCraig/scour/issues/50), GUI verification [#41](https://github.com/WillCraig/scour/issues/41)). Use the CLI above for now.
+
+Source for a future resumption remains in `apps/scour-menubar-blood/` (Blood `pkg/ui` shell over the engine subprocess — no deletion logic in the app). Blood 0.0.28 has no macOS status-item API, so today’s build is a regular window, not a menu-bar extra. Local build (unsupported):
 
 ```sh
-apps/scour-menubar-blood/build-app.sh   # builds engine + app, bundles engine helper, ad-hoc signs
+apps/scour-menubar-blood/build-app.sh   # run `blood pkg fetch` in that dir first if deps are missing
 open apps/scour-menubar-blood/.build/ScourMenuBar.app
 ```
-
-Blood 0.0.28 has no macOS status-item (`MenuBarExtra`) API, so this is a regular window rather than a menu-bar extra. Issues #47–#49 cover streaming/Cancel, launch-at-login, and notifications; #50 tracks the upstream status-item API.
 
 ## Docs
 

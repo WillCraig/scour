@@ -2,7 +2,7 @@ name: CI
 
 # CI policy (updated Dec 20, 2026): CI runs on pull requests, pushes to
 # main, nightly, and manual dispatch, so the black-box contract suite,
-# engine check/test/lint, and the Blood window-app tests gate every
+# engine check/test/lint, and Blood TUI tests gate every
 # change instead of running only when someone remembers locally.
 on:
   pull_request:
@@ -58,13 +58,15 @@ jobs:
           "$RUNNER_TEMP/scour-blood" --version
           test -x "$RUNNER_TEMP/scour-blood-fixture"
 
-      - name: Build contract-test runner (Blood) + menu bar app + TUI
+      - name: Build contract-test runner (Blood) + TUI
         run: |
           set -euo pipefail
           export PATH="$HOME/.blood/bin:$PATH"
           (cd bench/runner && blood check && blood test)
           (cd bench/runner && blood build --release -o "$RUNNER_TEMP/scourtest")
-          (cd apps/scour-menubar-blood && blood check && blood test && blood build --release -o "$RUNNER_TEMP/scour-menubar-blood")
+          # Window app (apps/scour-menubar-blood) paused — finish tracked in #86.
+          # Re-enable after blood pkg fetch on CI (#80) and product decision (#50).
+          # (cd apps/scour-menubar-blood && blood pkg fetch && blood check && blood test && blood build --release -o "$RUNNER_TEMP/scour-menubar-blood")
           (cd apps/scour-tui-blood && blood check && blood test && blood lint && blood build --release -o "$RUNNER_TEMP/scour-tui-blood")
 
       - name: Contract tests against Blood engine (fixtures only)
