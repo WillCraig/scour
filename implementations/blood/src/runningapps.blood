@@ -17,7 +17,7 @@ pub struct AppCheck {
 
 /// Native parent-pid fallback for ancestor exclusion (issue #52).
 ///
-/// Blood 0.0.28 std has no `getppid`, so the raw C symbol is reached
+/// Blood 0.0.30 std has no `getppid`, so the raw C symbol is reached
 /// through this narrow extern service, wrapped in the safe `ParentPid`
 /// service. Only the production entry provides `ParentPid.Native`;
 /// every other root (fixture binary, unit tests) falls back to the
