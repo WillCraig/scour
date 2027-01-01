@@ -16,7 +16,7 @@ Node 26.4+ with `--experimental-ffi`) to a pure-Blood project, its
 compiled hello-world is **146 MB** against **878 KB** for the
 equivalent `pkg/tui` program (both probed locally, appendix A), and
 every model/parser the TUI needs already exists in Blood in the
-window app. Blood's own TUI toolkit ships in the pinned 0.0.28
+window app. Blood's own TUI toolkit ships in the pinned 0.0.30
 toolchain, has the widgets scour needs (virtualized lists, tables,
 confirm dialogs, spinners, fuzzy filtering) plus a headless test
 harness, and keeps the Homebrew formula, release artifacts, and
@@ -149,7 +149,7 @@ probe cite the installed mole binaries or registry metadata.
 
 ### Blood `pkg/tui` — why it wins here
 
-- **Already in the pinned toolchain.** Verified on tag `v0.0.24`, still present in `v0.0.28`:
+- **Already in the pinned toolchain.** Verified on tag `v0.0.24`, still present in `v0.0.30`:
   `pkg/tui` + `pkg/tui/kit` (`chrome`, `dialog`, `feedback`,
   `table`) with `caps: [.Env]`, zero C sources, no `pkg/ui`/GPU
   dependency. Whole-cell retained-frame rendering over
@@ -176,7 +176,7 @@ probe cite the installed mole binaries or registry metadata.
   release `SHA256SUMS` story unchanged. Build was `blood pkg lock`
   (6 deps) + `blood build --release` in 9.8 s for the probe.
 
-Honest weaknesses: Blood is pre-1.0 (0.0.28), so `pkg/tui` APIs can
+Honest weaknesses: Blood is pre-1.0 (0.0.30), so `pkg/tui` APIs can
 break on toolchain upgrades; the kit is deliberately small (no
 ready-made select/tree/date widgets); there is no large third-party
 component ecosystem to copy from; and nobody has shipped a
@@ -435,9 +435,9 @@ and code duplication.
   `analyze-go/status-go --help`, binary strings (`tw93/mole`
   cmd paths, `charm.land/bubbletea/v2`), GitHub `tw93/Mole`
   (GPL-3.0) `cmd/{analyze,status}` layout.
-- Blood 0.0.28: `blood guide ui`, `blood guide packages`,
+- Blood 0.0.30: `blood guide ui`, `blood guide packages`,
   `pkg/tui/README.md` + `INTERFACE.md` and `pkg/tui/kit/` file
-  list on tags `v0.0.24`–`v0.0.28` (`anomalyco/blood`, default branch `dev`).
+  list on tags `v0.0.24`–`v0.0.30` (`anomalyco/blood`, default branch `dev`).
 - OpenTUI 0.9.19: `anomalyco/opentui` README + repo metadata,
   `opentui.com/docs` (runtime support: Bun ≥1.3.14 / Node
   ≥26.4 + `--experimental-ffi`; component catalog),

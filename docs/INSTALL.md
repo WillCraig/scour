@@ -8,7 +8,7 @@ This page covers installing scour on a Mac — Homebrew, prebuilt release binary
 brew install WillCraig/tap/scour
 ```
 
-The tap formula builds from source, so it needs the Blood 0.0.28 toolchain and clang 16+ (see Requirements below); it checks for both and fails with instructions if either is missing.
+The tap formula builds from source, so it needs the Blood 0.0.30 toolchain and Apple Clang 17+ (see Requirements below); it checks for both and fails with instructions if either is missing.
 
 ## Install a release binary
 
@@ -26,7 +26,8 @@ Release binaries are ad-hoc signed, not Developer ID signed or notarized; if Gat
 ## Requirements
 
 - macOS 15 or later on Apple Silicon (the Blood engine is macOS-only).
-- The Blood 0.0.28 toolchain: `curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh`, then `blood toolchain install 0.0.28 && blood toolchain default 0.0.28`. Add `$HOME/.blood/bin` to `PATH`.
+- The Blood 0.0.30 toolchain: `curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh`, then `blood toolchain install 0.0.30 && blood toolchain default 0.0.30`. Add `$HOME/.blood/bin` to `PATH`.
+- Apple Clang 17+ (Xcode 16.3+ / current Command Line Tools). Blood 0.0.30 requires this on Apple Silicon.
 - `git` on `PATH` for git-aware guards (`git-worktree`, `scratch-clone`). `scour doctor` checks this.
 - No sudo is needed to build or install the CLI into your home directory. scour never invokes sudo at runtime either.
 
@@ -93,11 +94,11 @@ Only pass `clean --apply` after reviewing the dry-run output and configuring `pr
 
 The Blood window app in `apps/scour-menubar-blood/` is **not a supported install path** right now. Work to finish it is tracked in [#86](https://github.com/WillCraig/scour/issues/86) (blocked on CI package fetch [#80](https://github.com/WillCraig/scour/issues/80), Blood status-item API [#50](https://github.com/WillCraig/scour/issues/50), and GUI verification [#41](https://github.com/WillCraig/scour/issues/41)). Prefer the CLI for scans and cleans.
 
-If you are experimenting locally: `cd apps/scour-menubar-blood && blood pkg fetch`, then `build-app.sh` bundles the engine helper into `ScourMenuBar.app` (ad-hoc signed only; no notarization). Blood 0.0.28 has no menu-bar status-item API — the app is a regular window.
+If you are experimenting locally: `cd apps/scour-menubar-blood && blood pkg fetch`, then `build-app.sh` bundles the engine helper into `ScourMenuBar.app` (ad-hoc signed only; no notarization). Blood 0.0.30 has no menu-bar status-item API — the app is a regular window.
 
 ## Local verification and CI
 
-CI runs on GitHub-hosted macOS runners via `.github/workflows/ci.yml` (Blood job). It installs Blood 0.0.28, runs `blood check/test/lint` for the engine, fixture entrypoint, bench tools, contract runner, and TUI (`apps/scour-tui-blood/`); the window app (`apps/scour-menubar-blood/`) is **out of CI** until [#86](https://github.com/WillCraig/scour/issues/86). CI builds the production engine plus the fixture-seams entrypoint (`implementations/blood/fixture/`, the Blood equivalent of Swift's `-DSCOUR_TEST_SEAMS` compile gate — production ignores `SCOUR_*` fixture env vars), and runs all black-box contract suites through the Blood `scourtest` runner with `SCOUR_BIN` pointed at the fixture-seams binary. It uses no signing certificates, secrets, releases, or Homebrew publishing.
+CI runs on GitHub-hosted macOS runners via `.github/workflows/ci.yml` (Blood job). It installs Blood 0.0.30, runs `blood check/test/lint` for the engine, fixture entrypoint, bench tools, contract runner, and TUI (`apps/scour-tui-blood/`); the window app (`apps/scour-menubar-blood/`) is **out of CI** until [#86](https://github.com/WillCraig/scour/issues/86). CI builds the production engine plus the fixture-seams entrypoint (`implementations/blood/fixture/`, the Blood equivalent of Swift's `-DSCOUR_TEST_SEAMS` compile gate — production ignores `SCOUR_*` fixture env vars), and runs all black-box contract suites through the Blood `scourtest` runner with `SCOUR_BIN` pointed at the fixture-seams binary. It uses no signing certificates, secrets, releases, or Homebrew publishing.
 
 Run the same core checks locally from the repo root:
 

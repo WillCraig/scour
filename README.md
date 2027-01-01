@@ -22,7 +22,7 @@ Full tables and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [docs/M
 
 Requirements: macOS 15+ on Apple Silicon.
 
-**Homebrew** (builds from source; requires the Blood 0.0.28 toolchain and clang 16+, checked by the formula — see [docs/INSTALL.md](docs/INSTALL.md)):
+**Homebrew** (builds from source; requires the Blood 0.0.30 toolchain and Apple Clang 17+, checked by the formula — see [docs/INSTALL.md](docs/INSTALL.md)):
 
 ```sh
 brew install WillCraig/tap/scour
@@ -120,7 +120,7 @@ Every category, its exact paths, thresholds, and opt-in rules are enumerated in 
 
 **The menu-bar/window GUI is on hold.** CI no longer builds it, and we are not treating it as a supported install path until [#86](https://github.com/WillCraig/scour/issues/86) is done (CI provenance [#80](https://github.com/WillCraig/scour/issues/80), real menu-bar placement [#50](https://github.com/WillCraig/scour/issues/50), GUI verification [#41](https://github.com/WillCraig/scour/issues/41)). Use the CLI above for now.
 
-Source for a future resumption remains in `apps/scour-menubar-blood/` (Blood `pkg/ui` shell over the engine subprocess — no deletion logic in the app). Blood 0.0.28 has no macOS status-item API, so today’s build is a regular window, not a menu-bar extra. Local build (unsupported):
+Source for a future resumption remains in `apps/scour-menubar-blood/` (Blood `pkg/ui` shell over the engine subprocess — no deletion logic in the app). Blood 0.0.30 has no macOS status-item API, so today’s build is a regular window, not a menu-bar extra. Local build (unsupported):
 
 ```sh
 apps/scour-menubar-blood/build-app.sh   # run `blood pkg fetch` in that dir first if deps are missing

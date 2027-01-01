@@ -19,14 +19,15 @@
 #
 # Build toolchain: scour is implemented in pure Blood
 # (`implementations/blood/` in the source tree) and is built here with the
-# Blood 0.0.28 compiler. Blood itself has no Homebrew formula, so this
+# Blood 0.0.30 compiler. Blood itself has no Homebrew formula, so this
 # formula cannot declare a `depends_on "blood"`. Instead, `install`
 # locates the compiler itself — `$BLOOD`, then `blood` on PATH, then
 # `~/.blood/bin/blood` — and fails with install instructions if none is
-# found. It likewise checks for clang 16+ on PATH (current Xcode 16+ /
-# Command Line Tools satisfy this), because Homebrew offers no versioned
-# Apple-clang dependency to declare. If Blood is present but is not
-# 0.0.28, the build warns and continues.
+# found. It likewise checks for Apple Clang 17+ on PATH (Xcode 16.3+ /
+# current Command Line Tools satisfy this), because Homebrew offers no
+# versioned Apple-clang dependency to declare. Blood 0.0.30 requires
+# that floor on Apple Silicon. If Blood is present but is not 0.0.30,
+# the build warns and continues.
 class Scour < Formula
   desc "Fast, safe cleanup of macOS developer disk junk"
   homepage "https://github.com/WillCraig/scour"
@@ -77,20 +78,20 @@ class Scour < Formula
     blood = candidates.find { |path| File.executable?(path) }
     if blood
       blood_version = Utils.popen_read_text(blood, "--version").strip
-      unless blood_version.include?("0.0.28")
+      unless blood_version.include?("0.0.30")
         ohai "Building with #{blood_version}; scour #{version} is developed " \
-             "against Blood 0.0.28"
+             "against Blood 0.0.30"
       end
       return blood
     end
 
     odie <<~EOS
-      scour is built with the Blood compiler (0.0.28), which is not
+      scour is built with the Blood compiler (0.0.30), which is not
       available as a Homebrew formula, and no `blood` executable was found.
 
-      Install Blood 0.0.28 so that `blood` is on your PATH or at
-      ~/.blood/bin/blood (or set BLOOD=/path/to/blood), ensure clang 16+
-      is available (Xcode 16+ or current Command Line Tools), then
+      Install Blood 0.0.30 so that `blood` is on your PATH or at
+      ~/.blood/bin/blood (or set BLOOD=/path/to/blood), ensure Apple Clang
+      17+ is available (Xcode 16.3+ or current Command Line Tools), then
       re-run the install. Nothing was installed.
     EOS
   end
@@ -99,20 +100,20 @@ class Scour < Formula
     clang = which("clang")
     if clang.nil?
       odie <<~EOS
-        scour's build requires clang 16+ on PATH (used by the Blood
-        compiler), and no `clang` executable was found. Install Xcode 16+
+        scour's build requires Apple Clang 17+ on PATH (used by the Blood
+        compiler), and no `clang` executable was found. Install Xcode 16.3+
         or the Command Line Tools (`xcode-select --install`), then re-run
         the install. Nothing was installed.
       EOS
     end
 
     major = Utils.popen_read_text(clang.to_s, "--version")[/clang version (\d+)/i, 1].to_i
-    return if major >= 16
+    return if major >= 17
 
     odie <<~EOS
-      scour's build requires clang 16+ on PATH (used by the Blood
+      scour's build requires Apple Clang 17+ on PATH (used by the Blood
       compiler), but `#{clang} --version` reported major version #{major}.
-      Upgrade to Xcode 16+ or current Command Line Tools, then re-run the
+      Upgrade to Xcode 16.3+ or current Command Line Tools, then re-run the
       install. Nothing was installed.
     EOS
   end
