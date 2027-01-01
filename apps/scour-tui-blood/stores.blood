@@ -1,0 +1,89 @@
+namespace scourtui
+
+// TUI-local selection artifacts. Audit location is TUI-owned so it
+// does not collide with the paused window app (TUI research decision 3).
+
+pub fn tui_support_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { "/tmp/ScourTui" } else { "${home}/Library/Application Support/ScourTui" }
+}
+
+pub fn tui_selections_dir() -> str needs { std.sys.Env } {
+    "${tui_support_dir()}/selections"
+}
+
+pub fn ensure_dir(path: str) -> bool needs { std.os.Libc } {
+    try { std.os.mkdir_all(path)?; true } catch { std.os.Errno { .. } => false }
+}
+
+pub fn parent_dir_store(path: str) -> str {
+    let bytes: [u8] = path
+    let idx: u64 = u64.MAX
+    for i in 0..bytes.len() {
+        if bytes[i] == 47u8 { idx = i }
+    }
+    if idx == u64.MAX || idx == 0u64 { "/" } else { path[0u64..idx].clone() }
+}
+
+pub fn json_escape_tui(s: str) -> str {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34u8)
+    for b in bytes {
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b < 32u8 {
+            out.push_str("\\u")
+            out.push_str(std.text.fmt_hex_u64(b.to_u64(), 4u64))
+        } else { out.push_byte(b) }
+    }
+    out.push_byte(34u8)
+    try { out.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+pub fn selection_file_json(paths_spec: Vec<str>) -> str {
+    let s = "{\n  \"paths\": ["
+    let first = true
+    for p in paths_spec {
+        if !first { s.push(", ") }
+        first = false
+        s.push(json_escape_tui(p.clone()))
+    }
+    s.push("],\n  \"schema_version\": 1\n}\n")
+    s
+}
+
+pub fn write_text_file(path: str, text: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let parent = parent_dir_store(path)
+    if !ensure_dir(parent) { return false }
+    try { std.sys.write_text(path, text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn write_selection_file(spec_paths: Vec<str>, unique_suffix: str) -> Option<str> needs { std.sys.Fs, std.os.Libc, std.sys.Env } {
+    let dir = tui_selections_dir()
+    if !ensure_dir(dir.clone()) { return .None }
+    let file = "${dir}/selection-${unique_suffix}.json"
+    if write_text_file(file.clone(), selection_file_json(spec_paths)) {
+        .Some(file)
+    } else {
+        .None
+    }
+}
+
+pub fn make_unique_id() -> str needs { std.sys.Clock } {
+    let t: u64 = std.time.wall_ns().to_u64()
+    let x = t ^ (t << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    std.text.fmt_hex_u64(x, 16u64)
+}
+
+test "selection file json names schema and paths" {
+    let text = selection_file_json(["/tmp/a", "/tmp/b"])
+    assert text.contains("\"schema_version\": 1")
+    assert text.contains("/tmp/a")
+    assert text.contains("/tmp/b")
+}

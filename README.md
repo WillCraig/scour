@@ -135,7 +135,7 @@ open apps/scour-menubar-blood/.build/ScourMenuBar.app
 - [**Mole parity**](docs/MOLE-PARITY.md): 2026-12-27 coverage reconciliation and timing comparison.
 - [**Soak note**](docs/SOAK.md): overnight read-only real-tree soak (#56).
 - [**Architecture**](docs/ARCHITECTURE.md) · [**Roadmap**](docs/ROADMAP.md) · [**Packaging**](packaging/README.md).
-- [**TUI research**](docs/TUI-RESEARCH.md): mole-like terminal UI evaluation (Blood `pkg/tui` vs OpenTUI/Bubble Tea) and slice plan (#78). No TUI binary ships yet — the build is tracked in #82.
+- [**TUI research**](docs/TUI-RESEARCH.md): mole-like terminal UI evaluation (Blood `pkg/tui` vs OpenTUI/Bubble Tea) and slice plan (#78). `apps/scour-tui-blood` builds `scour-tui` (S1: scan, select, preview, Trash). It is not in the Homebrew formula or release artifacts yet (#82).
 
 ## License
 

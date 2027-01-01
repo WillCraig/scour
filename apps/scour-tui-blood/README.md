@@ -1,12 +1,13 @@
-# scour-tui (S0: spike + skeleton)
+# scour-tui (S1: scan, select, preview, Trash)
 
 Terminal UI for scour, built on Blood `pkg/tui` per
-[docs/TUI-RESEARCH.md](../../docs/TUI-RESEARCH.md) (issue #78).
-S0 (issue #82) proves the one real unknown — streaming
-`scour scan --json --progress` NDJSON inside the `tui.run` loop with
-working Cancel — and stands up the skeleton. It is subprocess-only
-against `schema_version: 1` like the window app: no verdict or
-deletion logic lives here, and S0 issues read-only calls only.
+[docs/TUI-RESEARCH.md](../../docs/TUI-RESEARCH.md) (issue #78 / #82).
+S1 adds the scan/clean flow on top of the S0 streaming spike. The
+binary stays subprocess-only against `schema_version: 1`: no verdict
+or deletion logic lives here. The only mutating call is
+`scour clean --apply --selection-file` after an engine dry-run
+preview and a confirm dialog. Removal is Trash-only; `--permanent`
+stays CLI-only.
 
 ## Build and run
 
@@ -18,8 +19,8 @@ apps/scour-tui-blood/build.sh        # writes .build/scour-tui
 apps/scour-tui-blood/.build/scour-tui [root]
 ```
 
-The optional `root` is passed to `scour scan --root`; with no root
-the engine defaults apply (config roots, else `~/Developer`).
+The optional `root` is passed to the engine; with no root the engine
+defaults apply.
 
 Engine discovery: `$SCOUR_ENGINE` → a `scour` binary next to
 `scour-tui` → `PATH`. The engine is gated on `--version` shape,
@@ -27,31 +28,31 @@ Engine discovery: `$SCOUR_ENGINE` → a `scour` binary next to
 `doctor --json` schema before the menu enables; a missing or
 incompatible engine renders an error screen, never a stack trace.
 
-## What S0 includes / excludes
+## What S1 includes / excludes
 
-Includes: main menu (Scan & clean / Analyze / Status / Doctor /
-Optimize / Quit), the streaming scan progress screen (phase,
-items/bytes counters, honest unknown percent, coarse current path,
-Cancel), alternate-screen restore on exit, `NO_COLOR`/terminal caps
-via `caps_from_env`, `key_hints` footer, and the non-TTY guard
-(piped stdin/stdout exits 2 with one stderr line, no ANSI).
+Includes: main menu, streaming scan with a progress bar (honest
+unknown percent when the engine reports `null`), grouped results
+with locked unsafe rows, selection of currently-safe items, engine
+dry-run preview via `--selection-file`, confirm naming item count
+and counted bytes, Trash apply with live per-item events, Cancel,
+and a completion summary that keeps trashed vs freed distinct.
 
-Excludes (later slices): scan options and item selection/clean
-(S1), analyze (S2), status (S3), doctor/optimize screens (S4 —
-menu entries are placeholders in S0). Mouse menu navigation is an
-S1 enhancement; keyboard is complete. The window app's client code
-is copied in adapted form for S0; extracting
-`apps/scour-client-blood` as a shared package is the follow-up.
+Excludes (later slices): scan options screen, analyze (S2), status
+(S3), doctor/optimize screens (S4 — those menu entries remain
+placeholders). Keyboard is complete. Shared-client extraction from
+the window app is still the follow-up.
 
 ## Keys
 
-| Key | Menu | Scanning | Done / placeholder / error |
-|---|---|---|---|
-| `j`/`k`, ↑/↓ | move | — | — |
-| `Enter` | select | — | — |
-| `Ctrl-C` | quit (toolkit) | cancel scan | quit (toolkit) |
-| `Esc` | — | cancel scan | back to menu |
-| `q` | quit | — | quit |
+| Key | Menu | Scanning / preview / clean | Results | Confirm | Done / placeholder / error |
+|---|---|---|---|---|---|
+| `j`/`k`, ↑/↓ | move | — | move | — | — |
+| `Space` | — | — | toggle safe row | — | — |
+| `a` / `n` | — | — | all / none safe | — | — |
+| `Enter` | select | — | preview | move to Trash | — |
+| `Ctrl-C` | quit (toolkit) | cancel run | quit (toolkit) | — | quit (toolkit) |
+| `Esc` | — | cancel run | back to menu | back to results | back to menu |
+| `q` | quit | — | quit | — | quit |
 
 ## Gates
 

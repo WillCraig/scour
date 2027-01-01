@@ -1,0 +1,112 @@
+namespace scourtui
+
+// Pure selection state for the TUI scan/clean flow (issue #82 S1).
+// Only engine-safe, non-report-only items are selectable; everything
+// else stays visible and locked. Starts empty.
+
+pub struct PreviewSelection {
+    pub items: Vec<ScanItem>,
+    pub selected_paths: Set<str>,
+}
+
+pub fn preview_is_selectable(item: ScanItem) -> bool {
+    item.safe && item.deleted != .Some(true) && !scan_item_is_report_only(item) && item.prune_only != .Some(true)
+}
+
+pub fn PreviewSelection.new(items: Vec<ScanItem>) -> PreviewSelection {
+    PreviewSelection { items: items.clone(), selected_paths: Set.new() }
+}
+
+pub fn preview_item_by_path(p: PreviewSelection, path: str) -> Option<ScanItem> {
+    for it in p.items.clone() {
+        if it.path == path { return .Some(it.clone()) }
+    }
+    .None
+}
+
+pub fn preview_is_selected(p: PreviewSelection, path: str) -> bool {
+    if !p.selected_paths.contains(path) { return false }
+    match preview_item_by_path(p, path.clone()) {
+        .Some(it) => preview_is_selectable(it),
+        .None => false,
+    }
+}
+
+pub fn PreviewSelection.toggle_item(mut p: PreviewSelection, path: str) {
+    let selectable = match preview_item_by_path(p.clone(), path.clone()) {
+        .Some(it) => preview_is_selectable(it),
+        .None => false,
+    }
+    if !selectable { return }
+    if p.selected_paths.contains(path) {
+        let _rm = p.selected_paths.remove(path.clone())
+    } else {
+        let _ins = p.selected_paths.insert(path.clone())
+    }
+}
+
+pub fn PreviewSelection.select_all_safe(mut p: PreviewSelection) {
+    for it in p.items.clone() {
+        if preview_is_selectable(it.clone()) {
+            p.selected_paths.insert(it.path.clone())
+        }
+    }
+}
+
+pub fn PreviewSelection.select_none(mut p: PreviewSelection) {
+    p.selected_paths = Set.new()
+}
+
+pub fn preview_selected_items(p: PreviewSelection) -> Vec<ScanItem> {
+    let out: Vec<ScanItem> = []
+    for it in p.items.clone() {
+        if p.selected_paths.contains(it.path) && preview_is_selectable(it.clone()) {
+            out.push(it.clone())
+        }
+    }
+    out
+}
+
+pub fn preview_counted_bytes(p: PreviewSelection) -> u64 {
+    summary_counted_bytes(preview_selected_items(p))
+}
+
+pub fn preview_sorted_selected_paths(p: PreviewSelection) -> Vec<str> {
+    let out: Vec<str> = []
+    for it in preview_selected_items(p) { out.push(it.path.clone()) }
+    out.sort()
+    out
+}
+
+pub fn sample_item(path: str, category: str, bytes: u64, safe: bool) -> ScanItem {
+    ScanItem {
+        path: path.clone(), category: category.clone(), bytes, file_count: 1u64,
+        age_days: 3i64, safe, reason: if safe { "ok" } else { "kept" }, scope: .None, contained_by: .None,
+        prune_only: .None, selected: .None, deleted: .None, report_only: .None,
+        browser: .None, browser_running: .None, installer_type: .None,
+        device_name: .None, backup_date: .None, snapshot_name: .None,
+        snapshot_size_known: .None, owner_app_name: .None, owner_bundle_id: .None, match_basis: .None,
+    }
+}
+
+test "unsafe items stay locked and cannot be selected" {
+    let p = PreviewSelection.new([sample_item("/keep/.build", "swift-build", 100u64, true), sample_item("/dirty", "git-worktree", 50u64, false)])
+    PreviewSelection.toggle_item(mut p, "/dirty")
+    assert preview_selected_items(p.clone()).is_empty()
+    assert !preview_is_selected(p.clone(), "/dirty")
+    PreviewSelection.toggle_item(mut p, "/keep/.build")
+    assert preview_selected_items(p.clone()).len() == 1u64
+    assert preview_counted_bytes(p) == 100u64
+}
+
+test "select all safe skips locked rows" {
+    let p = PreviewSelection.new([
+        sample_item("/a/.build", "swift-build", 10u64, true),
+        sample_item("/b/.build", "swift-build", 20u64, true),
+        sample_item("/c", "git-worktree", 30u64, false),
+    ])
+    PreviewSelection.select_all_safe(mut p)
+    assert preview_selected_items(p.clone()).len() == 2u64
+    PreviewSelection.select_none(mut p)
+    assert preview_selected_items(p).is_empty()
+}
