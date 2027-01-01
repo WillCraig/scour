@@ -39,15 +39,60 @@ pub fn confirm_typed(prompt: str, expected: str) -> bool needs { std.sys.Stdio }
     line.trim() == expected
 }
 
-pub fn tty_scan_progress(path: str) needs { std.sys.Stdio } {
-    let shown = path.clone()
-    if shown.len() > 60u64 {
-        shown = "…${shown[shown.len() - 59u64..shown.len()]}"
+/// Render a TTY progress bar. `percent: None` is honest unknown work:
+/// a moving block, never a fake fill. `tick` advances the animation.
+pub fn tty_progress_bar(percent: Option<f64>, width: u64, tick: u64) -> str {
+    let w = if width < 4u64 { 4u64 } else { width }
+    let cells = ""
+    match percent {
+        .Some(p) => {
+            let clamped = if p < 0.0 { 0.0 } else if p > 100.0 { 100.0 } else { p }
+            let filled = ((clamped / 100.0) * w.to_f64()).to_u64()
+            for i in 0..w {
+                if i < filled { cells.push("█") } else { cells.push("░") }
+            }
+            let shown = format_percent(.Some(clamped))
+            "[${cells}] ${shown}%"
+        }
+        .None => {
+            let span: u64 = 3u64
+            let travel = if w > span { w - span } else { 1u64 }
+            let pos = tick % (travel * 2u64)
+            let start = if pos <= travel { pos } else { travel * 2u64 - pos }
+            for i in 0..w {
+                if i >= start && i < start + span { cells.push("█") } else { cells.push("░") }
+            }
+            "[${cells}] …"
+        }
     }
-    let line = "\rScanning… ${shown}          "
+}
+
+pub fn tty_scan_progress_line(path: str, percent: Option<f64>, tick: u64) -> str {
+    let shown = path.clone()
+    if shown.len() > 36u64 {
+        shown = "…${shown[shown.len() - 35u64..shown.len()]}"
+    }
+    "\rScanning… ${tty_progress_bar(percent, 16u64, tick)} ${shown}          "
+}
+
+test "determinate progress bar fills by percent" {
+    let bar = tty_progress_bar(.Some(50.0), 10u64, 0u64)
+    assert bar.contains("█████")
+    assert bar.contains("50%")
+}
+
+test "unknown percent stays honest and animates" {
+    let a = tty_progress_bar(.None, 10u64, 0u64)
+    let b = tty_progress_bar(.None, 10u64, 3u64)
+    assert a.contains("…")
+    assert a != b
+}
+
+pub fn tty_scan_progress(path: str, percent: Option<f64>, tick: u64) needs { std.sys.Stdio } {
+    let line = tty_scan_progress_line(path, percent, tick)
     try { std.sys.Stdio.write_out(line)? } catch { std.sys.IoError { .. } => () }
 }
 
 pub fn tty_scan_progress_clear() needs { std.sys.Stdio } {
-    try { std.sys.Stdio.write_out("\r                                                                 \r")? } catch { std.sys.IoError { .. } => () }
+    try { std.sys.Stdio.write_out("\r                                                                                          \r")? } catch { std.sys.IoError { .. } => () }
 }

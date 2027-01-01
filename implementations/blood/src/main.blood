@@ -1550,7 +1550,7 @@ pub fn run_all(args: Vec<str>) -> u8 needs { scour.Seams, scour.ParentPid, scour
     let human_progress = stdout_is_tty() && !opts.progress && !opts.json
     if human_progress { ProgressReporter.enable_human(mut reporter) }
     let scan_started_ns = std.time.wall_ns()
-    if human_progress { tty_scan_progress("starting") }
+    if human_progress { tty_scan_progress("starting", .None, 0u64) }
     let (items, errors, excluded_paths, _trunc) = collect_items(
         roots.clone(), enabled.clone(), config.clone(), git.clone(),
         effective_include_global, effective_fresh, opts.older_than, 0i64, mut reporter,
