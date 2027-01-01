@@ -169,6 +169,31 @@ pub fn scan_args(root: str) -> Vec<str> {
     args
 }
 
+pub fn clean_dry_run_args(selection_file: str, root: str) -> Vec<str> {
+    let args: Vec<str> = ["clean", "--json", "--progress", "--selection-file", selection_file.clone()]
+    if !root.is_empty() {
+        args.push("--root")
+        args.push(root.clone())
+    }
+    args
+}
+
+pub fn clean_apply_args(selection_file: str, root: str) -> Vec<str> {
+    let args: Vec<str> = ["clean", "--json", "--progress", "--apply", "--selection-file", selection_file.clone()]
+    if !root.is_empty() {
+        args.push("--root")
+        args.push(root.clone())
+    }
+    args
+}
+
+test "clean apply args stay Trash-only and selection-scoped" {
+    let args = clean_apply_args("/tmp/sel.json", "/tmp/root")
+    assert args.contains("--apply")
+    assert args.contains("--selection-file")
+    assert !args.contains("--permanent")
+}
+
 // MARK: - Streaming engine runs
 //
 // `std.sys.IoChild` is linear (guarded; must be consumed by close/abort),

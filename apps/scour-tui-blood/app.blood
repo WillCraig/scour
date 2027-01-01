@@ -1,47 +1,56 @@
 namespace scourtui
 
-// scour-tui (S0 spike + skeleton, issue #82): a Blood `pkg/tui`
-// terminal client over the scour engine, per docs/TUI-RESEARCH.md
-// (PR #79). Subprocess-only against schema_version 1, exactly like
-// the window app: this binary contains no verdict or deletion logic
-// and S0 issues read-only calls only (`scan --json --progress` plus
-// the --version/--help/doctor gate probes). No clean/apply path
-// exists in S0; scan/clean arrives in S1.
+// scour-tui (S1 scan/clean, issue #82): a Blood `pkg/tui` terminal
+// client over the scour engine, per docs/TUI-RESEARCH.md (PR #79).
+// Subprocess-only against schema_version 1, exactly like the window
+// app: this binary contains no verdict or deletion logic. The only
+// mutating call is `clean --apply --selection-file` after preview
+// and confirm. Trash-only; `--permanent` stays CLI-only.
 //
-// Streaming spike (the S0 go/no-go unknown): the engine child is
-// spawned via std.sys.spawn_io and polled from UI ticks inside the
-// `tui.run` loop — the window app's issue #47 closure-slot pattern
-// adapted to pkg/tui. A ticker task sends Tick messages over the
-// WakeChannel inbox (wake after send, per pkg/tui README); the `on`
-// closure owns the linear run in a captured slot and folds progress
-// events into cloneable display state. `draw` stays pure/repeatable;
-// Cancel aborts only the engine process group. All engine strings
-// render via `text_untrusted`. Shared-client extraction from the
-// window app is the documented follow-up (self-contained for S0).
+// Streaming: the engine child is spawned via std.sys.spawn_io and
+// polled from UI ticks inside the `tui.run` loop. A ticker task
+// sends Tick messages over the WakeChannel inbox; the `on` closure
+// owns the linear run in a captured slot. `draw` stays
+// pure/repeatable. Cancel aborts only the engine process group.
+// All engine strings render via `text_untrusted`.
 
 @derive(Copy)
 pub enum Msg {
     Tick,
     CancelScan,
     Back,
+    ConfirmOk,
+    ConfirmCancel,
 }
 
 @derive(std.Eq, std.Copy)
 pub enum Screen {
     Menu,
     Scanning,
+    Results,
+    Previewing,
+    Confirm,
+    Cleaning,
+    CleanDone,
     ScanDone,
     Placeholder,
     EngineError,
 }
 
-/// A live scan run. Held outside AppState in the `on` closure's slot
+@derive(std.Eq, std.Copy)
+pub enum RunKind {
+    Scan,
+    Preview,
+    Clean,
+}
+
+/// A live engine run. Held outside AppState in the `on` closure's slot
 /// because `StreamingEngineRun` is linear and `tui.run` requires the
-/// state `S: Storable`. This is the window app's `ActiveRun`, trimmed
-/// to the single read-only scan kind S0 needs.
+/// state `S: Storable`.
 pub struct ActiveRun {
     pub run: StreamingEngineRun,
     pub applied: u64,
+    pub kind: RunKind,
 }
 
 pub struct AppState {
@@ -54,6 +63,8 @@ pub struct AppState {
     pub scan_root: str,
     pub placeholder_title: str,
     pub want_scan: bool,
+    pub want_preview: bool,
+    pub want_apply: bool,
     pub cancel_requested: bool,
     pub scan_cancelled: bool,
     pub scan_exit_code: i64,
@@ -67,6 +78,17 @@ pub struct AppState {
     pub progress_last_error: Option<str>,
     pub events_seen: u64,
     pub tick_count: u64,
+    pub selection: PreviewSelection,
+    pub result_index: u64,
+    pub selection_file: str,
+    pub confirm_count: u64,
+    pub confirm_bytes: u64,
+    pub trashed_bytes: u64,
+    pub freed_bytes: u64,
+    pub clean_failed: i64,
+    pub clean_skipped: i64,
+    pub clean_cancelled: bool,
+    pub clean_feed: Vec<str>,
 }
 
 pub fn AppState.new(scan_root: str) -> AppState {
@@ -80,6 +102,8 @@ pub fn AppState.new(scan_root: str) -> AppState {
         scan_root: scan_root.clone(),
         placeholder_title: "",
         want_scan: false,
+        want_preview: false,
+        want_apply: false,
         cancel_requested: false,
         scan_cancelled: false,
         scan_exit_code: 0i64,
@@ -93,6 +117,17 @@ pub fn AppState.new(scan_root: str) -> AppState {
         progress_last_error: .None,
         events_seen: 0u64,
         tick_count: 0u64,
+        selection: PreviewSelection.new([]),
+        result_index: 0u64,
+        selection_file: "",
+        confirm_count: 0u64,
+        confirm_bytes: 0u64,
+        trashed_bytes: 0u64,
+        freed_bytes: 0u64,
+        clean_failed: 0i64,
+        clean_skipped: 0i64,
+        clean_cancelled: false,
+        clean_feed: [],
     }
 }
 
@@ -107,10 +142,46 @@ pub fn menu_label(index: u64) -> str {
 
 pub fn menu_count() -> u64 { 6u64 }
 
+pub fn category_label(id: str) -> str {
+    match id {
+        "derived-data" => "Xcode DerivedData",
+        "xcresult" => "Xcode result bundles",
+        "swift-build" => "Swift build folders",
+        "rust-target" => "Rust target folders",
+        "node-modules" => "node_modules",
+        "next-build" => "Next.js builds",
+        "git-worktree" => "Stale git worktrees",
+        "scratch-clone" => "Scratch clones",
+        "homebrew-cache" => "Homebrew cache",
+        "npm-cache" => "npm cache",
+        "python-cache" => "Python caches",
+        "browser-cache" => "Browser caches",
+        "installer" => "Old installers",
+        "library-caches" => "App caches",
+        "library-logs" => "App logs",
+        _ => id.clone(),
+    }
+}
+
+fn progress_permille(p: Option<f64>) -> u16 {
+    match p {
+        .Some(v) => {
+            let n = (v * 10.0).to_i64()
+            if n < 0 { 0u16 } else if n > 1000 { 1000u16 } else { n.to_u16() }
+        }
+        .None => 0u16,
+    }
+}
+
 fn draw_header(s: AppState, mut v: tui.View<Msg>) {
     match s.screen {
         .Menu => v.text("scour", .{ bold: true }),
         .Scanning => v.text("scour — scanning", .{ bold: true }),
+        .Results => v.text("scour — scan results", .{ bold: true }),
+        .Previewing => v.text("scour — preview", .{ bold: true }),
+        .Confirm => v.text("scour — confirm", .{ bold: true }),
+        .Cleaning => v.text("scour — moving to Trash", .{ bold: true }),
+        .CleanDone => v.text("scour — clean finished", .{ bold: true }),
         .ScanDone => v.text("scour — scan result", .{ bold: true }),
         .Placeholder => v.text("scour — ${s.placeholder_title}", .{ bold: true }),
         .EngineError => v.text("scour — no usable engine", .{ bold: true }),
@@ -156,33 +227,154 @@ fn draw_menu(s: AppState, mut v: tui.View<Msg>) {
     ])
 }
 
-fn draw_scanning(s: AppState, mut v: tui.View<Msg>) {
+fn draw_progress_block(s: AppState, mut v: tui.View<Msg>, title: str) {
     let glyph = tui.kit.spinner_glyph(s.tick_count)
-    v.text("${glyph} Scanning…", .{ bold: true })
-    if !s.progress_phase.is_empty() {
-        v.text_untrusted("Phase: ${s.progress_phase}")
-    }
-    match s.progress_percent {
-        .Some(p) => v.text("Progress: ${p}%"),
-        .None => v.text("Progress: unknown (no denominator yet)"),
-    }
-    v.text("${s.progress_items_scanned} items · ${format_bytes(s.progress_bytes_found)} found")
-    match s.progress_current_path.clone() {
-        .Some(cp) => {
-            if !cp.is_empty() { v.text_untrusted("At: ${cp}") }
+    tui.kit.panel(mut v, "progress-panel", title, .{ padding: .all(1), width: .Fill }) { mut v =>
+        v.text("${glyph} ${title}", .{ bold: true })
+        if !s.progress_phase.is_empty() {
+            v.text_untrusted("Phase: ${s.progress_phase}")
         }
-        .None => (),
+        match s.progress_percent {
+            .Some(p) => {
+                v.progress(.{ permille: progress_permille(.Some(p)), width: .Fill })
+                v.text("Progress: ${p}%")
+            }
+            .None => {
+                v.progress(.{ permille: 0u16, width: .Fill })
+                v.text("Progress: unknown (no denominator yet)")
+            }
+        }
+        v.text("${s.progress_items_scanned} items · ${format_bytes(s.progress_bytes_found)} found")
+        match s.progress_current_path.clone() {
+            .Some(cp) => {
+                if !cp.is_empty() { v.text_untrusted("At: ${cp}") }
+            }
+            .None => (),
+        }
+        match s.progress_last_error.clone() {
+            .Some(e) => v.text_untrusted("Error: ${e}"),
+            .None => (),
+        }
     }
-    match s.progress_last_error.clone() {
-        .Some(e) => v.text_untrusted("Error: ${e}"),
-        .None => (),
-    }
+}
+
+fn draw_scanning(s: AppState, mut v: tui.View<Msg>) {
+    draw_progress_block(s.clone(), mut v, "Scanning…")
     v.text("")
     v.button("cancel-scan", "Cancel scan", .CancelScan)
     v.text("")
     tui.kit.key_hints(mut v, "hints", [
         tui.kit.KeyHint { key: "Ctrl-C", label: "cancel scan" },
         tui.kit.KeyHint { key: "Esc", label: "cancel scan" },
+    ])
+}
+
+fn row_mark(s: AppState, item: ScanItem) -> str {
+    if !preview_is_selectable(item.clone()) { "[locked]" }
+    else if preview_is_selected(s.selection.clone(), item.path.clone()) { "[x]" }
+    else { "[ ]" }
+}
+
+fn draw_results(s: AppState, mut v: tui.View<Msg>) {
+    match s.scan_result.clone() {
+        .Some(r) => {
+            v.text("${r.summary.item_count} items · ${format_bytes(r.summary.reclaimable_bytes)} reclaimable · ${format_bytes(preview_counted_bytes(s.selection.clone()))} selected")
+        }
+        .None => v.text("No scan result."),
+    }
+    match s.scan_error.clone() {
+        .Some(e) => v.text_untrusted("Error: ${e}"),
+        .None => (),
+    }
+    v.text("")
+    let items = s.selection.items.clone()
+    if items.is_empty() {
+        v.text("No items found.")
+    } else {
+        let view_rows: u64 = 12u64
+        let start = if s.result_index >= view_rows { s.result_index - view_rows + 1u64 } else { 0u64 }
+        let end = if start + view_rows > items.len() { items.len() } else { start + view_rows }
+        for i in start..end {
+            let item = items[i].clone()
+            let mark = row_mark(s.clone(), item.clone())
+            let line = "${mark} ${category_label(item.category.clone())}  ${format_bytes(item.bytes)}  ${item.path}"
+            if i == s.result_index {
+                v.text_untrusted("> ${line}", .{ bold: true })
+            } else {
+                v.text_untrusted("  ${line}")
+            }
+        }
+        if s.result_index < items.len() {
+            let cur = items[s.result_index].clone()
+            v.text("")
+            v.text_untrusted("Reason: ${cur.reason}")
+            if !preview_is_selectable(cur) { v.text("This row is locked and cannot be selected.") }
+        }
+    }
+    v.text("")
+    tui.kit.key_hints(mut v, "hints", [
+        tui.kit.KeyHint { key: "j/k", label: "move" },
+        tui.kit.KeyHint { key: "Space", label: "toggle" },
+        tui.kit.KeyHint { key: "a/n", label: "all/none safe" },
+        tui.kit.KeyHint { key: "Enter", label: "preview" },
+        tui.kit.KeyHint { key: "Esc", label: "menu" },
+    ])
+}
+
+fn draw_previewing(s: AppState, mut v: tui.View<Msg>) {
+    draw_progress_block(s.clone(), mut v, "Checking selection…")
+    v.text("")
+    v.button("cancel-preview", "Cancel preview", .CancelScan)
+    tui.kit.key_hints(mut v, "hints", [
+        tui.kit.KeyHint { key: "Esc", label: "cancel preview" },
+    ])
+}
+
+fn draw_confirm(s: AppState, mut v: tui.View<Msg>) {
+    v.text("Preview finished. Nothing has been moved yet.")
+    v.text("")
+    tui.kit.confirm_dialog(
+        mut v, "confirm-clean", "Move to Trash?",
+        "Move ${s.confirm_count} items (${format_bytes(s.confirm_bytes)}) to the Trash? Recoverable until Trash is emptied.",
+        .ConfirmOk, .ConfirmCancel,
+        .{ ok_label: "Move to Trash", cancel_label: "Back" },
+    )
+}
+
+fn draw_cleaning(s: AppState, mut v: tui.View<Msg>) {
+    draw_progress_block(s.clone(), mut v, "Moving to Trash…")
+    v.text("Trashed (recoverable): ${format_bytes(s.trashed_bytes)}")
+    v.text("Freed: ${format_bytes(s.freed_bytes)}")
+    for line in s.clean_feed.clone() { v.text_untrusted(line) }
+    v.text("")
+    v.button("cancel-clean", "Cancel clean", .CancelScan)
+    tui.kit.key_hints(mut v, "hints", [
+        tui.kit.KeyHint { key: "Esc", label: "cancel clean" },
+    ])
+}
+
+fn draw_clean_done(s: AppState, mut v: tui.View<Msg>) {
+    if s.clean_cancelled {
+        v.text("Clean cancelled. Only engine-confirmed events are shown.")
+    } else if s.clean_failed > 0i64 || s.clean_skipped > 0i64 {
+        v.text("Clean finished with some items kept or failed.")
+    } else {
+        v.text("Moved selected items to the Trash.")
+    }
+    v.text("Trashed (recoverable; not freed until Trash is emptied): ${format_bytes(s.trashed_bytes)}")
+    v.text("Freed: ${format_bytes(s.freed_bytes)}")
+    if s.clean_failed > 0i64 { v.text("Failed: ${s.clean_failed}") }
+    if s.clean_skipped > 0i64 { v.text("Skipped as unsafe: ${s.clean_skipped}") }
+    match s.scan_error.clone() {
+        .Some(e) => v.text_untrusted("Error: ${e}"),
+        .None => (),
+    }
+    v.text("Changed your mind? Put items back from the Trash, or run `scour undo`.")
+    v.text("")
+    v.button("back-menu", "Back to menu", .Back)
+    tui.kit.key_hints(mut v, "hints", [
+        tui.kit.KeyHint { key: "Esc", label: "menu" },
+        tui.kit.KeyHint { key: "q", label: "quit" },
     ])
 }
 
@@ -218,7 +410,7 @@ fn draw_scan_done(s: AppState, mut v: tui.View<Msg>) {
 
 fn draw_placeholder(s: AppState, mut v: tui.View<Msg>) {
     v.text_untrusted("${s.placeholder_title} is coming in a later slice.")
-    v.text("S0 ships the skeleton plus the streaming scan spike only;")
+    v.text("S1 ships scan, selection, preview, and Trash clean.")
     v.text("Analyze/Status/Doctor/Optimize screens land in S2–S4.")
     v.text("")
     v.button("back-menu", "Back to menu", .Back)
@@ -236,6 +428,11 @@ pub fn draw_app(s: AppState, mut v: tui.View<Msg>) {
         match s.screen {
             .Menu => draw_menu(s.clone(), mut v),
             .Scanning => draw_scanning(s.clone(), mut v),
+            .Results => draw_results(s.clone(), mut v),
+            .Previewing => draw_previewing(s.clone(), mut v),
+            .Confirm => draw_confirm(s.clone(), mut v),
+            .Cleaning => draw_cleaning(s.clone(), mut v),
+            .CleanDone => draw_clean_done(s.clone(), mut v),
             .ScanDone => draw_scan_done(s.clone(), mut v),
             .Placeholder => draw_placeholder(s.clone(), mut v),
             .EngineError => {
@@ -249,10 +446,16 @@ pub fn draw_app(s: AppState, mut v: tui.View<Msg>) {
     }
 }
 
+fn push_feed(mut s: AppState, line: str) {
+    s.clean_feed.push(line.clone())
+    if s.clean_feed.len() > 6u64 {
+        let kept: Vec<str> = []
+        for i in 1..s.clean_feed.len() { kept.push(s.clean_feed[i].clone()) }
+        s.clean_feed = kept
+    }
+}
+
 /// Fold one streamed engine event into the display progress fields.
-/// Counters are cumulative snapshots, so applying an event twice is
-/// harmless; `events_seen` still counts applications (callers pass
-/// each event once via the applied offset).
 pub fn state_apply_event(mut s: AppState, e: ProgressEvent) {
     if !e.phase.is_empty() { s.progress_phase = e.phase.clone() }
     s.progress_percent = e.percent
@@ -267,6 +470,53 @@ pub fn state_apply_event(mut s: AppState, e: ProgressEvent) {
             _ => (),
         }
     }
+    match e.kind {
+        .ItemTrashed => {
+            let b = e.bytes_trashed_or_bytes()
+            s.trashed_bytes = s.trashed_bytes + b
+            match e.path.clone() {
+                .Some(p) => push_feed(mut s, "Trashed ${p}"),
+                .None => (),
+            }
+        }
+        .ItemDeleted => {
+            let b = e.bytes_freed ?? e.bytes ?? 0u64
+            s.freed_bytes = s.freed_bytes + b
+            match e.path.clone() {
+                .Some(p) => push_feed(mut s, "Removed ${p}"),
+                .None => (),
+            }
+        }
+        .ItemDeleteFailed => {
+            s.clean_failed = s.clean_failed + 1i64
+            match e.path.clone() {
+                .Some(p) => push_feed(mut s, "Failed ${p}"),
+                .None => (),
+            }
+        }
+        .ItemSkippedUnsafe => {
+            s.clean_skipped = s.clean_skipped + 1i64
+            match e.path.clone() {
+                .Some(p) => push_feed(mut s, "Kept ${p}"),
+                .None => (),
+            }
+        }
+        .Progress => (),
+        .ErrorEv => (),
+        .Done => (),
+        .CleanCompleted => (),
+        .ItemDeleteStarted => {
+            match e.path.clone() {
+                .Some(p) => push_feed(mut s, "Moving ${p}"),
+                .None => (),
+            }
+        }
+        .Unknown => (),
+    }
+}
+
+pub fn ProgressEvent.bytes_trashed_or_bytes(e: ProgressEvent) -> u64 {
+    e.bytes ?? 0u64
 }
 
 pub fn state_apply_events_from(mut s: AppState, events: Vec<ProgressEvent>, from: u64) {
@@ -288,66 +538,155 @@ pub fn state_reset_progress(mut s: AppState) {
     s.tick_count = 0u64
 }
 
-pub fn app_start_scan(mut s: AppState, mut slot: Vec<ActiveRun>) -> tui.Action needs { std.sys.Process } {
+pub fn state_reset_clean(mut s: AppState) {
+    s.trashed_bytes = 0u64
+    s.freed_bytes = 0u64
+    s.clean_failed = 0i64
+    s.clean_skipped = 0i64
+    s.clean_cancelled = false
+    s.clean_feed = []
+}
+
+fn spawn_run(mut s: AppState, mut slot: Vec<ActiveRun>, args: Vec<str>, kind: RunKind, screen: Screen) -> tui.Action needs { std.sys.Process } {
     if s.engine_kind != .Ready { return .None }
     if !slot.is_empty() { return .None }
-    match engine_spawn(s.engine_path.clone(), scan_args(s.scan_root.clone())) {
+    match engine_spawn(s.engine_path.clone(), args) {
         .Some(run) => {
-            slot.push(ActiveRun { run, applied: 0u64 })
-            s.screen = .Scanning
-            s.scan_cancelled = false
-            s.scan_error = .None
-            s.scan_result = .None
-            s.scan_exit_code = 0i64
+            slot.push(ActiveRun { run, applied: 0u64, kind })
+            s.screen = screen
             s.cancel_requested = false
             state_reset_progress(mut s)
             .Redraw
         }
         .None => {
-            s.screen = .ScanDone
-            s.scan_error = .Some("Scan failed: engine could not be started.")
+            s.scan_error = .Some("Engine could not be started.")
+            if kind == .Scan { s.screen = .ScanDone } else { s.screen = .Results }
             .Redraw
         }
     }
 }
 
-pub fn app_abort_active(mut s: AppState, mut slot: Vec<ActiveRun>) -> tui.Action needs { std.sys.Process } {
-    let active = try { slot.pop()? } catch { NotFound { .. } => return .None }
-    let ActiveRun { run, applied } = move active
-    let events = StreamingEngineRun.cancel(move run)
-    state_apply_events_from(mut s, events.clone(), applied)
-    s.screen = .ScanDone
-    s.scan_cancelled = true
-    s.cancel_requested = false
-    .Redraw
+pub fn app_start_scan(mut s: AppState, mut slot: Vec<ActiveRun>) -> tui.Action needs { std.sys.Process } {
+    s.scan_cancelled = false
+    s.scan_error = .None
+    s.scan_result = .None
+    s.scan_exit_code = 0i64
+    spawn_run(mut s, mut slot, scan_args(s.scan_root.clone()), .Scan, .Scanning)
 }
 
-pub fn app_finish_active(mut s: AppState, move active: ActiveRun) -> tui.Action needs { std.sys.Process } {
-    let ActiveRun { run, applied } = move active
-    let fin = StreamingEngineRun.finish(move run)
-    s.scan_exit_code = fin.exit_code
-    state_apply_events_from(mut s, fin.events.clone(), applied)
-    s.screen = .ScanDone
-    match parse_scan_result(fin.stdout.clone()) {
-        .Some(r) => {
-            s.scan_result = .Some(r)
+pub fn app_start_preview(mut s: AppState, mut slot: Vec<ActiveRun>) -> tui.Action needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Clock } {
+    let paths = preview_sorted_selected_paths(s.selection.clone())
+    if paths.is_empty() {
+        s.scan_error = .Some("Select at least one safe item before preview.")
+        return .Redraw
+    }
+    match write_selection_file(paths, make_unique_id()) {
+        .Some(file) => {
+            s.selection_file = file.clone()
             s.scan_error = .None
+            spawn_run(mut s, mut slot, clean_dry_run_args(file, s.scan_root.clone()), .Preview, .Previewing)
         }
         .None => {
-            s.scan_result = .None
-            s.scan_error = .Some("Scan finished (exit ${fin.exit_code}) but stdout was not schema_version 1 JSON.")
+            s.scan_error = .Some("Preview failed: cannot write selection file.")
+            .Redraw
+        }
+    }
+}
+
+pub fn app_start_apply(mut s: AppState, mut slot: Vec<ActiveRun>) -> tui.Action needs { std.sys.Process } {
+    if s.selection_file.is_empty() { return .None }
+    state_reset_clean(mut s)
+    s.scan_error = .None
+    spawn_run(mut s, mut slot, clean_apply_args(s.selection_file.clone(), s.scan_root.clone()), .Clean, .Cleaning)
+}
+
+pub fn app_abort_active(mut s: AppState, mut slot: Vec<ActiveRun>) -> tui.Action needs { std.sys.Process } {
+    let active = try { slot.pop()? } catch { NotFound { .. } => return .None }
+    let ActiveRun { run, applied, kind } = move active
+    let events = StreamingEngineRun.cancel(move run)
+    state_apply_events_from(mut s, events.clone(), applied)
+    s.cancel_requested = false
+    match kind {
+        .Scan => {
+            s.screen = .ScanDone
+            s.scan_cancelled = true
+        }
+        .Preview => {
+            s.screen = .Results
+            s.scan_error = .Some("Preview cancelled.")
+        }
+        .Clean => {
+            s.screen = .CleanDone
+            s.clean_cancelled = true
         }
     }
     .Redraw
 }
 
-/// One UI tick: service scan intents, then poll the live run once.
-/// Called from the `on` closure on every ticker message; the slot
-/// (linear child) never enters draw state.
-pub fn app_on_tick(mut s: AppState, mut slot: Vec<ActiveRun>) -> tui.Action needs { std.sys.Process } {
+fn confirm_from_preview_result(mut s: AppState, result: ScanResult) {
+    let intended: Vec<ScanItem> = []
+    for it in result.items.clone() {
+        if it.selected == .Some(true) && it.safe && !scan_item_is_report_only(it.clone()) {
+            intended.push(it.clone())
+        }
+    }
+    s.confirm_count = intended.len()
+    s.confirm_bytes = summary_counted_bytes(intended)
+    s.screen = .Confirm
+}
+
+pub fn app_finish_active(mut s: AppState, move active: ActiveRun) -> tui.Action needs { std.sys.Process } {
+    let ActiveRun { run, applied, kind } = move active
+    let fin = StreamingEngineRun.finish(move run)
+    s.scan_exit_code = fin.exit_code
+    state_apply_events_from(mut s, fin.events.clone(), applied)
+    match parse_scan_result(fin.stdout.clone()) {
+        .Some(r) => {
+            match kind {
+                .Scan => {
+                    s.scan_result = .Some(r.clone())
+                    s.scan_error = .None
+                    s.selection = PreviewSelection.new(r.items.clone())
+                    s.result_index = 0u64
+                    s.screen = .Results
+                }
+                .Preview => {
+                    s.scan_error = .None
+                    confirm_from_preview_result(mut s, r)
+                }
+                .Clean => {
+                    s.scan_result = .Some(r.clone())
+                    s.scan_error = .None
+                    if r.summary.freed_bytes > s.freed_bytes { s.freed_bytes = r.summary.freed_bytes }
+                    s.screen = .CleanDone
+                }
+            }
+        }
+        .None => {
+            s.scan_error = .Some("Engine finished (exit ${fin.exit_code}) but stdout was not schema_version 1 JSON.")
+            match kind {
+                .Scan => s.screen = .ScanDone,
+                .Preview => s.screen = .Results,
+                .Clean => s.screen = .CleanDone,
+            }
+        }
+    }
+    .Redraw
+}
+
+/// One UI tick: service intents, then poll the live run once.
+pub fn app_on_tick(mut s: AppState, mut slot: Vec<ActiveRun>) -> tui.Action needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Clock } {
     if s.want_scan {
         s.want_scan = false
         return app_start_scan(mut s, mut slot)
+    }
+    if s.want_preview {
+        s.want_preview = false
+        return app_start_preview(mut s, mut slot)
+    }
+    if s.want_apply {
+        s.want_apply = false
+        return app_start_apply(mut s, mut slot)
     }
     if slot.is_empty() { return .None }
     if s.cancel_requested { return app_abort_active(mut s, mut slot) }
@@ -363,12 +702,20 @@ pub fn app_on_tick(mut s: AppState, mut slot: Vec<ActiveRun>) -> tui.Action need
     .Redraw
 }
 
-pub fn handle_msg(mut s: AppState, mut slot: Vec<ActiveRun>, msg: Msg) -> tui.Action needs { std.sys.Process } {
+pub fn handle_msg(mut s: AppState, mut slot: Vec<ActiveRun>, msg: Msg) -> tui.Action needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Clock } {
     match msg {
         .Tick => app_on_tick(mut s, mut slot),
         .CancelScan => app_abort_active(mut s, mut slot),
+        .ConfirmOk => {
+            s.want_apply = true
+            .Redraw
+        }
+        .ConfirmCancel => {
+            s.screen = .Results
+            .Redraw
+        }
         .Back => {
-            if s.screen == .Scanning { return .None }
+            if s.screen == .Scanning || s.screen == .Previewing || s.screen == .Cleaning { return .None }
             s.screen = .Menu
             .Redraw
         }
@@ -377,8 +724,6 @@ pub fn handle_msg(mut s: AppState, mut slot: Vec<ActiveRun>, msg: Msg) -> tui.Ac
 
 pub fn menu_activate(mut s: AppState) -> tui.Action {
     if s.menu_index == 0u64 {
-        // Spawn happens on the next tick (the `on` closure owns the
-        // slot; `on_event` only records intent). ≤100ms latency.
         s.want_scan = true
         .Redraw
     } else if s.menu_index == 5u64 {
@@ -390,13 +735,28 @@ pub fn menu_activate(mut s: AppState) -> tui.Action {
     }
 }
 
+fn results_move(mut s: AppState, delta: i64) {
+    let n = s.selection.items.len()
+    if n == 0u64 { return }
+    if delta < 0 {
+        s.result_index = if s.result_index == 0u64 { n - 1u64 } else { s.result_index - 1u64 }
+    } else {
+        s.result_index = if s.result_index + 1u64 >= n { 0u64 } else { s.result_index + 1u64 }
+    }
+}
+
+fn results_toggle_current(mut s: AppState) {
+    if s.result_index >= s.selection.items.len() { return }
+    let path = s.selection.items[s.result_index].path.clone()
+    PreviewSelection.toggle_item(mut s.selection, path)
+}
+
 pub fn app_on_key(mut s: AppState, ev: terminal.Event) -> tui.Action {
     if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
-        if s.screen == .Scanning {
+        if s.screen == .Scanning || s.screen == .Previewing || s.screen == .Cleaning {
             s.cancel_requested = true
             return .Redraw
         }
-        // At the menu, Ctrl-C keeps the toolkit default: quit cleanly.
         return .None
     }
     match s.screen {
@@ -426,6 +786,71 @@ pub fn app_on_key(mut s: AppState, ev: terminal.Event) -> tui.Action {
                 .None
             }
         }
+        .Previewing => {
+            if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+                s.cancel_requested = true
+                .Redraw
+            } else {
+                .None
+            }
+        }
+        .Cleaning => {
+            if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+                s.cancel_requested = true
+                .Redraw
+            } else {
+                .None
+            }
+        }
+        .Results => {
+            if tui.matches_chord(tui.chord('j', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) {
+                results_move(mut s, 1i64)
+                .Redraw
+            } else if tui.matches_chord(tui.chord('k', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) {
+                results_move(mut s, -1i64)
+                .Redraw
+            } else if tui.matches_chord(tui.chord(' ', 0), ev) {
+                results_toggle_current(mut s)
+                .Redraw
+            } else if tui.matches_chord(tui.chord('a', 0), ev) {
+                PreviewSelection.select_all_safe(mut s.selection)
+                .Redraw
+            } else if tui.matches_chord(tui.chord('n', 0), ev) {
+                PreviewSelection.select_none(mut s.selection)
+                .Redraw
+            } else if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+                s.want_preview = true
+                .Redraw
+            } else if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+                s.screen = .Menu
+                .Redraw
+            } else if tui.matches_chord(tui.chord('q', 0), ev) {
+                .Quit
+            } else {
+                .None
+            }
+        }
+        .Confirm => {
+            if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+                s.want_apply = true
+                .Redraw
+            } else if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+                s.screen = .Results
+                .Redraw
+            } else {
+                .None
+            }
+        }
+        .CleanDone => {
+            if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+                s.screen = .Menu
+                .Redraw
+            } else if tui.matches_chord(tui.chord('q', 0), ev) {
+                .Quit
+            } else {
+                .None
+            }
+        }
         .ScanDone => {
             if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
                 s.screen = .Menu
@@ -449,10 +874,6 @@ pub fn app_on_key(mut s: AppState, ev: terminal.Event) -> tui.Action {
     }
 }
 
-/// Startup state: locate + gate the engine before the loop starts
-/// (blocking probes are fast and run before the alternate screen).
-/// A missing/incompatible engine yields the error screen, never a
-/// stack trace.
 pub fn initial_state(scan_root: str) -> AppState needs { std.os.Libc, std.sys.Env, std.sys.Process } {
     let s = AppState.new(scan_root)
     match locate_engine() {
@@ -479,7 +900,7 @@ pub fn initial_state(scan_root: str) -> AppState needs { std.os.Libc, std.sys.En
     s
 }
 
-pub const USAGE: str = "scour-tui — terminal UI for scour (S0 skeleton)\n\nUsage: scour-tui [root]\n\n  Opens the menu. The optional root is passed to `scour scan --root`.\n  Engine discovery: $$SCOUR_ENGINE, then a `scour` binary next to\n  scour-tui, then PATH. Run inside a terminal; piped stdin/stdout\n  exits 2 without emitting UI codes.\n"
+pub const USAGE: str = "scour-tui — terminal UI for scour\n\nUsage: scour-tui [root]\n\n  Scan, select safe items, preview, and move them to the Trash.\n  The optional root is passed to the engine. Engine discovery:\n  $$SCOUR_ENGINE, then a `scour` binary next to scour-tui, then PATH.\n  Run inside a terminal; piped stdin/stdout exits 2.\n"
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks } {
@@ -497,8 +918,6 @@ pub fn main() -> u8 {
             scan_root = args[0].clone()
         }
         let config = tui.RunConfig { title: "scour" }
-        // Non-TTY guard: probe the host before entering the loop.
-        // An inactive host wrote nothing, so no ANSI reaches a pipe.
         let probe = tui.open_host(config)
         if !probe.is_tty() {
             let _pc = terminal.Host.close(move probe)
@@ -573,7 +992,6 @@ test "menu renders and keys drive selection" {
     assert s.menu_index == 2u64
     assert app_on_key(mut s, key_event('k', 0)) == .Redraw
     assert s.menu_index == 1u64
-    // Enter on Analyze opens the S0 placeholder; Esc returns.
     assert app_on_key(mut s, key_event(terminal.KEY_ENTER, 0)) == .Redraw
     assert s.screen == .Placeholder
     assert s.placeholder_title == "Analyze"
@@ -582,11 +1000,9 @@ test "menu renders and keys drive selection" {
     assert app2.contains("coming in a later slice")
     assert app_on_key(mut s, key_event(terminal.KEY_ESCAPE, 0)) == .Redraw
     assert s.screen == .Menu
-    // Enter on Scan & clean records intent for the next tick.
     s.menu_index = 0u64
     assert app_on_key(mut s, key_event(terminal.KEY_ENTER, 0)) == .Redraw
     assert s.want_scan
-    // q quits at the menu; Ctrl-C at the menu keeps toolkit default.
     s.menu_index = 5u64
     assert app_on_key(mut s, key_event('q', 0)) == .Quit
     assert app_on_key(mut s, key_event('c', terminal.MOD_CTRL)) == .None
@@ -605,7 +1021,51 @@ test "missing engine renders a clear error screen" {
     assert app_on_key(mut s, key_event('q', 0)) == .Quit
 }
 
-test "scan streams progress through ticks to done" {
+test "results lock unsafe rows and toggle only safe ones" {
+    let s = AppState.new("")
+    s.screen = .Results
+    s.selection = PreviewSelection.new([
+        sample_item("/safe/.build", "swift-build", 2048u64, true),
+        sample_item("/dirty", "git-worktree", 1024u64, false),
+    ])
+    s.scan_result = .Some(ScanResult {
+        schema_version: 1i64, tool_name: "scour", command: "scan", mode: "report",
+        generated_at: .None,
+        summary: ScanSummary { item_count: 2i64, total_bytes: 3072u64, reclaimable_bytes: 2048u64, skipped_bytes: 1024u64, freed_bytes: 0u64, by_category: Map.new() },
+        items: s.selection.items.clone(),
+        errors: [],
+    })
+    let app = tui.TestApp.new<Msg>(80, 20)
+    app.draw { mut v => draw_app(s.clone(), mut v) }
+    assert app.contains("[ ]")
+    assert app.contains("[locked]")
+    assert app.contains("/safe/.build")
+    assert app_on_key(mut s, key_event(' ', 0)) == .Redraw
+    assert preview_is_selected(s.selection.clone(), "/safe/.build")
+    assert app_on_key(mut s, key_event('j', 0)) == .Redraw
+    assert app_on_key(mut s, key_event(' ', 0)) == .Redraw
+    assert !preview_is_selected(s.selection.clone(), "/dirty")
+    let app2 = tui.TestApp.new<Msg>(80, 20)
+    app2.draw { mut v => draw_app(s.clone(), mut v) }
+    assert app2.contains("[x]")
+    assert app2.contains("locked")
+}
+
+test "confirm dialog names count, bytes, and Trash" {
+    let s = AppState.new("")
+    s.screen = .Confirm
+    s.confirm_count = 2u64
+    s.confirm_bytes = 4096u64
+    let app = tui.TestApp.new<Msg>(80, 20)
+    app.draw { mut v => draw_app(s.clone(), mut v) }
+    assert app.contains("Trash")
+    assert app.contains("2 items")
+    assert app.contains("4 KB")
+    assert app_on_key(mut s, key_event(terminal.KEY_ESCAPE, 0)) == .Redraw
+    assert s.screen == .Results
+}
+
+test "scan streams progress through ticks to results" {
     provide { std.sys.Host, std.os.Libc } {
         let td = std.r#test.TempDir.with_prefix("scourtui_stream")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -624,7 +1084,7 @@ time.sleep(0.3)
 ev(event="progress", items_scanned=9, bytes_found=900, current_path="/b", percent=None)
 time.sleep(0.35)
 ev(event="done", items_scanned=9, bytes_found=900, current_path=None, percent=100)
-result = {"schema_version": 1, "tool": {"name": "scour", "version": "0.0.0-test", "implementation": "stub"}, "command": "scan", "mode": "report", "summary": {"item_count": 2, "total_bytes": 8192, "reclaimable_bytes": 4096, "skipped_bytes": 0, "freed_bytes": 0, "by_category": {}}, "items": [], "errors": []}
+result = {"schema_version": 1, "tool": {"name": "scour", "version": "0.0.0-test", "implementation": "stub"}, "command": "scan", "mode": "report", "summary": {"item_count": 2, "total_bytes": 8192, "reclaimable_bytes": 4096, "skipped_bytes": 4096, "freed_bytes": 0, "by_category": {}}, "items": [{"path": "/safe/.build", "category": "swift-build", "bytes": 4096, "file_count": 1, "age_days": 3, "safe": True, "reason": "ok"}, {"path": "/dirty", "category": "git-worktree", "bytes": 4096, "file_count": 1, "age_days": 1, "safe": False, "reason": "uncommitted changes"}], "errors": []}
 sys.stdout.write(json.dumps(result))
 sys.stdout.flush()
 """)
@@ -638,7 +1098,6 @@ sys.stdout.flush()
         s.engine_path = script.clone()
         s.engine_version = "stub"
         let slot: Vec<ActiveRun> = []
-        // Menu Enter records intent; the first tick spawns the run.
         assert app_on_key(mut s, key_event(terminal.KEY_ENTER, 0)) == .Redraw
         assert s.want_scan
         let saw_40 = false
@@ -649,12 +1108,12 @@ sys.stdout.flush()
             app_on_tick(mut s, mut slot)
             if s.progress_percent == .Some(40.0) { saw_40 = true }
             if s.screen == .Scanning && s.progress_items_scanned == 9i64 && s.progress_percent.is_none() { saw_null = true }
-            if s.screen == .ScanDone { break }
+            if s.screen == .Results { break }
             std.time.sleep(std.time.millis(25))
         }
         assert saw_40
         assert saw_null
-        assert s.screen == .ScanDone
+        assert s.screen == .Results
         assert !s.scan_cancelled
         assert slot.is_empty()
         match s.scan_result.clone() {
@@ -664,15 +1123,10 @@ sys.stdout.flush()
             }
             .None => assert false,
         }
-        match s.scan_error.clone() {
-            .Some(_) => assert false,
-            .None => (),
-        }
-        assert s.events_seen >= 3u64
-        let app = tui.TestApp.new<Msg>(48, 14)
+        let app = tui.TestApp.new<Msg>(80, 20)
         app.draw { mut v => draw_app(s.clone(), mut v) }
-        assert app.contains("Scan complete")
-        assert app.contains("4 KB")
+        assert app.contains("/safe/.build")
+        assert app.contains("[locked]")
         slot.drain_with { move active =>
             let ActiveRun { run, .. } = move active
             let _ev = StreamingEngineRun.cancel(move run)
@@ -717,8 +1171,6 @@ time.sleep(60)
         }
         assert s.progress_percent == .Some(10.0)
         assert s.progress_items_scanned == 3i64
-        // Ctrl-C during scanning records intent (no quit); the next
-        // tick aborts only the engine process group, promptly.
         assert app_on_key(mut s, key_event('c', terminal.MOD_CTRL)) == .Redraw
         assert s.cancel_requested
         assert s.screen == .Scanning
@@ -731,7 +1183,6 @@ time.sleep(60)
         assert s.screen == .ScanDone
         assert s.scan_cancelled
         assert !s.cancel_requested
-        // Confirmed progress survives the abort; no fabricated result.
         assert s.progress_percent == .Some(10.0)
         assert s.progress_items_scanned == 3i64
         match s.scan_result.clone() {

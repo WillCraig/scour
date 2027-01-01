@@ -100,6 +100,27 @@ pub struct ScanItem {
     pub match_basis: Option<str>,
 }
 
+pub fn scan_item_is_report_only(item: ScanItem) -> bool {
+    if item.report_only == .Some(true) { return true }
+    item.category == "ios-backup" || item.category == "time-machine-snapshot"
+        || item.category == "docker-desktop" || item.category == "colima"
+        || item.category == "package-manager-purge"
+}
+
+pub fn summary_counted_bytes(items: Vec<ScanItem>) -> u64 {
+    let paths: Set<str> = Set.new()
+    for it in items.clone() { paths.insert(it.path.clone()) }
+    let total: u64 = 0
+    for it in items {
+        let counted = match it.contained_by.clone() {
+            .None => true,
+            .Some(cb) => !paths.contains(cb),
+        }
+        if counted { total = total + it.bytes }
+    }
+    total
+}
+
 pub fn parse_scan_item(v: std.json.Value) -> Option<ScanItem> {
     let path = dom_str(dom_get(v.clone(), "path") ?? return .None)?
     let category = dom_str(dom_get(v.clone(), "category") ?? return .None)?
@@ -270,6 +291,7 @@ pub enum ProgressKind {
     CleanCompleted,
     ItemDeleteStarted,
     ItemDeleted,
+    ItemTrashed,
     ItemDeleteFailed,
     ItemSkippedUnsafe,
     Unknown,
@@ -303,6 +325,7 @@ pub fn progress_kind_of(event: str) -> ProgressKind {
         "clean_completed" => .CleanCompleted,
         "item_delete_started" => .ItemDeleteStarted,
         "item_deleted" => .ItemDeleted,
+        "item_trashed" => .ItemTrashed,
         "item_delete_failed" => .ItemDeleteFailed,
         "item_skipped_unsafe" => .ItemSkippedUnsafe,
         _ => .Unknown,
