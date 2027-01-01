@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Scour — type one word, get space back on this Mac</title>
+    <meta
+      name="description"
+      content="Scour is a one-word Mac cleanup tool. Type scour, see what is safe to clean, and move it to the Trash. Personal folders and unfinished work stay put."
+    />
+    <meta property="og:title" content="Scour — type one word, get space back on this Mac" />
+    <meta
+      property="og:description"
+      content="Type scour. See what is safe to clean, confirm once, and restore with scour undo."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:image" content="assets/og.png" />
+    <meta property="og:image:alt" content="Scour wordmark on a dark field with the line type one word, get space back on this Mac." />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" href="assets/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="css/site.css" />
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to content</a>
+    <header class="site-header">
+      <div class="wrap nav">
+        <a class="mark" href="#top">scour</a>
+        <button class="menu-btn" type="button" aria-expanded="false" aria-controls="site-nav">menu</button>
+        <nav id="site-nav" aria-label="Primary">
+          <ul class="nav-links">
+            <li><a href="#how">how it works</a></li>
+            <li><a href="#install">install</a></li>
+            <li><a href="#agents">agents</a></li>
+            <li><a href="#faq">faq</a></li>
+            <li><a href="https://github.com/WillCraig/scour">github</a></li>
+          </ul>
+        </nav>
+      </div>
+    </header>
+
+    <main id="main">
+      <section class="hero wrap" id="top">
+        <h1 class="wordmark">scour</h1>
+        <p class="lede">type one word. get space back on this Mac.</p>
+        <p class="support">
+          No setup and no config file. Scour lists what is safe to clean, in plain English with sizes,
+          and separately what it kept because it may hold your work. One confirmation moves the safe
+          list to the Trash.
+        </p>
+        <div class="cmd">
+          <span class="prompt" aria-hidden="true">$</span>
+          <code id="hero-cmd">scour</code>
+          <button class="copy" type="button" data-copy="#hero-cmd">copy</button>
+        </div>
+
+        <p class="example">example data — not a live scan of this computer</p>
+        <div class="term" aria-live="polite">
+          <div class="log" id="demo-output">
+            <div>$ scour</div>
+            <div>Scour — find and clean junk on this Mac</div>
+            <div>Scanning… done in 3s</div>
+            <div class="term-total safe"><span>Safe to clean</span><span class="size">6.8 GB</span></div>
+            <div class="term-row indent"><span class="label">Xcode build files</span><span class="count">12 items</span><span class="size">3.1 GB</span></div>
+            <div class="term-row indent"><span class="label">Swift and Rust build folders</span><span class="count">18 items</span><span class="size">2.2 GB</span></div>
+            <div class="term-row indent"><span class="label">Homebrew, npm and pip caches</span><span class="count">3 items</span><span class="size">560 MB</span></div>
+            <div class="term-row indent"><span class="label">App caches and logs</span><span class="count">14 days</span><span class="size">910 MB</span></div>
+            <div class="term-row indent"><span class="label">Browser caches</span><span class="count">6 items</span><span class="size">120 MB</span></div>
+            <div class="term-row indent"><span class="label">Old installers in Downloads</span><span class="count">2 items</span><span class="size">40 MB</span></div>
+            <div class="term-total kept"><span>Kept, because it may hold your work</span><span class="size">2.6 GB</span></div>
+            <div class="term-row indent"><span class="label">Projects with unsaved or unpushed work</span><span class="count">9</span><span class="size">1.9 GB</span></div>
+            <div class="term-row indent"><span class="label">Build folders used in the last day</span><span class="count">6</span><span class="size">640 MB</span></div>
+            <div class="term-row indent"><span class="label">Protected folders</span><span class="count">4</span><span class="size">110 MB</span></div>
+            <div>Move 6.8 GB to the Trash? [Y/n] y</div>
+            <div>Moved 6.8 GB to the Trash.</div>
+            <div>Space is freed when you empty the Trash.</div>
+            <div>Changed your mind? Run scour undo.</div>
+          </div>
+        </div>
+        <div class="term-actions">
+          <button class="replay" type="button" id="replay-demo">replay demo</button>
+        </div>
+      </section>
+
+      <section class="section" id="how">
+        <div class="wrap">
+          <h2>how it works</h2>
+          <div class="how">
+            <p>Type <code>scour</code>. It scans this Mac and prints two lists. Nothing moves until you say so.</p>
+            <p>
+              Read <strong>Safe to clean</strong>, then <strong>Kept, because it may hold your work</strong>.
+              Sizes sit in a column so you can see what comes back.
+            </p>
+            <p>
+              Press Enter to move the safe list to the Trash. Space is freed when you empty the Trash.
+              <code>scour undo</code> puts the last cleanup back.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="keeps">
+        <div class="wrap">
+          <h2>what it leaves alone</h2>
+          <p>
+            Documents, Photos, Mail, Messages, Desktop, Pictures, Movies, Music, iCloud Drive, and
+            Keychains stay put. So do <code>~/.ssh</code> and other personal folders. Projects with
+            unsaved or unpushed work are kept, not cleaned.
+          </p>
+          <p>
+            Permanent deletion happens only if you pass <code>--permanent</code> and confirm a second
+            time. The default is always the Trash.
+          </p>
+          <dl class="pair">
+            <dt>preview first</dt>
+            <dd>scour --dry-run</dd>
+            <dt>extra cleanup</dt>
+            <dd>scour deep</dd>
+            <dt>put it back</dt>
+            <dd>scour undo</dd>
+          </dl>
+        </div>
+      </section>
+
+      <section class="section" id="install">
+        <div class="wrap">
+          <h2>install</h2>
+          <p>
+            Scour needs macOS 15 or later on Apple Silicon. The one-word flow is the current design.
+            The v0.1.0 release binaries may predate it — build from source, or use a newer release
+            when one is published.
+          </p>
+          <div data-tabs>
+            <div class="tabs" role="tablist" aria-label="Install methods">
+              <button class="tab" type="button" role="tab" id="tab-brew" aria-controls="panel-brew" aria-selected="true">Homebrew</button>
+              <button class="tab" type="button" role="tab" id="tab-bin" aria-controls="panel-bin" aria-selected="false" tabindex="-1">prebuilt binary</button>
+              <button class="tab" type="button" role="tab" id="tab-src" aria-controls="panel-src" aria-selected="false" tabindex="-1">from source</button>
+            </div>
+
+            <div class="panel" role="tabpanel" id="panel-brew" aria-labelledby="tab-brew">
+              <p class="note">Homebrew builds from source. The formula expects the Blood 0.0.28 toolchain and clang 16+.</p>
+              <div class="code">
+                <pre id="cmd-brew">brew install WillCraig/tap/scour</pre>
+                <button class="copy" type="button" data-copy="#cmd-brew">copy</button>
+              </div>
+            </div>
+
+            <div class="panel" role="tabpanel" id="panel-bin" aria-labelledby="tab-bin" hidden>
+              <p class="note">
+                Download <code>scour-v0.1.0-arm64-macos</code> and <code>SHA256SUMS</code> from the
+                <a href="https://github.com/WillCraig/scour/releases/tag/v0.1.0">v0.1.0 release</a>,
+                then verify and install. That binary is not notarized. If Gatekeeper quarantines it,
+                run <code>xattr -d com.apple.quarantine "$HOME/.local/bin/scour"</code>.
+              </p>
+              <div class="code">
+                <pre id="cmd-bin">shasum -a 256 -c SHA256SUMS
+chmod +x scour-v0.1.0-arm64-macos
+install -d "$HOME/.local/bin"
+install -m 0755 scour-v0.1.0-arm64-macos "$HOME/.local/bin/scour"</pre>
+                <button class="copy" type="button" data-copy="#cmd-bin">copy</button>
+              </div>
+            </div>
+
+            <div class="panel" role="tabpanel" id="panel-src" aria-labelledby="tab-src" hidden>
+              <p class="note">From the repository root, with Blood on your PATH:</p>
+              <div class="code">
+                <pre id="cmd-src">export PATH="$HOME/.blood/bin:$PATH"
+(cd implementations/blood && blood build --release -o scour)
+install -d "$HOME/.local/bin"
+install -m 0755 implementations/blood/scour "$HOME/.local/bin/scour"</pre>
+                <button class="copy" type="button" data-copy="#cmd-src">copy</button>
+              </div>
+            </div>
+          </div>
+
+          <p>Put <code>$HOME/.local/bin</code> on your PATH if it is not already there, then check the install:</p>
+          <div class="code">
+            <pre id="cmd-verify">scour --version
+scour doctor</pre>
+            <button class="copy" type="button" data-copy="#cmd-verify">copy</button>
+          </div>
+          <p>After a build that includes the one-word flow, start with a preview:</p>
+          <div class="code">
+            <pre id="cmd-quick">scour --dry-run
+scour
+scour undo</pre>
+            <button class="copy" type="button" data-copy="#cmd-quick">copy</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="agents">
+        <div class="wrap">
+          <h2>for agents</h2>
+          <p>
+            Scripts and coding agents can preview with <code>scour --json</code> and clean to the
+            Trash with <code>scour --yes --json</code>. Non-interactive runs never prompt. JSON never
+            prompts either.
+          </p>
+          <div class="code">
+            <pre id="cmd-agent">scour --json
+scour --yes --json</pre>
+            <button class="copy" type="button" data-copy="#cmd-agent">copy</button>
+          </div>
+          <dl class="pair">
+            <dt>0</dt>
+            <dd>success, including nothing to clean or a declined confirmation</dd>
+            <dt>1</dt>
+            <dd>finished with skipped or unreadable paths</dd>
+            <dt>2</dt>
+            <dd>usage error</dd>
+            <dt>3</dt>
+            <dd>refused for safety</dd>
+          </dl>
+          <p>Never pass <code>--permanent</code> unless the person asked for permanent deletion.</p>
+        </div>
+      </section>
+
+      <section class="section faq" id="faq">
+        <div class="wrap">
+          <h2>questions</h2>
+          <details>
+            <summary>Does it delete files forever?</summary>
+            <p>Not unless you pass <code>--permanent</code> and confirm a second time. The default is the Trash.</p>
+          </details>
+          <details>
+            <summary>When do I get the space back?</summary>
+            <p>After you empty the Trash. Moving items there does not free the disk by itself.</p>
+          </details>
+          <details>
+            <summary>Can I change my mind?</summary>
+            <p>Yes. Run <code>scour undo</code>, or restore items from the Trash in Finder.</p>
+          </details>
+          <details>
+            <summary>Do I need a config file?</summary>
+            <p>No. Sensible defaults are built in. A config file can still narrow or protect paths if you want one.</p>
+          </details>
+          <details>
+            <summary>What does scour deep do?</summary>
+            <p>
+              It offers extra, riskier cleanup such as simulators, device support, and old worktrees.
+              Those stay out of the one-word clean. Each item is explained, and you still confirm.
+            </p>
+          </details>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="wrap">
+        scour · MIT · Will Craig ·
+        <a href="https://github.com/WillCraig/scour">github.com/WillCraig/scour</a>
+      </div>
+    </footer>
+    <script src="js/site.js"></script>
+  </body>
+</html>
