@@ -1228,6 +1228,16 @@ pub fn human_scan(command: str, mode: str, items: Vec<Item>, errors: Vec<ScourEr
     join_strs(lines, "\n")
 }
 
+test "doctor human details hide JSON hints and raw category ids" {
+    let fda = doctor_human_detail("full-disk-access", "Library paths readable (shallow check: top-level listings only; deeper TCC denials may still block scans — per-path errors will be reported during scan)")
+    assert !fda.contains("--json")
+    assert fda.contains("quick check")
+    let tm = doctor_human_detail("time-machine-snapshot", "Time Machine snapshots: 0 local snapshots via tmutil (report-only; thin via `sudo tmutil thinlocalsnapshots / …`; see `scour scan --category time-machine-snapshot --include-global-caches --json`) — sizes unknown, not estimated")
+    assert !tm.contains("--json")
+    assert !tm.contains("time-machine-snapshot")
+    assert tm.contains("never deletes")
+}
+
 pub fn doctor_label(name: str) -> str {
     match name {
         "config" => "Config and protected folders",
@@ -1241,6 +1251,52 @@ pub fn doctor_label(name: str) -> str {
         "time-machine-snapshot" => "Time Machine snapshots",
         _ => name.clone(),
     }
+}
+
+/// Human-only rewrite of doctor details. JSON keeps the original
+/// contract strings, including the shallow-check caveat.
+pub fn doctor_human_detail(name: str, detail: str) -> str {
+    match name {
+        "full-disk-access" => {
+            if detail.contains("unreadable") {
+                "Some Library folders could not be read. Grant Full Disk Access in System Settings if a scan reports unreadable folders."
+            } else if detail.contains("no Library") {
+                "No Library folder was found for this home directory. A quick check cannot confirm Full Disk Access."
+            } else {
+                "Library folders were readable in a quick check. A scan can still hit deeper privacy blocks and will say so."
+            }
+        }
+        "category-locations" => "Usual cache folders were checked. Missing folders are normal on a fresh account.",
+        "simulator" => {
+            if detail.contains("unavailable") {
+                "Simulator tools are not available. Simulator devices stay locked until their state is known."
+            } else {
+                "Simulator tools are available. Simulator cleanup is a separate, explicit step and never runs from a plain scan."
+            }
+        }
+        "mole-parity-categories" => "Extra app caches are recognized. Docker and Colima data are shown for review only. scour never uses sudo.",
+        "ios-backup" => {
+            if detail.contains("unreadable") {
+                "The iPhone backup folder is present but could not be read. scour never deletes these backups."
+            } else if detail.contains("none found") {
+                "No iPhone backups were found. scour never deletes these backups."
+            } else {
+                "iPhone backups were found. scour never deletes these backups."
+            }
+        }
+        "time-machine-snapshot" => {
+            if detail.contains("not found") || detail.contains("failed") {
+                "Time Machine snapshot listing is unavailable. scour never deletes these snapshots."
+            } else {
+                "Local Time Machine snapshots were counted. scour never deletes these snapshots, and their sizes stay unknown."
+            }
+        }
+        _ => detail.clone(),
+    }
+}
+
+pub fn doctor_human_rank(status: str) -> i64 {
+    if status == "fail" { 0i64 } else if status == "warn" { 1i64 } else { 2i64 }
 }
 
 pub fn run_doctor(json: bool, config_path: str) -> u8 needs { scour.Seams, scour.NativeStatus, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
@@ -1392,8 +1448,25 @@ pub fn run_doctor(json: bool, config_path: str) -> u8 needs { scour.Seams, scour
     if json {
         print_stdout(doctor_json(checks.clone(), []))
     } else {
+        let ordered = checks.clone()
+        ordered.sort_by { a, b =>
+            let ra = doctor_human_rank(a.status.clone())
+            let rb = doctor_human_rank(b.status.clone())
+            if ra < rb { .Less } else if ra > rb { .Greater } else { .Equal }
+        }
+        let problems: u64 = 0
+        for c in ordered.clone() {
+            if c.status != "ok" { problems = problems + 1u64 }
+        }
         let out = "Scour doctor\n\n"
-        for c in checks.clone() {
+        if problems == 0u64 {
+            out.push("Everything looks ready.\n\n")
+        } else if problems == 1u64 {
+            out.push("1 check needs attention.\n\n")
+        } else {
+            out.push("${problems} checks need attention.\n\n")
+        }
+        for c in ordered {
             let label = doctor_label(c.name.clone())
             let mark = match c.status.clone() {
                 "ok" => "OK",
@@ -1402,7 +1475,7 @@ pub fn run_doctor(json: bool, config_path: str) -> u8 needs { scour.Seams, scour
                 _ => c.status.clone(),
             }
             out.push("${mark}  ${label}\n")
-            out.push("  ${wrap_indent(c.detail.clone(), 72, "  ")}\n\n")
+            out.push("  ${wrap_indent(doctor_human_detail(c.name.clone(), c.detail.clone()), 72, "  ")}\n\n")
         }
         if config_status == "fail" {
             out.push("Could not load config: ${config_detail}\n")
